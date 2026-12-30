@@ -297,7 +297,8 @@ def usb_driver():
         f'{{0x{reg:02x}, 0x{value:02x}}},\n' for reg, value in board['usb']['repeater']['tuning']))
     headers = INPUTS / PIN['mac_sdk']['directory'] / 'System/Library/Frameworks/Kernel.framework/Headers'
     usb = DRIVERS / 'soc/usb'
-    compile_driver('Sm8750Dwc3', [usb / 'Sm8750Dwc3/Sm8750Dwc3.cpp', usb / 'Sm8750Dwc3/Sm8750UsbNet.cpp'],
+    compile_driver('Sm8750Dwc3', [usb / 'Sm8750Dwc3/Sm8750Dwc3.cpp', usb / 'Sm8750Dwc3/Dwc3Console.cpp',
+                   usb / 'Sm8750Dwc3/Dwc3HwCold.cpp', usb / 'Sm8750Dwc3/Dwc3Hid.cpp', usb / 'Sm8750Dwc3/Sm8750UsbNet.cpp'],
                    [usb / 'Sm8750Dwc3', DRIVERS / 'soc/bluetooth', DRIVERS / 'soc/power/Sm8750Power',
                     INCLUDE, headers], ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=usb / 'Sm8750Dwc3.json')
 
@@ -331,6 +332,9 @@ def platform_standin():
                    DRIVERS / 'common/smmu/Sm8750SmmuLock.cpp',
                    plat / 'SepManagerStandIn.cpp',
                    plat / 'KeyStoreStandIn.cpp',
+                   plat / 'KeyStoreCrypto.cpp',
+                   plat / 'KeyStoreFileVault.cpp',
+                   plat / 'KeyStoreRefKey.cpp',
                    plat / 'DiagnosticDataReadOnly.cpp'],
                    descriptor=plat / 'ARMPlatformStandIn.json')
 
@@ -422,9 +426,10 @@ def software_aes():
 def storage_group(persistent=False):
     platform_standin()
     storage_driver(persistent=persistent)
-    compile_driver('NativeRamBlock', [DRIVERS / 'common/ramblock/NativeRamBlock.cpp'],
+    ram = DRIVERS / 'common/ramblock'
+    compile_driver('NativeRamBlock', [ram / n for n in ('NativeRamBlock.cpp', 'NativeRamBlockDirect.cpp', 'NativeRamBlockStore.cpp')],
                    [INCLUDE, WORK / 'out/x12377/xnu-m/osfmk'], ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
-                   descriptor=DRIVERS / 'common/ramblock/NativeRamBlock.json')
+                   descriptor=ram / 'NativeRamBlock.json')
     # drivers/common, like the storage drivers: the same stamp (tools/build storage_version) covers it.
     software_aes()
     run(sys.executable, DRIVERS / 'common/boot-mailbox/compile.py')
