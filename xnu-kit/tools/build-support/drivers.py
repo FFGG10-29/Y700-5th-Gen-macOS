@@ -235,7 +235,7 @@ def backlight():
     adapter = display / 'dpu'
     run(sys.executable, adapter / 'board-header.py', PROJECT / 'boards/baldur/board.toml', INCLUDE / 'BaldurDpuBoard.h')
     dpu = display / 'Sm8750Dpu'
-    compile_driver('Sm8750Dpu', [dpu / n for n in ('Sm8750Dpu.cpp', 'DpuFlip.cpp', 'DpuSlices.cpp', 'DpuSlicesPanel.cpp', 'DpuSlicesCold.cpp')],
+    compile_driver('Sm8750Dpu', [dpu / n for n in ('Sm8750Dpu.cpp', 'Sm8750DpuReport.cpp', 'DpuFlip.cpp', 'DpuSlices.cpp', 'DpuSlicesPanel.cpp', 'DpuSlicesCold.cpp')],
                    [INCLUDE, adapter], ['SM8750_DPU_IOSURFACE_CACHE_MODE=1'], descriptor=adapter / 'Sm8750Dpu.json')
     compile_driver('BaldurPanel', [display / 'BaldurPanel/BaldurPanel.cpp'], [INCLUDE],
                    descriptor=display / 'BaldurPanel/BaldurPanel.json')
@@ -378,8 +378,9 @@ def sensors_driver():
     folder = DRIVERS / 'soc/sensors'
     sensors, auto = folder / 'Sm8750Sensors', folder / 'Sm8750Rotate'
     run(sys.executable, folder / 'board-header.py', PROJECT / 'boards/baldur/board.toml', INCLUDE / 'BaldurSensorsBoard.h')
-    sources = [sensors / 'Sm8750Sensors.cpp', *sorted(sensors.glob('*.c')), auto / 'AutoStream.c',
-               DRIVERS / 'common/fat/FatVolume.c']
+    sources = [sensors / 'Sm8750Sensors.cpp', sensors / 'Sm8750SensorsPlatform.cpp',
+               sensors / 'Sm8750SensorsStreams.cpp', *sorted(sensors.glob('*.c')),
+               auto / 'AutoStream.c', DRIVERS / 'common/fat/FatVolume.c']
     compile_driver('Sm8750Sensors', sources, [sensors, auto, INCLUDE],
                    ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=folder / 'Sm8750Sensors.json')
 
@@ -389,7 +390,8 @@ def touch_driver():
     touch = DRIVERS / 'board/baldur/touch'
     stage_common_headers()
     run(sys.executable, touch / 'board-header.py', touch / 'baldur-board.toml', INCLUDE / 'TouchBoard.h')
-    compile_driver('BaldurTouch', [touch / 'Nt36536.cpp'], [INCLUDE], common, touch / 'BaldurTouch.json')
+    compile_driver('BaldurTouch', [touch / 'Nt36536.cpp', touch / 'Nt36536Hid.cpp', touch / 'Nt36536Hw.cpp'],
+                   [INCLUDE], common, touch / 'BaldurTouch.json')
 
 
 def extra_driver(name):
