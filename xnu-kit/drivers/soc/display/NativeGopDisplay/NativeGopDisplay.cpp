@@ -4701,7 +4701,7 @@ struct NativeGopDisplay::ExternalProperties {
         "IOMFBNumLayers", "DisplayWidth", "DisplayHeight", "DPTimingModeId", "NativeGopRefreshHz", "NativeGopExtMode",
         "NativeGopExtConnected", "NativeGopExtFormat", "NativeGopExtBpc", "IOMFBDisplayRefresh",
     };
-    const OSObject *next[Count]{};
+    OSObject *next[Count]{};
     OSObject *previous[Count]{};
     gopdp::PropertyJournal<Count> journal;
 
@@ -4859,7 +4859,7 @@ bool NativeGopDisplay::buildExternalProperties(ExternalProperties &properties, c
               appendNumber(scalingLimits, "RGBLayer_MaxScale", 4) &&
               appendNumber(numLayers, "MaxNumLayers", 1u, 32)))
             break;
-        auto setObject = [&](unsigned index, const OSObject *value) {
+        auto setObject = [&](unsigned index, OSObject *value) {
             value->retain();
             properties.next[index] = value;
         };
