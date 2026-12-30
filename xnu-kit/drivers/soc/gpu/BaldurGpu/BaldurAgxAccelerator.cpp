@@ -70,6 +70,7 @@
 #include "BaldurGpuDiag.h"
 #include "BaldurGlSurface.h"
 #include "BaldurRecoveryGuard.h"
+#include <Sm8750PowerContract.h>
 #include <os/cpp_util.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -6050,12 +6051,18 @@ agx_probe_window(void)
 
 /* ---- Sm8750Gpu kext entry point (matches Sm8750Gpu.json on IOPlatformExpertDevice) ---- */
 extern "C" void opd2515_gpu_probe(void);
+extern "C" void baldur_gpu_pm_suspend(void);
+extern "C" void baldur_gpu_pm_resume(void);
 
 class Sm8750Gpu : public IOService {
 	OSDeclareDefaultStructors(Sm8750Gpu)
+	bool fPowerJoined = false;
+	bool fWentOff = false;
 public:
 	IOService *probe(IOService *provider, SInt32 *score) override;
 	bool start(IOService *provider) override;
+	void stop(IOService *provider) override;
+	IOReturn setPowerState(unsigned long state, IOService *whatDevice) override;
 };
 
 OSDefineMetaClassAndStructors(Sm8750Gpu, IOService)
@@ -6083,11 +6090,35 @@ bool Sm8750Gpu::start(IOService *provider)
 	if (gp != 0) {
 		IOLog("BaldurGpu: starting SM8850 Adreno 840v2 hardware GPU driver (gpuprobe=0x%x)\n", gp);
 		opd2515_gpu_probe();
+		fPowerJoined = (sm8750power::join(this) == kIOReturnSuccess);
+		IOLog("BaldurGpu: S2idle power tree %s\n", fPowerJoined ? "joined" : "join failed");
 	} else if (soft != 0) {
 		IOLog("BaldurGpu: baldur-soft-metal=1 publishing pure-software AGXAccelerator\n");
 		(void)opd2515_agx_publish("baldur-soft-metal");
 	}
 	return true;
+}
+
+IOReturn Sm8750Gpu::setPowerState(unsigned long state, IOService *)
+{
+	if (state == sm8750power::kOff) {
+		fWentOff = true;
+		baldur_gpu_pm_suspend();
+		return sm8750power::kAckNow;
+	}
+	if (!fWentOff) return sm8750power::kAckNow;
+	fWentOff = false;
+	baldur_gpu_pm_resume();
+	return sm8750power::kAckNow;
+}
+
+void Sm8750Gpu::stop(IOService *provider)
+{
+	if (fPowerJoined) {
+		PMstop();
+		fPowerJoined = false;
+	}
+	IOService::stop(provider);
 }
 
 #endif /* XNU_TARGET_OS_OSX */

@@ -27,6 +27,7 @@
 #include "Governor.h"
 #include "ThermalEnvelope.h"
 #include "Sm8750ThermalHid.h"
+#include <Sm8750PowerContract.h>
 using namespace sm8750thermal;
 
 extern "C" {
@@ -243,7 +244,9 @@ class Sm8750Thermal : public IOService {
     const OSSymbol *symThermalWarning = nullptr;
     const OSSymbol *symCpuPowerLimits = nullptr;
     adc::Err connectorErr[sizeof(adc::connectors) / sizeof(adc::connectors[0])]{};
-    bool halting = false, attached = false;
+    bool halting = false, attached = false, pmJoined = false, wentOff = false;
+    volatile bool pmSuspended = false;
+    uint32_t idlePeriodMs = 250u;
     uint64_t polls = 0;
     IOWorkLoop *loop = nullptr;
     IOTimerEventSource *timer = nullptr;
@@ -263,6 +266,7 @@ class Sm8750Thermal : public IOService {
 public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    IOReturn setPowerState(unsigned long state, IOService *whatDevice) override;
 };
 OSDefineMetaClassAndStructors(Sm8750Thermal, IOService)
 
@@ -937,10 +941,14 @@ void Sm8750Thermal::pollSm8850(uint64_t tickNum, bool doXo, bool doLog, uint64_t
 
     publishThermalPressure(stage, speedPct, peakCpu);
     if (doLog) IOLog("Sm8750Thermal: %s\n", diag);
-    timer->setTimeoutMS(kThermalPeriodMs);
+    const bool coolNominal = (stage == envelope::Stage::Nominal && !anyJunctionLimited && !anySkinLimited &&
+                              skinGears.gear == 0u && tsensHealthy && socPeak < 650);
+    const unsigned nextMs = (coolNominal && idlePeriodMs > kThermalPeriodMs) ? idlePeriodMs : kThermalPeriodMs;
+    if (!__atomic_load_n(&pmSuspended, __ATOMIC_ACQUIRE)) timer->setTimeoutMS(nextMs);
 }
 
 void Sm8750Thermal::poll() {
+    if (__atomic_load_n(&pmSuspended, __ATOMIC_ACQUIRE)) return;
     const uint64_t tickNum = polls++;
     const bool doXo = adcReady && shouldPollXo(tickNum);
     const bool doLog = shouldLog(tickNum);
@@ -1054,7 +1062,7 @@ void Sm8750Thermal::poll() {
         IOLog("Sm8750Thermal: thermal state %d (CPU %d/%d deci-C, states %u/%u; GPU %d deci-C, state %u, %u kHz)\n",
               sm8750_thermal_state, hottestDeciC[0], hottestDeciC[1], zones.cdev[0].state, zones.cdev[1].state,
               hottestDeciC[2], gpuState, gpuCap);
-    timer->setTimeoutMS(kThermalPeriodMs);
+    if (!__atomic_load_n(&pmSuspended, __ATOMIC_ACQUIRE)) timer->setTimeoutMS(kThermalPeriodMs);
 }
 
 void Sm8750Thermal::cleanup() {
@@ -1098,6 +1106,10 @@ bool Sm8750Thermal::prepareHardware() {
     (void)PE_parse_boot_argn("baldur-thermal", &baldurThermalArg, sizeof(baldurThermalArg));
     (void)PE_parse_boot_argn("baldur-cpufreq", &baldurCpufreqArg, sizeof(baldurCpufreqArg));
     (void)PE_parse_boot_argn("baldur-thermal-adc", &baldurAdcArg, sizeof(baldurAdcArg));
+    uint32_t idleArg = idlePeriodMs;
+    if (PE_parse_boot_argn("baldur-thermal-idle-ms", &idleArg, sizeof(idleArg))) {
+        idlePeriodMs = idleArg < kThermalPeriodMs ? kThermalPeriodMs : (idleArg > 2000u ? 2000u : idleArg);
+    }
     sm8850Mode = (baldurThermalArg != 0u || baldurCpufreqArg != 0u);
     if (sm8850Mode && baldurThermalArg == 0u) baldurThermalArg = 1u;
     if (sm8850Mode && baldurCpufreqArg >= 2u) {
@@ -1200,7 +1212,22 @@ void Sm8750Thermal::startPolling() {
 }
 #include "ThermalServiceStart.inc"
 
+IOReturn Sm8750Thermal::setPowerState(unsigned long state, IOService *) {
+    if (state == sm8750power::kOff) {
+        __atomic_store_n(&pmSuspended, true, __ATOMIC_RELEASE);
+        wentOff = true;
+        if (timer && __atomic_load_n(&attached, __ATOMIC_ACQUIRE)) timer->cancelTimeout();
+        return sm8750power::kAckNow;
+    }
+    if (!wentOff) return sm8750power::kAckNow;
+    wentOff = false;
+    __atomic_store_n(&pmSuspended, false, __ATOMIC_RELEASE);
+    if (timer && __atomic_load_n(&attached, __ATOMIC_ACQUIRE)) timer->setTimeoutMS(1);
+    return sm8750power::kAckNow;
+}
+
 void Sm8750Thermal::stop(IOService *provider) {
+    if (pmJoined) { PMstop(); pmJoined = false; }
     if (taskDemand) unregisterPerfcontrol();
     if (__atomic_exchange_n(&attached, false, __ATOMIC_ACQ_REL)) {
         timer->cancelTimeout();

@@ -581,7 +581,37 @@ public:
         IOLockWakeup(lock,&gChannelRegistrationComplete,true);
         IOLockUnlock(lock);
         if(!registered) return false;
+        fPowerJoined=(sm8750power::join(this)==kIOReturnSuccess);
         return true;
     }
+    IOReturn setPowerState(unsigned long state, IOService *) override {
+        if(!lock) return sm8750power::kAckNow;
+        if(state==sm8750power::kOff) {
+            IOLockLock(lock);
+            fWentOff=true;
+            fSavedRequested=requested;
+            requested=false;
+            wake();
+            IOLockUnlock(lock);
+            return sm8750power::kAckNow;
+        }
+        if(!fWentOff) return sm8750power::kAckNow;
+        IOLockLock(lock);
+        fWentOff=false;
+        if(fSavedRequested && gAudioMode>=2u) {
+            requested=true;
+            ++playbackEpoch;
+        }
+        fSavedRequested=false;
+        wake();
+        IOLockUnlock(lock);
+        return sm8750power::kAckNow;
+    }
+    void stop(IOService *provider) override {
+        if(fPowerJoined) { PMstop(); fPowerJoined=false; }
+        IOService::stop(provider);
+    }
+private:
+    bool fPowerJoined=false, fWentOff=false, fSavedRequested=false;
 };
 OSDefineMetaClassAndStructors(BaldurAudio,IOService)

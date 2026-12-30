@@ -1675,6 +1675,9 @@ uint32_t          gIfpcWinIdx      = 0u;
 volatile uint32_t gIfpcSavedOpp    = 1u;
 uint64_t          gIfpcIdleSinceNs = 0ULL;
 uint32_t          gIfpcLastFence   = 0u;
+volatile uint32_t gGpuPmSuspended  = 0u;
+volatile uint32_t gGpuPmSuspends   = 0u;
+volatile uint32_t gGpuPmResumes    = 0u;
 
 static volatile uint32_t gGpuIdleUtilPct = 85u; // non-touch GPU DCVS target utilization (50..90%, E3 ABBA default 85 avoids ACV perfmode trap)
 static volatile uint32_t gGpuDcvsWakeLow = 0u;  // 0=normal 16ms DCVS tick (no sub-OPP-5 submit wakeup storm), 1=legacy wakeup
@@ -4343,6 +4346,18 @@ void runGpuProbe(void *arg, wait_result_t) {
                     uint32_t ipsPoll = 0;
                     uint64_t lastWatchAbs = mach_absolute_time();
                     for (;;) {
+                        if (__atomic_load_n(&gGpuPmSuspended, __ATOMIC_ACQUIRE) != 0u) {
+                            assert_wait(reinterpret_cast<event_t>(&gGpuDcvsEvt), THREAD_UNINT);
+                            if (__atomic_load_n(&gGpuPmSuspended, __ATOMIC_ACQUIRE) != 0u && __atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) {
+                                (void)thread_block(THREAD_CONTINUE_NULL);
+                            } else {
+                                clear_wait(current_thread(), THREAD_AWAKENED);
+                            }
+                            if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) break;
+                            lastWatchAbs = mach_absolute_time();
+                            stallTicks = 0u;
+                            continue;
+                        }
                         const bool wantDcvs = (__atomic_load_n(&gGpuDcvsWant, __ATOMIC_ACQUIRE) != 0u);
                         const bool isDcvs   = (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u);
                         if (wantDcvs && !isDcvs) gpuDcvsEnable();
@@ -5535,6 +5550,49 @@ static int opd2515GpuUsbconCmd(const char *line) {
     }
     sm8845_usbcon_printf("\r\n[gpu] usage: gpu | gpu status | gpu agx | gpu opp <1..17> | gpu dcvs|bwdcvs|ifpc|abq <on|off|status> | gpu acd|actlr|llcc | gpu idle_util <50..90>\r\n");
     return 1;
+}
+
+void baldur_gpu_pm_suspend(void) {
+    __atomic_store_n(&gGpuPmSuspended, 1u, __ATOMIC_RELEASE);
+    thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
+    if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE) || !gGpu || !gmuReadable() || !gSubmitLock) return;
+    for (unsigned waited = 0u; waited < 200u; waited += 2u) {
+        const uint32_t issued = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
+        const uint32_t retired = gFenceView ? gFenceView[kFenceOff / 4u] : issued;
+        if (issued == retired) break;
+        IOSleep(2);
+    }
+    IOLockLock(gSubmitLock);
+    const uint32_t issued = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
+    const uint32_t retired = gFenceView ? gFenceView[kFenceOff / 4u] : issued;
+    if (issued == retired && (rdG(GPU_GMU_AO_GPU_CX_BUSY_STATUS) & kCxBusyGpu) == 0u) {
+        if (__atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) == 0u) {
+            uint32_t cur = __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
+            if (cur < 1u || cur >= gNumGpu) cur = 1u;
+            __atomic_store_n(&gIfpcSavedOpp, cur, __ATOMIC_RELEASE);
+            (void)gpuVoteOpp(1u, true, true);
+        }
+        if (gCoreOob) {
+            const bool prevQ = gWlogQuiet;
+            gWlogQuiet = true;
+            W_G(GMU_HOST2GMU_INTR_SET, kOobGpuClear);
+            gWlogQuiet = prevQ;
+            gCoreOob = false;
+            __atomic_fetch_add(&gIfpcCollapses, 1u, __ATOMIC_RELAXED);
+        }
+    }
+    IOLockUnlock(gSubmitLock);
+    const uint32_t n = __atomic_add_fetch(&gGpuPmSuspends, 1u, __ATOMIC_RELAXED);
+    IOLog("BaldurGpu: S2idle kOff quiesced (#%u, gx=%u minbw=%u)\n",
+          n, ((rdG(GMU_PWR_CLK_STATUS) & 3u) == 0u) ? 1u : 0u,
+          __atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE));
+}
+
+void baldur_gpu_pm_resume(void) {
+    __atomic_store_n(&gGpuPmSuspended, 0u, __ATOMIC_RELEASE);
+    thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
+    const uint32_t n = __atomic_add_fetch(&gGpuPmResumes, 1u, __ATOMIC_RELAXED);
+    IOLog("BaldurGpu: S2idle kOn resumed (#%u)\n", n);
 }
 
 void opd2515_gpu_probe(void) {

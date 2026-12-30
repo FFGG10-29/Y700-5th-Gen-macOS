@@ -11,5 +11,6 @@ bool Sm8750Thermal::start(IOService *provider) {
         taskDemand = true;
     }
     startPolling();
+    pmJoined = (sm8750power::join(this) == kIOReturnSuccess);
     return true;
 }

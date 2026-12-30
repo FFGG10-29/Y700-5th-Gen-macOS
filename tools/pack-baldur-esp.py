@@ -92,7 +92,7 @@ def main() -> None:
     ap.add_argument("--power-profile", choices=("stock", "balanced", "aggressive"), default="stock",
                     help="Power-saving preset: stock (upstream defaults), balanced (ufs-suspend/panel-sleep/wifi-link + ufs-ahit=10), aggressive (+ buttons-sleep/wifi-sleepoff/gpu-minbw)")
     ap.add_argument("--with", dest="with_drivers", action="append", default=[],
-                    choices=("torch", "camera", "camera-no-reserve", "panel-sleep", "wifi-link", "ufs-suspend", "buttons-sleep", "wifi-sleepoff", "gpu-minbw", "cpuidle-cluster", "cpuidle-usb-guard"),
+                    choices=("torch", "camera", "camera-no-reserve", "panel-sleep", "dpu-flip", "wifi-link", "ufs-suspend", "buttons-sleep", "wifi-sleepoff", "gpu-minbw", "gpu-abq", "cpuidle-cluster", "cpuidle-usb-guard"),
                     help="Turn on this opt-in driver or power feature, off by default (repeatable)")
     ap.add_argument("--ufs-ahit", type=int, default=None,
                     help="Opt-in UFS auto-hibernate idle timer in ms (native-ufs-ahit=MS, 1..100000; 0 = off)")
@@ -247,9 +247,11 @@ def main() -> None:
                     ("camera", "baldur-camera=1"),
                     ("camera-no-reserve", "baldur-camera-no-reserve=1"),
                     ("panel-sleep", "sm8750-dpu-panel=1"),
+                    ("dpu-flip", "sm8750-dpu=2 sm8750-dpu-flip=4 native-gop-display-flip=1"),
                     ("wifi-link", "sm8750-wifi-link=2"),
                     ("ufs-suspend", "native-ufs-suspend=1"),
                     ("gpu-minbw", "gpu-minbw=1"),
+                    ("gpu-abq", "gpu-abq=1"),
                     ("cpuidle-cluster", "baldur-cpuidle-allow-cluster=2"),
                     ("cpuidle-usb-guard", "baldur-cpuidle-usb-guard=1"),
                 ) if name in with_set)
