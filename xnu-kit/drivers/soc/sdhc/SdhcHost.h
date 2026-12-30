@@ -87,7 +87,8 @@ struct Command {
   uint8_t opcode;
   uint32_t argument;
   Reply reply;
-  uint16_t blockBytes = 0, blocks = 0;   // a read of blocks * blockBytes into the DMA buffer
+  uint16_t blockBytes = 0, blocks = 0;   // a read or write of blocks * blockBytes via the DMA buffer
+  bool write = false;
   uint32_t r[4] = {};
 };
 inline uint8_t replyFlags(Reply r)
@@ -104,6 +105,7 @@ inline uint8_t replyFlags(Reply r)
 // block.c CMD_ERRORS: out of range, address, block length, write protection, controller and general error.
 constexpr uint32_t kR1Errors = 1u << 31 | 1u << 30 | 1u << 29 | 1u << 26 | 1u << 20 | 1u << 19;
 constexpr uint32_t kR1Locked = 1u << 25;
+constexpr uint32_t kR1ReadyForData = 1u << 8;
 constexpr unsigned kStateTransfer = 4;
 constexpr uint32_t kOcrWindow = 3u << 17;   // 2.9 V to 3.1 V: the supply runs at 2.96 V
 constexpr uint32_t kOcrHighCapacity = 1u << 30, kOcrSignal18 = 1u << 24, kOcrReady = 1u << 31;
@@ -228,8 +230,8 @@ class Host {
       io.w32(kAdmaAddressHigh, uint32_t(io.descriptorBus() >> 32));
       io.w16(kBlockSize, uint16_t(7u << 12 | c.blockBytes));
       io.w16(kBlockCount, c.blocks);
-      mode = kModeDma | kModeCount | kModeRead;
-      // SDHCI_QUIRK_MULTIBLOCK_READ_ACMD12: the controller stops a multiple block read itself.
+      mode = kModeDma | kModeCount | (c.write ? 0 : kModeRead);
+      // Auto-CMD12 stops multiple-block reads and writes cleanly at the controller.
       if (c.blocks > 1) mode |= kModeMulti | kModeAuto12;
     }
     io.w8(kTimeoutControl, 0xf);
@@ -462,13 +464,27 @@ public:
     return openCard(card, false);
   }
 
+  // Poll CMD13 until the card exits PRG and reports READY_FOR_DATA in Transfer state (up to 5 s for slow flash programming).
+  Result waitReady(const CardInfo &card)
+  {
+    for (unsigned ms = 0; ms < 5000; ++ms) {
+      if (io.gone()) return Result::gone;
+      uint32_t status = 0;
+      const Result e = command(13, card.rca << 16, Reply::r1, &status);
+      if (e != Result::ok) return e;
+      if ((status & kR1ReadyForData) && ((status >> 9) & 0xf) == kStateTransfer) return Result::ok;
+      io.sleepMs(1);
+    }
+    return io.gone() ? Result::gone : Result::dataTimeout;
+  }
+
   // `blocks` (at most kMaxBytes / kBlock) into the DMA buffer. A failed read is tried again after the card is back in its transfer
   // state, MMC_MAX_RETRIES (5) times.
   Result read(const CardInfo &card, uint64_t block, uint16_t blocks)
   {
     Result e = Result::ok;
     for (unsigned attempt = 0; attempt <= 5; ++attempt) {
-      Command c{uint8_t(blocks > 1 ? 18 : 17), uint32_t(card.csd.blockAddressed ? block : block * kBlock), Reply::r1, kBlock, blocks};
+      Command c{uint8_t(blocks > 1 ? 18 : 17), uint32_t(card.csd.blockAddressed ? block : block * kBlock), Reply::r1, kBlock, blocks, false};
       e = issue(c);
       if (e == Result::ok && (c.r[0] & kR1Errors)) e = Result::card;
       if (e == Result::ok || e == Result::gone) return e;
@@ -477,6 +493,29 @@ public:
         command(12, 0, Reply::r1b);
     }
     return io.gone() ? Result::gone : e;
+  }
+
+  // `blocks` (at most kMaxBytes / kBlock) from the DMA buffer to the card, waiting for internal flash programming to complete.
+  Result write(const CardInfo &card, uint64_t block, uint16_t blocks)
+  {
+    if (card.csd.writeProtected) return Result::locked;
+    Result e = Result::ok;
+    for (unsigned attempt = 0; attempt <= 5; ++attempt) {
+      Command c{uint8_t(blocks > 1 ? 25 : 24), uint32_t(card.csd.blockAddressed ? block : block * kBlock), Reply::r1, kBlock, blocks, true};
+      e = issue(c);
+      if (e == Result::ok && (c.r[0] & kR1Errors)) e = Result::card;
+      if (e == Result::ok) e = waitReady(card);
+      if (e == Result::ok || e == Result::gone) return e;
+      uint32_t status = 0;
+      if (command(13, card.rca << 16, Reply::r1, &status) != Result::ok || ((status >> 9) & 0xf) != kStateTransfer)
+        command(12, 0, Reply::r1b);
+    }
+    return io.gone() ? Result::gone : e;
+  }
+
+  Result flush(const CardInfo &card)
+  {
+    return waitReady(card);
   }
 };
 

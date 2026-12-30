@@ -120,4 +120,14 @@ run_test "dp-d0" bash -c '
   "$OUT/t_dp"
 '
 
+# 8. microSD SDHC2 (CMD17/18 reads, CMD24/25 writes, PRG CMD13 polling, hot-unplug)
+if [ -f drivers/soc/sdhc/tests/sdhc_host.cpp ]; then
+  run_test "sdhc-host" bash -c '
+    "$CXX" -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+      -Idrivers/soc/sdhc \
+      drivers/soc/sdhc/tests/sdhc_host.cpp -o "$OUT/t_sdhc"
+    "$OUT/t_sdhc"
+  '
+fi
+
 echo "ALL $PASS BALDUR HOST UNIT TESTS PASSED."

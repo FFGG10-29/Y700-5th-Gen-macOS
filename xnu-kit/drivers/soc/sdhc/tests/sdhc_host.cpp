@@ -28,7 +28,7 @@ struct CardModel {
   // state
   bool app = false, low = false, holdsDat0 = false;
   unsigned state = 0, ready = 2;
-  int failReads = 0;
+  int failReads = 0, failWrites = 0, prgPolls = 0;
   uint32_t stuckIn = 0;
 };
 
@@ -40,8 +40,9 @@ struct Model {
   std::vector<uint8_t> commands;
   uint32_t causes = 0, clockHz = 0;
   bool railOn = false, railLow = false, pulled = false, railsFail = false, silentPower = false;
-  int pullAtRead = -1;
+  int pullAtRead = -1, pullAtWrite = -1;
   uint64_t lastBlock = 0;
+  std::vector<uint8_t> written;
 
   Model()
   {
@@ -187,7 +188,14 @@ struct Model {
         status[16] = f == 0xf ? 0 : (status[13] >> f & 1) ? uint8_t(f) : 0xf;
         return payload(status, 64);
       }
-      case 13: return reply(r1);
+      case 13: {
+        if (card.state == 7) {
+          if (card.prgPolls > 0) { --card.prgPolls; return reply(7u << 9); }
+          card.state = 4;
+          return reply(4u << 9 | kR1ReadyForData);
+        }
+        return reply(r1);
+      }
       case 12: card.state = 4; causes |= kIntDataEnd; return reply(r1);
       case 17: case 18: {
         CHECK(card.state == 4);
@@ -200,6 +208,23 @@ struct Model {
         reply(r1);
         if (card.failReads) { --card.failReads; card.state = 5; causes |= 1u << 21; return; }
         std::memset(dma.data(), int(lastBlock & 0xff), described());
+        causes |= kIntDataEnd;
+        return;
+      }
+      case 24: case 25: {
+        CHECK(card.state == 4);
+        CHECK(op == 24 ? r16(kBlockCount) == 1 : r16(kBlockCount) > 1);
+        CHECK(!!(r16(kTransferMode) & kModeAuto12) == (op == 25));
+        CHECK((r16(kTransferMode) & (kModeDma | kModeRead)) == kModeDma);
+        const uint32_t bytes = described();
+        CHECK((r16(kBlockSize) & 0xfff) == 512 && bytes == 512u * r16(kBlockCount));
+        lastBlock = card.highCapacity ? arg : arg / 512;
+        if (!card.highCapacity) CHECK(arg % 512 == 0);
+        if (pullAtWrite-- == 0) { pulled = true; return; }
+        reply(r1);
+        if (card.failWrites) { --card.failWrites; card.state = 6; causes |= 1u << 21; return; }
+        written.assign(dma.begin(), dma.begin() + bytes);
+        if (card.prgPolls > 0) card.state = 7;
         causes |= kIntDataEnd;
         return;
       }
@@ -303,6 +328,22 @@ int main()
     CHECK(decodeCsd(v1, csd) && csd.blocks == 0xf20ull * 64 && !csd.blockAddressed);
     setBits(r, 126, 2, 2);
     CHECK(!decodeCsd(r, csd));
+  }
+  {   // Writes: single-block (CMD24), multi-block (CMD25 + Auto-CMD12), PRG busy polling via CMD13, retry, WP refusal, and surprise removal.
+    Model m; Host<Model> h(m); CardInfo c;
+    CHECK(h.start() == Result::ok && h.open(c) == Result::ok);
+    std::memset(m.dma.data(), 0xa5, kBlock);
+    m.card.prgPolls = 2;
+    CHECK(h.write(c, 42, 1) == Result::ok && m.lastBlock == 42 && m.written.size() == kBlock && m.written[0] == 0xa5);
+    CHECK(count(m, 24) == 1 && count(m, 13) == 3);
+    std::memset(m.dma.data(), 0x5a, 8 * kBlock);
+    m.card.failWrites = 1;
+    CHECK(h.write(c, 100, 8) == Result::ok && count(m, 25) == 2 && count(m, 12) == 1 && m.written.size() == 8 * kBlock && m.written[4095] == 0x5a);
+    CHECK(h.flush(c) == Result::ok);
+    CardInfo wp = c; wp.csd.writeProtected = true;
+    CHECK(h.write(wp, 0, 1) == Result::locked);
+    m.pullAtWrite = 0;
+    CHECK(h.write(c, 7, 2) == Result::gone);
   }
   std::printf("sdhc_host: %s\n", failures ? "FAILED" : "all passed");
   return failures ? 1 : 0;
