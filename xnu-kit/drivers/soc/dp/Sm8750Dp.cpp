@@ -22,6 +22,7 @@
 #include <pexpert/pexpert.h>
 #include <Sm8750AdspContract.h>
 #include <Sm8750BitI2c.h>
+#include <Sm8750PowerContract.h>
 #include <stdint.h>
 #include <string.h>
 #include "../display/NativeGopDisplay/BeamPacer.h"   // the scan position NativeGopDisplay asks for
@@ -347,6 +348,8 @@ class Sm8750Dp : public IOService {
   // External display consumer subscription (protected by queueLock, ALWAYS delivered outside workLock & queueLock).
   DisplaySubscription subscription{};
   bool displayCatchupPending = false;
+  bool powerJoined = false;
+  bool powerOff = false;
 
   // Non-blocking callback invoked by BaldurPower (Sm8750AdspContract.h rule 2: never sleep/MMIO here).
   static void event(void *ctx, const Sm8750PortEvent *raw)
@@ -782,6 +785,8 @@ class Sm8750Dp : public IOService {
     }
 
     publishState();
+    powerJoined = sm8750power::join(this);
+    IOLog("Sm8750Dp(baldur): power-tree join=%u\n", powerJoined ? 1u : 0u);
     registerService();
     thread_call_enter(workCall);
     return true;
@@ -951,6 +956,29 @@ class Sm8750Dp : public IOService {
     return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
   }
 
+  IOReturn setPowerState(unsigned long state, IOService *) override
+  {
+    if (!baldurMode || !engineAttached || !workLock || !queueLock) return sm8750power::kAckNow;
+    if (state == sm8750power::kOff) {
+      if (!powerOff) {
+        powerOff = true;
+        IOLockLock(workLock);
+        engine.teardownHardware(true);
+        IOLockUnlock(workLock);
+        IOLog("Sm8750Dp(baldur): S2idle sleep -> external DP torn down\n");
+      }
+      return sm8750power::kAckNow;
+    }
+    if (!powerOff) return sm8750power::kAckNow; // initial kOn from sm8750power::join
+    powerOff = false;
+    IOLockLock(queueLock);
+    initialSurveyPending = true;
+    IOLockUnlock(queueLock);
+    if (workCall) thread_call_enter(workCall);
+    IOLog("Sm8750Dp(baldur): S2idle wake -> re-survey scheduled\n");
+    return sm8750power::kAckNow;
+  }
+
   void stop(IOService *provider) override
   {
     if (baldurMode && engineAttached && workLock && queueLock) {
@@ -967,6 +995,10 @@ class Sm8750Dp : public IOService {
       IOLockLock(workLock);
       engine.teardownHardware(true);
       IOLockUnlock(workLock);
+    }
+    if (powerJoined) {
+      PMstop();
+      powerJoined = false;
     }
     IOService::stop(provider);
   }

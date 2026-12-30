@@ -22,14 +22,15 @@ static void setBits(uint32_t r[4], unsigned start, unsigned size, uint32_t v)
 }
 
 struct CardModel {
-  bool v2 = true, highCapacity = true, accepts18 = true, releases18 = true, locked = false;
-  uint8_t modes = 0x0f;   // CMD6 support: SDR12, SDR25, SDR50, SDR104
+  bool v2 = true, highCapacity = true, ultraCapacity = false, accepts18 = true, releases18 = true, locked = false;
+  uint8_t modes = 0x0f;       // CMD6 Group 1 support: SDR12, SDR25, SDR50, SDR104
+  uint8_t currModes = 0x07;   // CMD6 Group 4 support: 200/400/600 mA
   uint32_t cSize = 0xffff;
   // state
   bool app = false, low = false, holdsDat0 = false;
   unsigned state = 0, ready = 2;
   int failReads = 0, failWrites = 0, prgPolls = 0;
-  uint32_t stuckIn = 0;
+  uint32_t stuckIn = 0, lastExtAddr = 0, lastCurrLimit = 0xf;
 };
 
 struct Model {
@@ -117,7 +118,8 @@ struct Model {
     railLow = on && low;
     log.push_back(!on ? "rail-off" : low ? "rail-1.8" : "rail-3.0");
     if (!on) { const CardModel keep = card; card = CardModel(); card.v2 = keep.v2; card.highCapacity = keep.highCapacity;
-      card.accepts18 = keep.accepts18; card.releases18 = keep.releases18; card.locked = keep.locked; card.modes = keep.modes;
+      card.ultraCapacity = keep.ultraCapacity; card.accepts18 = keep.accepts18; card.releases18 = keep.releases18;
+      card.locked = keep.locked; card.modes = keep.modes; card.currModes = keep.currModes;
       card.cSize = keep.cSize; reg[kPresent] |= kPresentDat0; }
     return true;
   }
@@ -176,15 +178,19 @@ struct Model {
       case 9:
         CHECK(arg == 0xb3680000u);
         setBits(r, 84, 12, 0x5b5);
-        if (card.highCapacity) { setBits(r, 126, 2, 1); setBits(r, 48, 22, card.cSize); setBits(r, 80, 4, 9); }
+        if (card.ultraCapacity) { setBits(r, 126, 2, 2); setBits(r, 48, 28, card.cSize); setBits(r, 80, 4, 9); }
+        else if (card.highCapacity) { setBits(r, 126, 2, 1); setBits(r, 48, 22, card.cSize); setBits(r, 80, 4, 9); }
         else { setBits(r, 62, 12, 0xeff); setBits(r, 47, 3, 7); setBits(r, 80, 4, 10); }
         return long136();
       case 7: card.state = 4; causes |= kIntDataEnd; return reply(r1 | (card.locked ? kR1Locked : 0));
       case 16: CHECK(!card.highCapacity && arg == 512); return reply(r1);
+      case 22: card.lastExtAddr = arg; return reply(r1);
       case 6: {
         uint8_t status[64] = {};
+        status[7] = card.currModes;
         status[13] = card.low || railLow ? card.modes : card.modes & 3;
         const unsigned f = arg & 0xf;
+        if (arg & 0x80000000u) card.lastCurrLimit = (arg >> 12) & 0xf;
         status[16] = f == 0xf ? 0 : (status[13] >> f & 1) ? uint8_t(f) : 0xf;
         return payload(status, 64);
       }
@@ -199,10 +205,11 @@ struct Model {
       case 12: card.state = 4; causes |= kIntDataEnd; return reply(r1);
       case 17: case 18: {
         CHECK(card.state == 4);
+        CHECK(r8(kTimeoutControl) == 0xe);
         CHECK(op == 17 ? r16(kBlockCount) == 1 : r16(kBlockCount) > 1);
         CHECK(!!(r16(kTransferMode) & kModeAuto12) == (op == 18) && (r16(kTransferMode) & (kModeDma | kModeRead)) == (kModeDma | kModeRead));
         CHECK((r16(kBlockSize) & 0xfff) == 512 && described() == 512u * r16(kBlockCount));
-        lastBlock = card.highCapacity ? arg : arg / 512;
+        lastBlock = card.ultraCapacity ? (uint64_t(card.lastExtAddr) << 32) | arg : (card.highCapacity ? uint64_t(arg) : uint64_t(arg / 512));
         if (!card.highCapacity) CHECK(arg % 512 == 0);
         if (pullAtRead-- == 0) { pulled = true; return; }
         reply(r1);
@@ -213,12 +220,13 @@ struct Model {
       }
       case 24: case 25: {
         CHECK(card.state == 4);
+        CHECK(r8(kTimeoutControl) == 0xe);
         CHECK(op == 24 ? r16(kBlockCount) == 1 : r16(kBlockCount) > 1);
         CHECK(!!(r16(kTransferMode) & kModeAuto12) == (op == 25));
         CHECK((r16(kTransferMode) & (kModeDma | kModeRead)) == kModeDma);
         const uint32_t bytes = described();
         CHECK((r16(kBlockSize) & 0xfff) == 512 && bytes == 512u * r16(kBlockCount));
-        lastBlock = card.highCapacity ? arg : arg / 512;
+        lastBlock = card.ultraCapacity ? (uint64_t(card.lastExtAddr) << 32) | arg : (card.highCapacity ? uint64_t(arg) : uint64_t(arg / 512));
         if (!card.highCapacity) CHECK(arg % 512 == 0);
         if (pullAtWrite-- == 0) { pulled = true; return; }
         reply(r1);
@@ -318,16 +326,31 @@ int main()
     Model slow; slow.card.ready = 100000; Host<Model> g(slow);
     CHECK(g.start() == Result::ok && g.open(c) == Result::noResponse);
   }
-  {   // CSD: the largest version 2 card, a small version 1 card, protection bits, and SDUC.
+  {   // CSD: the largest version 2 card (2 TiB SDXC), a small version 1 card, protection bits, SDUC (v3), and reserved v4.
     uint32_t r[4] = {}; Csd csd;
     setBits(r, 126, 2, 1); setBits(r, 48, 22, 0x3fffff);
-    CHECK(decodeCsd(r, csd) && csd.blocks == 1ull << 32 && !csd.writeProtected);
+    CHECK(decodeCsd(r, csd) && csd.blocks == 1ull << 32 && !csd.writeProtected && !csd.ultraCapacity);
     setBits(r, 13, 1, 1);
     CHECK(decodeCsd(r, csd) && csd.writeProtected);
     uint32_t v1[4] = {}; setBits(v1, 62, 12, 0xf1f); setBits(v1, 47, 3, 4); setBits(v1, 80, 4, 9);
     CHECK(decodeCsd(v1, csd) && csd.blocks == 0xf20ull * 64 && !csd.blockAddressed);
-    setBits(r, 126, 2, 2);
-    CHECK(!decodeCsd(r, csd));
+    uint32_t v3[4] = {}; setBits(v3, 126, 2, 2); setBits(v3, 48, 28, 0x7fffff);
+    CHECK(decodeCsd(v3, csd) && csd.blocks == (0x7fffffull + 1ull) << 10 && csd.blockAddressed && csd.ultraCapacity);
+    setBits(v3, 126, 2, 3);
+    CHECK(!decodeCsd(v3, csd));
+  }
+  {   // 2 TB SDXC & 4 TB SDUC: high LBA (> 2^31 and >= 2^32 via CMD22), 600 mA current limit, and non-SDUC overflow guard.
+    Model m2t; m2t.card.cSize = 0x3fffff; Host<Model> h2t(m2t); CardInfo c2t;
+    CHECK(h2t.start() == Result::ok && h2t.open(c2t) == Result::ok);
+    CHECK(c2t.csd.blocks == (1ull << 32) && m2t.card.lastCurrLimit == 2u);
+    CHECK(h2t.read(c2t, 0xe8d4a500ull, 8) == Result::ok && m2t.lastBlock == 0xe8d4a500ull);
+    CHECK(h2t.write(c2t, 0xe8d4a500ull, 4) == Result::ok && m2t.lastBlock == 0xe8d4a500ull);
+    CHECK(h2t.read(c2t, 1ull << 32, 1) == Result::unsupported);
+
+    Model m4t; m4t.card.ultraCapacity = true; m4t.card.cSize = 0x7fffff; Host<Model> h4t(m4t); CardInfo c4t;
+    CHECK(h4t.start() == Result::ok && h4t.open(c4t) == Result::ok && c4t.csd.ultraCapacity);
+    CHECK(h4t.read(c4t, 0x100000042ull, 4) == Result::ok && m4t.lastBlock == 0x100000042ull && count(m4t, 22) == 1);
+    CHECK(h4t.write(c4t, 0x100000080ull, 2) == Result::ok && m4t.lastBlock == 0x100000080ull && count(m4t, 22) == 2);
   }
   {   // Writes: single-block (CMD24), multi-block (CMD25 + Auto-CMD12), PRG busy polling via CMD13, retry, WP refusal, and surprise removal.
     Model m; Host<Model> h(m); CardInfo c;

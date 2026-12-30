@@ -18,9 +18,11 @@
 #        adb shell "su -c 'sh /data/local/tmp/baldur-partition.sh'"
 #   2. Execute split (auto-backs up GPT to /data/local/tmp/sda-gpt-backup.bin):
 #        adb shell "su -c 'sh /data/local/tmp/baldur-partition.sh --apply'"
-#   3. Custom macOS partition size in GiB (default 129 GiB to fit 128 GiB APFS + 4 MiB SHNGDATA):
+#   3. Dual-boot with fixed Android userdata size (e.g. keep 128 GiB for Android Slot A, rest for macOS):
+#        adb shell "su -c 'sh /data/local/tmp/baldur-partition.sh --android-gb 128 --apply'"
+#   4. Custom macOS partition size in GiB (default 129 GiB to fit 128 GiB APFS + 4 MiB SHNGDATA):
 #        adb shell "su -c 'sh /data/local/tmp/baldur-partition.sh --macos-gib 129 --apply'"
-#   4. Revert macOS partitions back into userdata (dry-run by default; add --apply to write):
+#   5. Revert macOS partitions back into userdata (dry-run by default; add --apply to write):
 #        adb shell "su -c 'sh /data/local/tmp/baldur-partition.sh --revert'"
 #        adb shell "su -c 'sh /data/local/tmp/baldur-partition.sh --revert --apply'"
 
@@ -41,6 +43,8 @@ GUID_APFS="7C3457EF-0000-11AA-AA11-00306543ECAC"
 DEVICE="/dev/block/sda"
 BACKUP_PATH="/data/local/tmp/sda-gpt-backup.bin"
 MACOS_GIB=129
+MACOS_GIB_SET=0
+ANDROID_GIB=""
 MACOS_MAX=0
 ESP_MIB=1024
 NVRAM_MIB=8
@@ -60,6 +64,7 @@ usage() {
 Usage: baldur-partition.sh [OPTIONS]
 
 Options:
+  --android-gb <N>    Dual-boot mode: keep N GiB for Android userdata (e.g. 128) and give all remaining space to macos
   --macos-gib <N>     macOS APFS partition size in GiB (default: 129; >= 129 required for 128 GiB prebuilt disk)
   --macos-max         Single-OS macOS mode: shrink userdata to 1 GiB placeholder and give all remaining space to macos
   --esp-mib <N>       macos_esp FAT32 size in MiB (default: 1024)
@@ -91,9 +96,15 @@ fmt_gib() {
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --android-gb|--android-gib)
+            [ $# -ge 2 ] || die "$1 requires an argument"
+            ANDROID_GIB="$2"
+            shift 2
+            ;;
         --macos-gib)
             [ $# -ge 2 ] || die "--macos-gib requires an argument"
             MACOS_GIB="$2"
+            MACOS_GIB_SET=1
             shift 2
             ;;
         --macos-max)
@@ -151,9 +162,18 @@ done
 is_uint "$MACOS_GIB" || die "--macos-gib must be a positive integer"
 is_uint "$ESP_MIB" || die "--esp-mib must be a positive integer"
 is_uint "$NVRAM_MIB" || die "--nvram-mib must be a positive integer"
+if [ -n "$ANDROID_GIB" ]; then
+    is_uint "$ANDROID_GIB" || die "--android-gb must be a positive integer"
+    [ "$MACOS_MAX" -eq 0 ] || die "--android-gb cannot be combined with --macos-max"
+    [ "$MACOS_GIB_SET" -eq 0 ] || die "--android-gb cannot be combined with --macos-gib"
+fi
 
 if [ "$MODE" = "split" ]; then
-    [ "$MACOS_GIB" -ge 65 ] || die "--macos-gib must be >= 65 (recommended: 129 for the 128 GiB prebuilt disk)"
+    if [ -n "$ANDROID_GIB" ]; then
+        [ "$ANDROID_GIB" -ge "$MIN_USERDATA_GIB" ] || die "--android-gb must be >= $MIN_USERDATA_GIB"
+    else
+        [ "$MACOS_GIB" -ge 65 ] || die "--macos-gib must be >= 65 (recommended: 129 for the 128 GiB prebuilt disk)"
+    fi
     [ "$ESP_MIB" -ge 512 ] || die "--esp-mib must be >= 512 (default: 1024)"
     [ "$NVRAM_MIB" -ge 4 ] || die "--nvram-mib must be >= 4 (default: 8)"
 fi
@@ -374,21 +394,22 @@ ESP_SECTORS=$((ESP_MIB * SECTORS_PER_MIB))
 NVRAM_SECTORS=$((NVRAM_MIB * SECTORS_PER_MIB))
 ALIGNED_END=$(( ((LAST_USABLE + 1) / ALIGN_SECTORS) * ALIGN_SECTORS ))
 
-if [ "$MACOS_MAX" -eq 1 ]; then
-    # Single-OS macOS mode: keep a 1 GiB aligned userdata placeholder (preserving GPT slot layout & --revert)
-    # and allocate all remaining aligned capacity to macos.
-    PLACEHOLDER_UD_SECTORS=$((MIN_USERDATA_GIB * SECTORS_PER_GIB))
-    ESP_START=$(( ((UD_START + PLACEHOLDER_UD_SECTORS + ALIGN_SECTORS - 1) / ALIGN_SECTORS) * ALIGN_SECTORS ))
+if [ "$MACOS_MAX" -eq 1 ] || [ -n "$ANDROID_GIB" ]; then
+    # Fixed-Android mode (--android-gb N) or Single-OS mode (--macos-max -> 1 GiB placeholder):
+    # keep an 8 MiB-aligned Android userdata of target size and give all remaining aligned capacity to macos.
+    TARGET_UD_GIB="${ANDROID_GIB:-$MIN_USERDATA_GIB}"
+    TARGET_UD_SECTORS=$((TARGET_UD_GIB * SECTORS_PER_GIB))
+    ESP_START=$(( ((UD_START + TARGET_UD_SECTORS + ALIGN_SECTORS - 1) / ALIGN_SECTORS) * ALIGN_SECTORS ))
     NEW_UD_END=$((ESP_START - 1))
     ESP_END=$((ESP_START + ESP_SECTORS - 1))
     NVRAM_START=$((ESP_END + 1))
     NVRAM_END=$((NVRAM_START + NVRAM_SECTORS - 1))
     MACOS_START=$((NVRAM_END + 1))
     MACOS_END=$((ALIGNED_END - 1))
-    [ "$MACOS_END" -gt "$MACOS_START" ] || die "Insufficient space on $DEVICE for --macos-max"
+    [ "$MACOS_END" -gt "$MACOS_START" ] || die "Insufficient space on $DEVICE for requested userdata size (${TARGET_UD_GIB} GiB)"
     MACOS_SECTORS=$((MACOS_END - MACOS_START + 1))
     MACOS_GIB=$((MACOS_SECTORS / SECTORS_PER_GIB))
-    [ "$MACOS_GIB" -ge 129 ] || die "--macos-max yielded ${MACOS_GIB} GiB < 129 GiB minimum"
+    [ "$MACOS_GIB" -ge 129 ] || die "Remaining macOS space yielded ${MACOS_GIB} GiB < 129 GiB minimum"
 else
     [ "$MACOS_GIB" -ge 129 ] || die "--macos-gib=$MACOS_GIB is too small: the prebuilt 128 GiB system disk plus its 4 MiB header needs >= 129 GiB"
     MACOS_SECTORS=$((MACOS_GIB * SECTORS_PER_GIB))
@@ -435,7 +456,13 @@ if [ "$APPLY" -eq 0 ]; then
     echo "DRY-RUN OK. No changes were written."
     echo "Back up your Android personal files first (userdata will be formatted once in Recovery),"
     echo "then re-run with --apply:"
-    echo "  adb shell \"su -c 'sh /data/local/tmp/baldur-partition.sh --macos-gib $MACOS_GIB --apply'\""
+    if [ -n "$ANDROID_GIB" ]; then
+        echo "  adb shell \"su -c 'sh /data/local/tmp/baldur-partition.sh --android-gb $ANDROID_GIB --apply'\""
+    elif [ "$MACOS_MAX" -eq 1 ]; then
+        echo "  adb shell \"su -c 'sh /data/local/tmp/baldur-partition.sh --macos-max --apply'\""
+    else
+        echo "  adb shell \"su -c 'sh /data/local/tmp/baldur-partition.sh --macos-gib $MACOS_GIB --apply'\""
+    fi
     exit 0
 fi
 

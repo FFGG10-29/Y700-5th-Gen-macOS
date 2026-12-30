@@ -247,6 +247,12 @@ struct WifiAwdlBridge {
   // An AWDL action frame of another station came since the bring-up. Those need no selection (WMI_MGMT_RX) and precede
   // any data a peer sends; the selection also takes en0's unicast frames past the reorder unit, so it waits for one.
   bool peerHeard = false;
+  // Idle-spin circuit breaker: when nonzero, tear down VDEV 1 after this many ms with no peer/data/action activity
+  // so awdl0 cannot starve en0 airtime at 100% duty cycle when sharingd/airportd wakes it with no peer present.
+  uint32_t idleTeardownMs = 0;
+  bool idleSuspended = false;
+  uint64_t lastActivityMs = 0;
+  uint32_t idleTeardowns = 0;
   bool startRespSeen = false;
   uint32_t startRespStatus = 0;
   bool stopEvtSeen = false;
@@ -316,6 +322,8 @@ struct WifiAwdlBridge {
     vdevDeleteStuck = false;
     rxFilterMask = 0;
     peerHeard = false;
+    idleSuspended = false;
+    lastActivityMs = 0;
     startRespSeen = false;
     stopEvtSeen = false;
     deleteRespSeen = false;
@@ -372,6 +380,13 @@ struct WifiAwdlBridge {
   // ---- Producer side (called under gAwdlTxLock) ----
   void setDesiredConfig(const sm8750_wifi_awdl_config &cfg)
   {
+    const bool wasEnabled = desiredEnabled;
+    const uint32_t prevFreq = desiredFreq;
+    const uint8_t prevBw = desiredBwMhz;
+    const uint8_t prevPresence = desiredPresenceMode;
+    uint8_t prevSelf[6], prevBss[6];
+    macCopy(prevSelf, desiredSelfMac);
+    macCopy(prevBss, desiredBssid);
     desiredEnabled = cfg.enabled != 0;
     desiredSyncEnabled = cfg.sync_enabled;
     desiredPresenceMode = cfg.presence_mode;
@@ -396,6 +411,10 @@ struct WifiAwdlBridge {
     for (unsigned i = 0; i < 6; ++i) bssOr |= cfg.bssid[i];
     if (bssOr) macCopy(desiredBssid, cfg.bssid);
     else macCopy(desiredBssid, kAwdlDefaultBssid);
+    const bool changed = !desiredEnabled || !wasEnabled || desiredFreq != prevFreq || desiredBwMhz != prevBw ||
+                         desiredPresenceMode != prevPresence || !macEquals(prevSelf, desiredSelfMac) ||
+                         !macEquals(prevBss, desiredBssid);
+    if (changed) idleSuspended = false;
     configDirty = true;
     bringupFailures = 0;
     bringupBackoffUntilMs = 0;
@@ -434,6 +453,8 @@ struct WifiAwdlBridge {
     it.length = uint16_t(len);
     __builtin_memcpy(it.frame, frame, len);
     ++actionCount;
+    idleSuspended = false;
+    lastActivityMs = lastStepMs;
     return true;
   }
 
@@ -450,6 +471,8 @@ struct WifiAwdlBridge {
     it.length = uint16_t(len);
     if (len) __builtin_memcpy(it.payload, payload, len);
     ++dataCount;
+    idleSuspended = false;
+    lastActivityMs = lastStepMs;
     return true;
   }
 
@@ -461,6 +484,10 @@ struct WifiAwdlBridge {
     macCopy(c.mac, mac);
     c.flags = flags;
     ++peerCmdCount;
+    if (add) {
+      idleSuspended = false;
+      lastActivityMs = lastStepMs;
+    }
     return true;
   }
 
@@ -510,7 +537,7 @@ struct WifiAwdlBridge {
   // Off is left for a bring-up, now or after the back-off.
   bool bringupDue() const
   {
-    return radioReady && dmaReady && desiredEnabled && !shuttingDown && !vdevDeleteStuck &&
+    return radioReady && dmaReady && desiredEnabled && !idleSuspended && !shuttingDown && !vdevDeleteStuck &&
            bringupFailures < kAwdlMaxBringupFailures;
   }
   // The queues say nothing here: only a running vdev empties them, and step() drops them when none is coming.
@@ -700,6 +727,7 @@ struct WifiAwdlBridge {
           if (macEquals(av.srcMac, activeSelfMac)) return true;
           ++stats.rx_action;
           peerHeard = true;
+          lastActivityMs = nowMs;
           if (activeVdevType == kWmiVdevTypeAp && state == AwdlState::Running) requestHwPeer(av.srcMac, nowMs);
           if (io && io->onRxAction) {
             sm8750_wifi_awdl_rx_action meta{};
@@ -729,6 +757,7 @@ struct WifiAwdlBridge {
     return awdlForEachRxData(meta, frame, length, rxFilter(), [&](const AwdlRxData &view) {
       if (macEquals(view.srcMac, activeSelfMac)) return;
       ++stats.rx_data;
+      lastActivityMs = lastStepMs;
       if (view.strippedRfc1042) ++stats.rx_rfc1042_stripped;
       if (view.fromAmsdu) ++rxAmsduSubframes;
       if (io.onRxData) {
@@ -963,6 +992,13 @@ struct WifiAwdlBridge {
 
     case AwdlState::Running: {
       if (!desiredEnabled || shuttingDown) {
+        enterState(AwdlState::TeardownPeers, nowMs);
+        return;
+      }
+      if (idleTeardownMs > 0u && actionCount == 0u && dataCount == 0u && mgmtInFlight == 0u && dataWmiInFlight == 0u &&
+          nowMs >= lastActivityMs + idleTeardownMs) {
+        idleSuspended = true;
+        ++idleTeardowns;
         enterState(AwdlState::TeardownPeers, nowMs);
         return;
       }
@@ -1229,6 +1265,7 @@ struct WifiAwdlBridge {
   void enterState(AwdlState s, uint64_t nowMs)
   {
     if (state == AwdlState::Running && s != AwdlState::Running) cancelRetryWaitSlots();
+    if (s == AwdlState::Running) lastActivityMs = nowMs;
     state = s;
     subStep = 0;
     stateEnteredMs = nowMs;

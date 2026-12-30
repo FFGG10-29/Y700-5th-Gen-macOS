@@ -145,7 +145,7 @@ struct Args {
   uint32_t deadlineMs;
   uint32_t l7, l7wait, l7hold, l7tries, l7scans, l7frame, l7step, l7file, l7cands;
   bool nativeBoot, currentJoinReceipt;
-  uint32_t l8, l8status, l8blocks, l8tracems, awdlTx;
+  uint32_t l8, l8status, l8blocks, l8tracems, awdlTx, awdlIdleMs;
   uint32_t sleepOff, rejoin, dropTest, clientWaitMs;
   uint32_t restart, restartCap, crashTest, fastRestart, haltWatch, ps, psIdleMs, linkRest, bgScanS, phy, apple80211;
   uint32_t rxba, reoPool, kickoutEnds;
@@ -193,7 +193,7 @@ void readArgs()
   gArgs.iova = bootArg("sm8750-wifi-iova", 0);
   // Level 6 needs the firmware's radio running, which is what level 5's last three messages do.
   gArgs.mode = bootArg("sm8750-wifi-mode", gArgs.level >= 6 ? 1 : 0);
-  gArgs.shadow = bootArg("sm8750-wifi-shadow", 0);
+  gArgs.shadow = bootArg("sm8750-wifi-shadow", 1);
   gArgs.qmiTimeoutMs = bootArg("sm8750-wifi-qmitimeout", kWlfwTimeoutMs);
   if (gArgs.qmiTimeoutMs < 1000 || gArgs.qmiTimeoutMs > 60000) gArgs.qmiTimeoutMs = kWlfwTimeoutMs;
   gArgs.wmiTimeoutMs = bootArg("sm8750-wifi-wmitimeout", kWmiTimeoutMs);
@@ -225,7 +225,7 @@ void readArgs()
   gArgs.ras = bootArg("sm8750-wifi-ras", 1);
   // After wifi-4a (docs §10.24), each on by default with its A/B:
   // sm8750-wifi-rddm=0: no crash dump segments for the chip (WifiRddm.h);
-  gArgs.rddm = bootArg("sm8750-wifi-rddm", 1);
+  gArgs.rddm = bootArg("sm8750-wifi-rddm", 0);
   // sm8750-wifi-defer=0: every line printed at once, even while the firmware starts (see note() below); =2: held, and printed only
   //   when the ladder stops, with no helper thread (the fifth round's way); =3: held during levels 4 and 5, then printed at once;
   gArgs.defer = bootArg("sm8750-wifi-defer", 1);
@@ -287,6 +287,9 @@ void readArgs()
   // sm8750-wifi-awdl-tx=0 (default): proven WCN7860 WMI_VDEV_TYPE_STA + NativeWifi path;
   // =1: experimental WMI_VDEV_TYPE_AP + TCL Bank 1 RAW path (triggers Q6 assert on stock WCN7860 FW, #11).
   gArgs.awdlTx = bootArg("sm8750-wifi-awdl-tx", 0);
+  // sm8750-wifi-awdl-idle-ms=15000 (default): tear down AWDL VDEV 1 after 15 s of no peer/TX/RX activity so
+  // sharingd/airportd cannot trap WCN7860 in a 100% duty-cycle loop starving en0 (0 disables idle teardown).
+  gArgs.awdlIdleMs = bootArg("sm8750-wifi-awdl-idle-ms", 15000);
   // For daily use (after boot 10i): sm8750-wifi-sleepoff=1 powers the radio off at a system sleep, as every level before 8 does
   // (and it stays off until the next boot); by default at level 8 the radio stays on through the sleep (suspend-to-idle: the
   // chip keeps its association by itself, or the rejoin below takes it up again at the wake). sm8750-wifi-rejoin=0: when an
@@ -5121,13 +5124,13 @@ __attribute__((noinline)) void awdlPublishProperty(IOService *owner, uint64_t no
   const sm8750_wifi_awdl_stats &s = gAwdlBridge->stats;
   char line[512];
   snprintf(line, sizeof line,
-           "state=%u.%u up=%u type=%u freq=%u st=%u peers=%u tsf=%u rx_act=%u tx_act=%u/%u(to=%u,st=%u) rx_data=%u(snap=%u,amsdu=%u) tx_data=%u/%u(ok=%u,er=%u,rt=%u,fw=%u,r=%#x) tcl=%u(ok=%u,er=%u,fw=%u) td=%u rxf=%#x dp=rxd:%u/reo:%u/err:%u/rxe:%u ed=%u/%u/%u(c=%u/%u,p=%u,e=%u,d=%u,l=%u,i13=%#x,fc=%#x) lr=%u/%u reo_rx=%u",
+           "state=%u.%u up=%u type=%u freq=%u st=%u peers=%u tsf=%u rx_act=%u tx_act=%u/%u(to=%u,st=%u) rx_data=%u(snap=%u,amsdu=%u) tx_data=%u/%u(ok=%u,er=%u,rt=%u,fw=%u,r=%#x) tcl=%u(ok=%u,er=%u,fw=%u) td=%u(idle=%u,susp=%u) rxf=%#x dp=rxd:%u/reo:%u/err:%u/rxe:%u ed=%u/%u/%u(c=%u/%u,p=%u,e=%u,d=%u,l=%u,i13=%#x,fc=%#x) lr=%u/%u reo_rx=%u",
            st, unsigned(gAwdlBridge->subStep), s.vdev_up, s.vdev_type, s.freq_mhz, s.last_start_status, s.peers_active,
            s.hw_tsf_seen, s.rx_action, s.tx_action_ok, s.tx_action_err, s.tx_action_timeout, s.last_tx_act_status,
            s.rx_data, s.rx_rfc1042_stripped, gAwdlBridge->rxAmsduSubframes, s.tx_data_ok, s.tx_data_drop,
            s.tx_data_tqm_ok, s.tx_data_tqm_err, gAwdlBridge->txDataRetries, s.tx_data_fw_rel, s.last_tx_data_reason,
            gDp.st.awdlTxFrames, gDp.st.awdlTxAcked, gDp.st.awdlTxNotAcked, gDp.st.awdlTxFwReleased,
-           s.teardowns, unsigned(gAwdlBridge->rxFilterMask),
+           s.teardowns, gAwdlBridge->idleTeardowns, unsigned(gAwdlBridge->idleSuspended), unsigned(gAwdlBridge->rxFilterMask),
            gDp.st.relBySource[kDpRelSrcRxdma], gDp.st.relBySource[kDpRelSrcReo],
            gHttPlanned ? gHtt.errorsSeen : 0u, gDp.st.rxErrors, gDp.st.errDstDelivered, gDp.st.errDstLinks,
            gDp.st.errDstBufRecycled, gDp.st.errDstCoalesced, gDp.st.errDstCoalesceDrop, gDp.st.lastErrDstPush,
@@ -5156,6 +5159,7 @@ __attribute__((noinline)) void awdlRadioUp(IOService *owner, uint32_t chains)
   if (!gAwdlBridge || !gAwdlInbox || !gAwdlCallLock || !gAwdlTxLock) return;
   gAwdlDmaFailed = false;
   gAwdlBridge->useTclRawTx = (gArgs.awdlTx != 0);
+  gAwdlBridge->idleTeardownMs = gArgs.awdlIdleMs;
   gAwdlBridge->setRadioReady(true, chains, kWmiPdevIdSoc);
   IOLockLock(gAwdlCallLock);
   IOLockLock(gAwdlTxLock);

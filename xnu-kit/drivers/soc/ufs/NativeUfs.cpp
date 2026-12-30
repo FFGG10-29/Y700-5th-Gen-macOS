@@ -770,11 +770,41 @@ static void hostRequeueLater (unsigned slotIndex)
 // native-ufs-perf=1: the link as the boot firmware left it, once after the bring-up.
 static bool gPerf = false;
 
+// UFSHCI UTRIACR (0x4C) interrupt aggregation: batches UTRCS interrupts under load.
+static constexpr uint32_t kUfsRegUtriacr     = 0x4Cu;
+static constexpr uint32_t kUtriacrEnable     = 1u << 31;
+static constexpr uint32_t kUtriacrParamWrite = 1u << 24;
+static constexpr uint32_t kUtriacrCtrTmrRst  = 1u << 16;
+static bool gUfsIacrEnabled = false;
+
+static void hostProgramIacr (void)
+{
+  uint32_t en = 1u, cnt = 8u, to = 3u; // default: 8 completions or 120 us (3 * 40 us)
+  (void)PE_parse_boot_argn ("native-ufs-iacr", &en, sizeof (en));
+  if (!en) {
+    gUfsIacrEnabled = false;
+    hostWrite (kUfsRegUtriacr, 0u);
+    return;
+  }
+  (void)PE_parse_boot_argn ("native-ufs-iacr-cnt", &cnt, sizeof (cnt));
+  (void)PE_parse_boot_argn ("native-ufs-iacr-to", &to, sizeof (to));
+  if (cnt < 1u) cnt = 1u; else if (cnt > 31u) cnt = 31u;
+  if (to < 1u) to = 1u; else if (to > 255u) to = 255u;
+  const uint32_t val = kUtriacrEnable | kUtriacrParamWrite | ((cnt & 0x1Fu) << 8) | (to & 0xFFu);
+  hostWrite (kUfsRegUtriacr, val);
+  gUfsIacrEnabled = true;
+  IOLog ("NativeUfs: UTRIACR enabled (cnt=%u, timeout=%u*%uus=%uus, reg=0x%08x)\n",
+         cnt, to, 40u, to * 40u, val);
+}
+
 static void hostInterrupt (void *)
 {
   __atomic_add_fetch (&gIrqCount, 1, __ATOMIC_RELEASE);
   __atomic_fetch_add (&native_ufs_irqs, 1, __ATOMIC_RELAXED);
   gAsyncEngine.handleInterrupt ();
+  if (gUfsIacrEnabled) {
+    hostWrite (kUfsRegUtriacr, kUtriacrEnable | kUtriacrCtrTmrRst);
+  }
 }
 
 // Zero copy (RootCommands.h): a kernel page's physical address, if the storage stream can reach it (gDmaLimit, from the SMMU's
@@ -853,6 +883,7 @@ static void hostEnableInterrupt (void)
   uint64_t router = 0;
   if (armcpu_spi_attach (kUfsIrq, false, hostInterrupt, nullptr, &readback, &router) != kIOReturnSuccess) return;
   hostWrite (0x20, kUfsIrqUtrcs);
+  hostProgramIacr ();
   gUfsQueue.enableInterrupts ();
   if (armcpu_spi_set_enabled (kUfsIrq, true) != kIOReturnSuccess) {
     gUfsQueue.maskInterrupts ();

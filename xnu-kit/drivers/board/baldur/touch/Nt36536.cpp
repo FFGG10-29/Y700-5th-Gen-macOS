@@ -402,6 +402,30 @@ class BaldurTouchHID : public IOService {
     uint32_t spiReadMaxUs = 0;
     uint64_t penFrames = 0;
     uint32_t penReleases = 0, penIdFrames = 0, penBadChecksums = 0;
+    uint64_t lastBoostAbs = 0;
+    uint64_t boostMinGapAbs = 0;
+    bool boostConfigInit = false;
+
+    void triggerInputBoost() {
+        if (!boostConfigInit) {
+            uint32_t gapMs = 32u;
+            (void)PE_parse_boot_argn("baldur-touch-boost-ms", &gapMs, sizeof(gapMs));
+            if (gapMs > 500u) gapMs = 500u;
+            if (gapMs > 0u) {
+                nanoseconds_to_absolutetime(uint64_t(gapMs) * 1000000ULL, &boostMinGapAbs);
+            } else {
+                boostMinGapAbs = 0;
+            }
+            boostConfigInit = true;
+        }
+        if (boostMinGapAbs > 0) {
+            const uint64_t now = mach_absolute_time();
+            if (lastBoostAbs != 0 && (now - lastBoostAbs) < boostMinGapAbs) return;
+            lastBoostAbs = now;
+        }
+        sm8750_cpu_input_boost();
+        sm8750_gpu_input_boost();
+    }
 
     // Native multi-touch screen (TouchScreenHid.h, TouchNative.h) and dev-only injection
     // (lenzhang/UniXNU-xiaomipad8pro@ba3f4c833e93e47a319d8a6668f6b2baf06d4311, 8 ms frame step).
@@ -451,7 +475,7 @@ class BaldurTouchHID : public IOService {
     }
     void sendPen(){
         if(!pen)return;
-        if(penReport[1]){sm8750_cpu_input_boost();sm8750_gpu_input_boost();}
+        if(penReport[1]){triggerInputBoost();}
         if(penReportBuf){
             memcpy(penReportBuf->getBytesNoCopy(),penReport,sizeof(penReport));
             pen->handleReport(penReportBuf);
@@ -873,7 +897,7 @@ void BaldurTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
         nc[outCount++] = NativeContact{uint8_t(id), pts[i].palm, pts[i].px, pts[i].py};
     }
     contactsDown = outCount != 0;
-    if (outCount) { sm8750_cpu_input_boost(); sm8750_gpu_input_boost(); }
+    if (outCount) { triggerInputBoost(); }
     if (!screen) return;
     NativeOut no;
     nativeUpdate(nativeRouter, nc, outCount, width, height, no);

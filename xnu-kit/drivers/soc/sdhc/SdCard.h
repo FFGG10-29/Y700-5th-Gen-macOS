@@ -16,12 +16,13 @@ inline uint32_t registerBits(const uint32_t r[4], unsigned start, unsigned size)
 
 struct Csd {
   uint64_t blocks = 0;            // of 512 bytes
-  bool blockAddressed = false;    // SDHC and SDXC take block numbers, SDSC byte addresses
+  bool blockAddressed = false;    // SDHC, SDXC and SDUC take block numbers; SDSC takes byte addresses
+  bool ultraCapacity = false;     // CSD v3.0 (SDUC): requires CMD22 38-bit address extension before data transfers
   bool writeProtected = false;    // PERM_WRITE_PROTECT or TMP_WRITE_PROTECT
   bool switchClass = false;       // command class 10: CMD6
 };
 
-// Section 5.3. Version 3 (SDUC) needs CMD22 in every transfer, which this driver does not send.
+// Section 5.3: CSD v1.0 (SDSC), v2.0 (SDHC/SDXC up to 2 TiB), and v3.0 (SDUC > 2 TiB, 28-bit C_SIZE).
 inline bool decodeCsd(const uint32_t r[4], Csd &csd)
 {
   csd = Csd();
@@ -34,6 +35,10 @@ inline bool decodeCsd(const uint32_t r[4], Csd &csd)
   } else if (version == 1) {
     csd.blocks = (registerBits(r, 48, 22) + 1ull) << 10;
     csd.blockAddressed = true;
+  } else if (version == 2) {
+    csd.blocks = (registerBits(r, 48, 28) + 1ull) << 10;
+    csd.blockAddressed = true;
+    csd.ultraCapacity = true;
   } else {
     return false;
   }

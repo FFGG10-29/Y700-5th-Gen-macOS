@@ -108,7 +108,7 @@ constexpr uint32_t kR1Locked = 1u << 25;
 constexpr uint32_t kR1ReadyForData = 1u << 8;
 constexpr unsigned kStateTransfer = 4;
 constexpr uint32_t kOcrWindow = 3u << 17;   // 2.9 V to 3.1 V: the supply runs at 2.96 V
-constexpr uint32_t kOcrHighCapacity = 1u << 30, kOcrSignal18 = 1u << 24, kOcrReady = 1u << 31;
+constexpr uint32_t kOcrHighCapacity = 1u << 30, kOcrXpc = 1u << 28, kOcrHo2t = 1u << 27, kOcrSignal18 = 1u << 24, kOcrReady = 1u << 31;
 
 struct CardInfo {
   uint32_t cid[4] = {};
@@ -234,7 +234,7 @@ class Host {
       // Auto-CMD12 stops multiple-block reads and writes cleanly at the controller.
       if (c.blocks > 1) mode |= kModeMulti | kModeAuto12;
     }
-    io.w8(kTimeoutControl, 0xf);
+    io.w8(kTimeoutControl, 0xe);   // SDHCI spec max valid data timeout (TMCLK * 2^27); 0xf is reserved
     io.w32(kArgument, c.argument);
     io.w16(kTransferMode, mode);
     io.w16(kCommand, uint16_t(c.opcode << 8 | (data ? 0x20 : 0) | replyFlags(c.reply)));
@@ -331,12 +331,12 @@ class Host {
     uint32_t r = 0;
     // CMD8: 2.7 to 3.6 V and a check pattern; a card older than version 2.00 does not answer.
     const bool v2 = command(8, 0x1aa, Reply::r6, &r) == Result::ok && (r & 0xfff) == 0x1aa;
-    const uint32_t ask = kOcrWindow | (v2 ? kOcrHighCapacity | (try18 ? kOcrSignal18 : 0) : 0);
+    const uint32_t ask = kOcrWindow | (v2 ? kOcrHighCapacity | kOcrXpc | kOcrHo2t | (try18 ? kOcrSignal18 : 0) : 0);
     Result e = Result::ok;
-    for (unsigned ms = 0;; ms += 10) {   // sd_ops.c: every 10 ms for 2 s
+    for (unsigned ms = 0;; ms += 10) {   // allow up to 3 s for high-capacity (2 TB) multi-die FTL cold init
       if ((e = application(0, 41, ask, Reply::r3, &r)) != Result::ok) return e;
       if (r & kOcrReady) break;
-      if (ms >= 2000) return Result::noResponse;
+      if (ms >= 3000) return Result::noResponse;
       io.sleepMs(10);
     }
     if ((r & kOcrSignal18) && (ask & kOcrSignal18)) {
@@ -367,16 +367,23 @@ class Host {
     const bool switches = card.csd.switchClass && (data[0] & 0xf) >= 1;   // SCR: SD_SPEC 1.10 and later
     card.wide = data[1] & 4;                                             // SCR: SD_BUS_WIDTHS
     if (card.uhs && !card.wide) return Result::unsupported;
-    uint8_t support = 0;
+    uint8_t support = 0, currSupport = 0;
     if (switches) {
       if ((e = readRegister(6, 0x00ffffff, 64)) != Result::ok) return e;
       support = io.data()[13];
+      currSupport = io.data()[7];   // CMD6 Group 4 (Current Limit): bit 1 = 400 mA, bit 2 = 600 mA
     }
     if (card.wide && (e = application(card.rca, 6, 2, Reply::r1)) != Result::ok) return e;
     card.speed = card.uhs ? pickUhs(support, io.r32(kCaps1) & kCap1Sdr50Tuning) : (support & 2) ? Speed::sdr25 : Speed::sdr12;
     if (!setTiming(Speed::sdr12, kIdentifyHz, card.wide)) return Result::clock;
     if (card.speed != Speed::sdr12) {
-      if ((e = readRegister(6, 0x80fffff0u | unsigned(card.speed), 64)) != Result::ok) return e;
+      uint32_t currLimit = 0xfu;   // default: no change (200 mA)
+      if (card.uhs) {
+        if (currSupport & (1u << 2)) currLimit = 2u;       // 600 mA (PMH0101 LDO9 supports up to 800 mA)
+        else if (currSupport & (1u << 1)) currLimit = 1u;  // 400 mA
+      }
+      const uint32_t swArg = 0x80ff0ff0u | (currLimit << 12) | unsigned(card.speed);
+      if ((e = readRegister(6, swArg, 64)) != Result::ok) return e;
       if ((io.data()[16] & 0xf) != unsigned(card.speed)) card.speed = Speed::sdr12;   // refused: the card stays in its default
     }
     card.hz = uhsHz(card.speed);
@@ -451,13 +458,14 @@ public:
     setGcc(kGccAhb, 1, 0);
   }
 
-  // Identifies the card; leaves it selected at its final clock. When the switch to 1.8 V fails the card is powered off and opened
-  // again at 3 V (mmc_sd_get_cid).
+  // Identifies the card; leaves it selected at its final clock. When 1.8 V switching or UHS-I bring-up fails with a bus/power error,
+  // power-cycle the card and fall back cleanly to 3.0 V High Speed (mmc_sd_get_cid).
   Result open(CardInfo &card)
   {
     card = CardInfo();
     Result e = openCard(card, true);
-    if (e != Result::power || io.gone()) return e;
+    if (e == Result::ok || io.gone() || (e != Result::power && !card.uhs)) return e;
+    if (e == Result::locked || e == Result::unsupported) return e;
     stop();
     if ((e = start()) != Result::ok) return e;
     card = CardInfo();
@@ -482,8 +490,14 @@ public:
   // state, MMC_MAX_RETRIES (5) times.
   Result read(const CardInfo &card, uint64_t block, uint16_t blocks)
   {
+    if (!card.csd.ultraCapacity && (block >> 32) != 0) return Result::unsupported;
     Result e = Result::ok;
     for (unsigned attempt = 0; attempt <= 5; ++attempt) {
+      if (card.csd.ultraCapacity) {
+        e = command(22, uint32_t(block >> 32), Reply::r1);
+        if (e == Result::gone) return e;
+        if (e != Result::ok) continue;
+      }
       Command c{uint8_t(blocks > 1 ? 18 : 17), uint32_t(card.csd.blockAddressed ? block : block * kBlock), Reply::r1, kBlock, blocks, false};
       e = issue(c);
       if (e == Result::ok && (c.r[0] & kR1Errors)) e = Result::card;
@@ -499,8 +513,14 @@ public:
   Result write(const CardInfo &card, uint64_t block, uint16_t blocks)
   {
     if (card.csd.writeProtected) return Result::locked;
+    if (!card.csd.ultraCapacity && (block >> 32) != 0) return Result::unsupported;
     Result e = Result::ok;
     for (unsigned attempt = 0; attempt <= 5; ++attempt) {
+      if (card.csd.ultraCapacity) {
+        e = command(22, uint32_t(block >> 32), Reply::r1);
+        if (e == Result::gone) return e;
+        if (e != Result::ok) continue;
+      }
       Command c{uint8_t(blocks > 1 ? 25 : 24), uint32_t(card.csd.blockAddressed ? block : block * kBlock), Reply::r1, kBlock, blocks, true};
       e = issue(c);
       if (e == Result::ok && (c.r[0] & kR1Errors)) e = Result::card;

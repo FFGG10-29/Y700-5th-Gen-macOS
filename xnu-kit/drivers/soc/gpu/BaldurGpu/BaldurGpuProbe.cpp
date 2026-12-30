@@ -1682,7 +1682,7 @@ volatile uint32_t gGpuPmResumes    = 0u;
 static volatile uint32_t gGpuIdleUtilPct = 85u; // non-touch GPU DCVS target utilization (50..90%, E3 ABBA default 85 avoids ACV perfmode trap)
 static volatile uint32_t gGpuDcvsWakeLow = 0u;  // 0=normal 16ms DCVS tick (no sub-OPP-5 submit wakeup storm), 1=legacy wakeup
 static volatile uint32_t gGpuIdleBackoff = 1u;  // 1=adaptive 16ms->100ms->250ms idle worker backoff with instant submit wakeup (`gpu-idle-backoff`)
-static volatile uint32_t gGpuSubmitUche  = 1u;  // 1=UCHE flush+inv+WFI every submit (default), 0=space-switch only (`gpu-submit-uche`)
+static volatile uint32_t gGpuSubmitUche  = 0u;  // 0=space-switch only (default), 1=UCHE flush+inv+WFI every submit (`gpu-submit-uche`)
 static volatile uint32_t gGpuWorkerSlow  = 0u;  // 1 while worker sleeps in idle backoff (>16ms); cleared on wakeup
 static volatile uint64_t gGpuSlowSleeps  = 0ULL;
 static volatile uint32_t gGpuAbqOn       = 0u;  // T-4.1c: GMU Quantized AB (`gpu abq on|off|status`), default OFF for E3 A/B
@@ -4313,7 +4313,7 @@ void runGpuProbe(void *arg, wait_result_t) {
                     uint32_t minbwBoot = 0u;
                     uint32_t abqBoot = 0u;
                     uint32_t backoffBoot = 1u;
-                    uint32_t submitUcheBoot = 1u;
+                    uint32_t submitUcheBoot = 0u;
                     (void)PE_parse_boot_argn("gpu-dcvs", &dcvsBoot, sizeof(dcvsBoot));
                     (void)PE_parse_boot_argn("gpu-ifpc", &ifpcBoot, sizeof(ifpcBoot));
                     (void)PE_parse_boot_argn("gpu-minbw", &minbwBoot, sizeof(minbwBoot));

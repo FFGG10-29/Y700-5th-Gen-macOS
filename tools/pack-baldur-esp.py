@@ -37,6 +37,12 @@ LOW_2G_OUTSIDE_SPANS: tuple[tuple[int, int], ...] = (
     (0xC2200000, 0x15600000),  # 342 MiB (above ramoops 0xC2000000..0xC20C0000 with guard)
     (0xDFE00000, 0x0E200000),  # 226 MiB (0xEE000000..0xF0000000 reserved for 32 MiB ext DP scanout)
 )
+LOW_2G_OUTSIDE_SPANS_NO_EXT_DP: tuple[tuple[int, int], ...] = (
+    (0x9D000000, 0x02C00000),  # 44 MiB
+    (0xA5A00000, 0x01600000),  # 22 MiB
+    (0xC2200000, 0x15600000),  # 342 MiB
+    (0xDFE00000, 0x10200000),  # 258 MiB (+32 MiB reclaimed when --without ext-dp is passed)
+)
 EXT_DP_SCANOUT_BASE = 0xEE000000
 EXT_DP_SCANOUT_SIZE = 0x02000000  # 32 MiB: fits 3072x1920x4 (22.5 MiB) & 3840x2160x4 (31.6 MiB)
 
@@ -96,7 +102,9 @@ def main() -> None:
                     help="Turn on this opt-in driver or power feature, off by default (repeatable)")
     ap.add_argument("--ufs-ahit", type=int, default=None,
                     help="Opt-in UFS auto-hibernate idle timer in ms (native-ufs-ahit=MS, 1..100000; 0 = off)")
-    ap.add_argument("--without", action="append", default=[], choices=("sdhc", "sdhc-write", "gpu-ifpc"),
+    ap.add_argument("--charge-limit", type=int, default=80,
+                    help="Bypass charge limit percentage (baldur-charge-limit=N, 55..100; 0 = off; default: 80)")
+    ap.add_argument("--without", action="append", default=[], choices=("sdhc", "sdhc-write", "gpu-ifpc", "ext-dp"),
                     help="Leave out this boot argument, so it stays off (repeatable)")
     ap.add_argument("--trustcache", type=Path, default=None, help="Override trustcache path")
     ap.add_argument("--project-image", type=Path, default=None, help="Packed APFS project image appended to scratch-disk.img")
@@ -113,6 +121,8 @@ def main() -> None:
         args.ufs_ahit = 10 if args.power_profile in ("balanced", "aggressive") else 0
     if args.ufs_ahit != 0 and not (1 <= args.ufs_ahit <= 100000):
         raise SystemExit("--ufs-ahit must be 0 (off) or in 1..100000 ms")
+    if args.charge_limit != 0 and not (55 <= args.charge_limit <= 100):
+        raise SystemExit("--charge-limit must be 0 (off) or in 55..100")
 
     if args.output is None:
         default_name = "baldur-macos-esp.img" if args.ram_gb == 16 else f"baldur-macos-esp-{args.ram_gb}gb.img"
@@ -205,7 +215,9 @@ def main() -> None:
         with_set.add("cpuidle-usb-guard")
     cpuidle_level = 2 if "cpuidle-cluster" in with_set else 1
     buttons_sleep_val = 1 if "buttons-sleep" in with_set else 0
-    wifi_sleepoff_val = 1 if "wifi-sleepoff" in with_set else 0
+    wifi_sleepoff_val = 1 if "wifi-sleepoff" in with_set else 2
+    ext_dp_enabled = "ext-dp" not in args.without
+    outside_spans = LOW_2G_OUTSIDE_SPANS if ext_dp_enabled else LOW_2G_OUTSIDE_SPANS_NO_EXT_DP
 
     adt = board.setdefault("adt", {})
     adt.setdefault("root", {}).setdefault("string", {}).update({
@@ -226,21 +238,26 @@ def main() -> None:
         "baldur-boot-args": (
             "vm_compressor=4 droidvm-timebase-hz=24000000 "
             "panic_on_crash_disabled=1 "
-            "native-gop-display-status=1 native-gop-display-builtin=1 native-gop-display-copy=3 native-gop-display-hz=165 stdio-log=WindowServer"
+            "native-gop-display-status=1 native-gop-display-builtin=1 native-gop-display-copy=3 native-gop-display-hz=165"
             + (
-                " project-image=1 gpuprobe=7 iceagx_client=1 baldur-touch=1"
+                " project-image=1 gpuprobe=0xf7 gpu-submit-uche=0 iceagx_client=1 baldur-touch=1"
                 " baldur-adsp=1 baldur-battery=1 sm8750-sensors=4 sm8750-sensors-axes=a-x+y+z sm8750-rotate=3"
                 " baldur-buttons=2 baldur-backlight=2"
                 " baldur-wifi=1 sm8750-wifi=8 sm8750-wifi-blind=1 sm8750-wifi-l8status=0"
                 " sm8750-wifi-iova=1 sm8750-wifi-apple80211=1 sm8750-wifi-native-boot=1"
-                " sm8750-wifi-phy=3 sm8750-wifi-sheng=0x7b"
+                " sm8750-wifi-phy=3 sm8750-wifi-sheng=0x7b sm8750-wifi-shadow=1 sm8750-wifi-rddm=0"
                 " baldur-bt=1 sm8750-bt=1"
                 " sm8750-rtc=1 baldur-thermal=1 baldur-cpufreq=1"
                 f" baldur-cpuidle={cpuidle_level} baldur-s2idle=1 baldur-s2idle-state=1 baldur-buttons-sleep={buttons_sleep_val} sm8750-wifi-sleepoff={wifi_sleepoff_val}"
-                " baldur-port-events=1 baldur-dp=4 native-gop-display-ext=1"
-                f" native-gop-display-ext-fb={EXT_DP_SCANOUT_BASE:#x}"
-                f" native-gop-display-ext-size={EXT_DP_SCANOUT_SIZE:#x}"
-                " baldur-video=6 baldur-video-vt=1 baldur-audio=3"
+                + (f" baldur-charge-limit={args.charge_limit}" if args.charge_limit > 0 else "")
+                + " baldur-port-events=1"
+                + (
+                    " baldur-dp=4 native-gop-display-ext=1"
+                    f" native-gop-display-ext-fb={EXT_DP_SCANOUT_BASE:#x}"
+                    f" native-gop-display-ext-size={EXT_DP_SCANOUT_SIZE:#x}"
+                    if ext_dp_enabled else ""
+                )
+                + " baldur-video=6 baldur-video-vt=1 baldur-audio=3"
                 " agx-glbundle=2 agx-nmone=0 agx-nmfb=0 agx-nmv2=/"
                 + "".join(f" {arg}" for name, arg in (
                     ("torch", "baldur-torch=2"),
@@ -273,8 +290,8 @@ def main() -> None:
         "kernel-ctrr-to-be-enabled": 0,
         "display-scale": 2,
     })
-    outside_raw = b"".join(struct.pack("<QQ", base, size) for base, size in ram_cfg["outside"])
-    assert len(ram_cfg["outside"]) <= 16, "Exceeds XNU ARM_VM_OUTSIDE_RANGES (16)"
+    outside_raw = b"".join(struct.pack("<QQ", base, size) for base, size in outside_spans)
+    assert len(outside_spans) <= 16, "Exceeds XNU ARM_VM_OUTSIDE_RANGES (16)"
     chosen.setdefault("bytes", {}).update({
         "boot-manifest-hash": "00" * 48,
         "syscfg-v2-data": "ff" * 24,
@@ -414,41 +431,62 @@ def main() -> None:
                 f"(end={idx + len(flag) if idx >= 0 else -1}, total={len(merged_boot_args)})"
             )
 
-    reset_entry = (
-        '[[entry]]\n'
-        'id = "reboot"\n'
-        'title = "Reboot"\n'
-        'type = "action"\n'
-        'action = "reset"\n'
-    ) if args.macos_only else (
-        '[[entry]]\n'
+    debug_boot_args = boot_args + " stdio-log=WindowServer -v"
+    assert len(debug_boot_args) < 250, f"unixnu.toml debug_boot_args too long ({len(debug_boot_args)} B)"
+
+    android_entry = "" if args.macos_only else (
+        '\n[[entry]]\n'
         'id = "android"\n'
-        'title = "Restart to Android"\n'
+        'title = "Android (Slot A)"\n'
         'type = "action"\n'
-        'action = "reset"\n'
+        'action = "android"\n'
     )
     unixnu_toml = (
         'version = 1\n'
-        '[boot]\n'
-        f'timeout = {args.boot_timeout}\n'
+        '\n[boot]\n'
         'default = "macos"\n'
-        '[kits]\n'
+        f'timeout = {args.boot_timeout}\n'
+        'fallback_timeout = 15\n'
+        'connect_all = true\n'
+        '\n[ui]\n'
+        'title = "Lenovo Legion Tab Y700 5th Gen"\n'
+        'console = "graphics"\n'
+        'layout = "auto"\n'
+        '\n[kits]\n'
         'autoload = false\n'
-        + driver_toml +
-        '[[entry]]\n'
+        + (('\n' + driver_toml) if driver_toml else '') +
+        '\n[[entry]]\n'
         'id = "macos"\n'
         'title = "macOS 27.3 (Y700 5th Gen)"\n'
         'type = "xnu"\n'
         'path = "Payloads/kernel.macho"\n'
         'initrd = "Payloads/scratch-disk.img"\n'
         f'args = "{boot_args}"\n'
-        + reset_entry +
-        '[[entry]]\n'
+        '\n[[entry]]\n'
+        'id = "macos-debug"\n'
+        'title = "macOS 27.3 (Debug / Verbose)"\n'
+        'type = "xnu"\n'
+        'path = "Payloads/kernel.macho"\n'
+        'initrd = "Payloads/scratch-disk.img"\n'
+        f'args = "{debug_boot_args}"\n'
+        + android_entry +
+        '\n[[entry]]\n'
+        'id = "reset"\n'
+        'title = "Restart"\n'
+        'type = "action"\n'
+        'action = "reset"\n'
+        '\n[[entry]]\n'
         'id = "shutdown"\n'
-        'title = "Shutdown"\n'
+        'title = "Power off"\n'
         'type = "action"\n'
         'action = "shutdown"\n'
+        '\n[[entry]]\n'
+        'id = "fastboot"\n'
+        'title = "Fastboot"\n'
+        'type = "action"\n'
+        'action = "fastboot"\n'
     )
+    tomllib.loads(unixnu_toml)
     (stage_dir / "EFI/UniXNU/unixnu.toml").write_text(unixnu_toml, encoding="utf-8")
 
     # 4. Build 1 GiB FAT32 image with 4096-byte sectors (exact match for UFS LUN0 sda15)

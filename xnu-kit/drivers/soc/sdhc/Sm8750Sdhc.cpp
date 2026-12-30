@@ -474,17 +474,27 @@ bool Sm8750Sdhc::start(IOService *provider)
 
 IOReturn Sm8750Sdhc::setPowerState(unsigned long state, IOService *)
 {
-  IOLockLock(fLock);
-  if (state == sm8750power::kOff && fPowerSeenOn && !fAsleep) {
-    fAsleep = true;
-    if (fOnline && !fResume) takeDown();
-  } else if (state != sm8750power::kOff) {
-    fPowerSeenOn = true;   // the first change is IOKit's own, to on
-    if (fAsleep) {
-      fAsleep = false;
-      fResume = fOnline;
-      sm8750irq::kick(fWake);
+  if (state == sm8750power::kOff) {
+    // Drain in-flight I/O and flush the card before cutting VDD so a read-write data drive cannot corrupt on S2idle.
+    const bool ordered = fQueue.beginOrdered();
+    IOLockLock(fLock);
+    if (fPowerSeenOn && !fAsleep) {
+      fAsleep = true;
+      if (fOnline && !fResume) {
+        if (fWriteEnabled) fHost->flush(fCard);
+        takeDown();
+      }
     }
+    IOLockUnlock(fLock);
+    if (ordered) fQueue.endOrdered();
+    return kIOPMAckImplied;
+  }
+  IOLockLock(fLock);
+  fPowerSeenOn = true;   // the first change is IOKit's own, to on
+  if (fAsleep) {
+    fAsleep = false;
+    fResume = fOnline;
+    sm8750irq::kick(fWake);
   }
   IOLockUnlock(fLock);
   return kIOPMAckImplied;

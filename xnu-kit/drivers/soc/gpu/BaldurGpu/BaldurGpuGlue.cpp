@@ -321,6 +321,7 @@ volatile uint32_t sm8750_wcn_pmu_owner = 0;
 volatile uint32_t sm8750_mm_votes_owner = 0;
 volatile uint32_t sm8750_mm_votes[32] = {};
 Sm8750SpmiWords sm8750_spmi_words = {};
+Sm8750SpmiWords sm8750_spmi_bus1_words = {};
 volatile uint32_t sm8750_gcc_vote_owner = 0;
 volatile uint32_t sm8750_rpmh_drv2_owner = 0;
 

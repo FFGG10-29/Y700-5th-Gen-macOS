@@ -717,7 +717,7 @@ void baldurSetupEusb2Repeater()
         return sm8750spmi::read(
                    [va](uint32_t off) { return rd32(va + off); },
                    [va](uint32_t off, uint32_t v) { wr32(va + off, v); dsb(); },
-                   [](unsigned us) { IODelay(us); }, reg, out, n) == sm8750spmi::Result::ok;
+                   [](unsigned us) { IODelay(us); }, reg, out, n, nullptr, sm8750spmi::lockBus1()) == sm8750spmi::Result::ok;
       };
       uint8_t oType[2] = {};
       const bool obsvOk = v8Rd(oVa, 0x04u, oType, 2);
@@ -736,7 +736,7 @@ void baldurSetupEusb2Repeater()
             return sm8750spmi::write(
                        [cVa](uint32_t off) { return rd32(cVa + off); },
                        [cVa](uint32_t off, uint32_t v) { wr32(cVa + off, v); if (off == sm8750spmi::kCmd) dsb(); },
-                       [](unsigned us) { IODelay(us); }, reg, &val, 1) == sm8750spmi::Result::ok;
+                       [](unsigned us) { IODelay(us); }, reg, &val, 1, nullptr, sm8750spmi::lockBus1()) == sm8750spmi::Result::ok;
           };
           bool ok = true;
           // On baldur (SM8850), UEFI leaves pmih010x@0x7fd enabled (st=80 en=80 fe5=00 fv5=00) and hubs
