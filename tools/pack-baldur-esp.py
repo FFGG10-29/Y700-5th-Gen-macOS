@@ -85,12 +85,18 @@ def main() -> None:
                     help="Target TB-323FU RAM variant in GiB (16 = 12.75 GiB window, 12 = 8.75 GiB window)")
     ap.add_argument("--unique-chip-id", default="0000000042414C44")
     ap.add_argument("--reset-after", type=int, default=0, help="Auto-reset seconds (0 = continuous)")
+    ap.add_argument("--macos-only", action="store_true",
+                    help="Single-OS macOS boot: default timeout=0 and omit Android menu entry")
+    ap.add_argument("--boot-timeout", type=int, default=None,
+                    help="UniXNU boot menu timeout in seconds (default: 0 with --macos-only, else 5)")
+    ap.add_argument("--power-profile", choices=("stock", "balanced", "aggressive"), default="stock",
+                    help="Power-saving preset: stock (upstream defaults), balanced (ufs-suspend/panel-sleep/wifi-link + ufs-ahit=10), aggressive (+ buttons-sleep/wifi-sleepoff/gpu-minbw)")
     ap.add_argument("--with", dest="with_drivers", action="append", default=[],
-                    choices=("torch", "camera", "panel-sleep", "wifi-link", "ufs-suspend", "buttons-sleep", "wifi-sleepoff"),
+                    choices=("torch", "camera", "camera-no-reserve", "panel-sleep", "wifi-link", "ufs-suspend", "buttons-sleep", "wifi-sleepoff", "gpu-minbw", "cpuidle-cluster", "cpuidle-usb-guard"),
                     help="Turn on this opt-in driver or power feature, off by default (repeatable)")
-    ap.add_argument("--ufs-ahit", type=int, default=0,
+    ap.add_argument("--ufs-ahit", type=int, default=None,
                     help="Opt-in UFS auto-hibernate idle timer in ms (native-ufs-ahit=MS, 1..100000; 0 = off)")
-    ap.add_argument("--without", action="append", default=[], choices=("sdhc", "gpu-ifpc"),
+    ap.add_argument("--without", action="append", default=[], choices=("sdhc", "sdhc-write", "gpu-ifpc"),
                     help="Leave out this boot argument, so it stays off (repeatable)")
     ap.add_argument("--trustcache", type=Path, default=None, help="Override trustcache path")
     ap.add_argument("--project-image", type=Path, default=None, help="Packed APFS project image appended to scratch-disk.img")
@@ -98,6 +104,13 @@ def main() -> None:
                     help="USB controller policy: dual-role (DWC3 CDC-NCM + AppleUSBXHCI handoff), host (standalone), or device (CDC-NCM only)")
     args = ap.parse_args()
 
+    if args.boot_timeout is None:
+        args.boot_timeout = 0 if args.macos_only else 5
+    if args.boot_timeout < 0:
+        raise SystemExit("--boot-timeout must be >= 0")
+
+    if args.ufs_ahit is None:
+        args.ufs_ahit = 10 if args.power_profile in ("balanced", "aggressive") else 0
     if args.ufs_ahit != 0 and not (1 <= args.ufs_ahit <= 100000):
         raise SystemExit("--ufs-ahit must be 0 (off) or in 1..100000 ms")
 
@@ -184,6 +197,13 @@ def main() -> None:
     }[args.usb_mode]
 
     with_set = set(args.with_drivers)
+    if args.power_profile in ("balanced", "aggressive"):
+        with_set.update({"panel-sleep", "wifi-link", "ufs-suspend"})
+    if args.power_profile == "aggressive":
+        with_set.update({"buttons-sleep", "wifi-sleepoff", "gpu-minbw"})
+    if "cpuidle-cluster" in with_set:
+        with_set.add("cpuidle-usb-guard")
+    cpuidle_level = 2 if "cpuidle-cluster" in with_set else 1
     buttons_sleep_val = 1 if "buttons-sleep" in with_set else 0
     wifi_sleepoff_val = 1 if "wifi-sleepoff" in with_set else 0
 
@@ -216,7 +236,7 @@ def main() -> None:
                 " sm8750-wifi-phy=3 sm8750-wifi-sheng=0x7b"
                 " baldur-bt=1 sm8750-bt=1"
                 " sm8750-rtc=1 baldur-thermal=1 baldur-cpufreq=1"
-                f" baldur-cpuidle=1 baldur-s2idle=1 baldur-s2idle-state=1 baldur-buttons-sleep={buttons_sleep_val} sm8750-wifi-sleepoff={wifi_sleepoff_val}"
+                f" baldur-cpuidle={cpuidle_level} baldur-s2idle=1 baldur-s2idle-state=1 baldur-buttons-sleep={buttons_sleep_val} sm8750-wifi-sleepoff={wifi_sleepoff_val}"
                 " baldur-port-events=1 baldur-dp=4 native-gop-display-ext=1"
                 f" native-gop-display-ext-fb={EXT_DP_SCANOUT_BASE:#x}"
                 f" native-gop-display-ext-size={EXT_DP_SCANOUT_SIZE:#x}"
@@ -225,12 +245,17 @@ def main() -> None:
                 + "".join(f" {arg}" for name, arg in (
                     ("torch", "baldur-torch=2"),
                     ("camera", "baldur-camera=1"),
+                    ("camera-no-reserve", "baldur-camera-no-reserve=1"),
                     ("panel-sleep", "sm8750-dpu-panel=1"),
                     ("wifi-link", "sm8750-wifi-link=2"),
                     ("ufs-suspend", "native-ufs-suspend=1"),
+                    ("gpu-minbw", "gpu-minbw=1"),
+                    ("cpuidle-cluster", "baldur-cpuidle-allow-cluster=2"),
+                    ("cpuidle-usb-guard", "baldur-cpuidle-usb-guard=1"),
                 ) if name in with_set)
                 + (f" native-ufs-ahit={args.ufs_ahit}" if args.ufs_ahit > 0 else "")
-                + ("" if "sdhc" in args.without else " baldur-sdhc=1") +
+                + ("" if "sdhc" in args.without else " baldur-sdhc=1")
+                + (" baldur-sdhc-ro=1" if "sdhc-write" in args.without else "") +
                 # The station dozes between beacons once idle (machdep.sm8750_wifi_ps switches it live).
                 " sm8750-wifi-ps=1"
                 + usb_mode_args
@@ -387,10 +412,23 @@ def main() -> None:
                 f"(end={idx + len(flag) if idx >= 0 else -1}, total={len(merged_boot_args)})"
             )
 
+    reset_entry = (
+        '[[entry]]\n'
+        'id = "reboot"\n'
+        'title = "Reboot"\n'
+        'type = "action"\n'
+        'action = "reset"\n'
+    ) if args.macos_only else (
+        '[[entry]]\n'
+        'id = "android"\n'
+        'title = "Restart to Android"\n'
+        'type = "action"\n'
+        'action = "reset"\n'
+    )
     unixnu_toml = (
         'version = 1\n'
         '[boot]\n'
-        'timeout = 5\n'
+        f'timeout = {args.boot_timeout}\n'
         'default = "macos"\n'
         '[kits]\n'
         'autoload = false\n'
@@ -402,11 +440,7 @@ def main() -> None:
         'path = "Payloads/kernel.macho"\n'
         'initrd = "Payloads/scratch-disk.img"\n'
         f'args = "{boot_args}"\n'
-        '[[entry]]\n'
-        'id = "android"\n'
-        'title = "Restart to Android"\n'
-        'type = "action"\n'
-        'action = "reset"\n'
+        + reset_entry +
         '[[entry]]\n'
         'id = "shutdown"\n'
         'title = "Shutdown"\n'

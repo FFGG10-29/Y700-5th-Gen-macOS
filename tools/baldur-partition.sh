@@ -41,6 +41,7 @@ GUID_APFS="7C3457EF-0000-11AA-AA11-00306543ECAC"
 DEVICE="/dev/block/sda"
 BACKUP_PATH="/data/local/tmp/sda-gpt-backup.bin"
 MACOS_GIB=129
+MACOS_MAX=0
 ESP_MIB=1024
 NVRAM_MIB=8
 MIN_USERDATA_GIB=16
@@ -60,6 +61,7 @@ Usage: baldur-partition.sh [OPTIONS]
 
 Options:
   --macos-gib <N>     macOS APFS partition size in GiB (default: 129; >= 129 required for 128 GiB prebuilt disk)
+  --macos-max         Single-OS macOS mode: shrink userdata to 1 GiB placeholder and give all remaining space to macos
   --esp-mib <N>       macos_esp FAT32 size in MiB (default: 1024)
   --nvram-mib <N>     macos_nvram raw size in MiB (default: 8)
   --device <PATH>     Target LUN0 block device (default: /dev/block/sda)
@@ -93,6 +95,11 @@ while [ $# -gt 0 ]; do
             [ $# -ge 2 ] || die "--macos-gib requires an argument"
             MACOS_GIB="$2"
             shift 2
+            ;;
+        --macos-max)
+            MACOS_MAX=1
+            MIN_USERDATA_GIB=1
+            shift
             ;;
         --esp-mib)
             [ $# -ge 2 ] || die "--esp-mib requires an argument"
@@ -363,21 +370,38 @@ else
     ROM_HINT="Custom/other layout ($PROT_COUNT protected partitions)"
 fi
 
-[ "$MACOS_GIB" -ge 129 ] || die "--macos-gib=$MACOS_GIB is too small: the prebuilt 128 GiB system disk plus its 4 MiB header needs >= 129 GiB"
-
 ESP_SECTORS=$((ESP_MIB * SECTORS_PER_MIB))
 NVRAM_SECTORS=$((NVRAM_MIB * SECTORS_PER_MIB))
-MACOS_SECTORS=$((MACOS_GIB * SECTORS_PER_GIB))
-
-# Place macOS partitions at the 8 MiB-aligned tail of userdata; keep userdata start untouched.
 ALIGNED_END=$(( ((LAST_USABLE + 1) / ALIGN_SECTORS) * ALIGN_SECTORS ))
-MACOS_END=$((ALIGNED_END - 1))
-MACOS_START=$((MACOS_END - MACOS_SECTORS + 1))
-NVRAM_END=$((MACOS_START - 1))
-NVRAM_START=$((NVRAM_END - NVRAM_SECTORS + 1))
-ESP_END=$((NVRAM_START - 1))
-ESP_START=$((ESP_END - ESP_SECTORS + 1))
-NEW_UD_END=$((ESP_START - 1))
+
+if [ "$MACOS_MAX" -eq 1 ]; then
+    # Single-OS macOS mode: keep a 1 GiB aligned userdata placeholder (preserving GPT slot layout & --revert)
+    # and allocate all remaining aligned capacity to macos.
+    PLACEHOLDER_UD_SECTORS=$((MIN_USERDATA_GIB * SECTORS_PER_GIB))
+    ESP_START=$(( ((UD_START + PLACEHOLDER_UD_SECTORS + ALIGN_SECTORS - 1) / ALIGN_SECTORS) * ALIGN_SECTORS ))
+    NEW_UD_END=$((ESP_START - 1))
+    ESP_END=$((ESP_START + ESP_SECTORS - 1))
+    NVRAM_START=$((ESP_END + 1))
+    NVRAM_END=$((NVRAM_START + NVRAM_SECTORS - 1))
+    MACOS_START=$((NVRAM_END + 1))
+    MACOS_END=$((ALIGNED_END - 1))
+    [ "$MACOS_END" -gt "$MACOS_START" ] || die "Insufficient space on $DEVICE for --macos-max"
+    MACOS_SECTORS=$((MACOS_END - MACOS_START + 1))
+    MACOS_GIB=$((MACOS_SECTORS / SECTORS_PER_GIB))
+    [ "$MACOS_GIB" -ge 129 ] || die "--macos-max yielded ${MACOS_GIB} GiB < 129 GiB minimum"
+else
+    [ "$MACOS_GIB" -ge 129 ] || die "--macos-gib=$MACOS_GIB is too small: the prebuilt 128 GiB system disk plus its 4 MiB header needs >= 129 GiB"
+    MACOS_SECTORS=$((MACOS_GIB * SECTORS_PER_GIB))
+
+    # Place macOS partitions at the 8 MiB-aligned tail of userdata; keep userdata start untouched.
+    MACOS_END=$((ALIGNED_END - 1))
+    MACOS_START=$((MACOS_END - MACOS_SECTORS + 1))
+    NVRAM_END=$((MACOS_START - 1))
+    NVRAM_START=$((NVRAM_END - NVRAM_SECTORS + 1))
+    ESP_END=$((NVRAM_START - 1))
+    ESP_START=$((ESP_END - ESP_SECTORS + 1))
+    NEW_UD_END=$((ESP_START - 1))
+fi
 
 [ "$NEW_UD_END" -gt "$UD_START" ] || die "Insufficient space on $DEVICE for requested --macos-gib=$MACOS_GIB"
 
