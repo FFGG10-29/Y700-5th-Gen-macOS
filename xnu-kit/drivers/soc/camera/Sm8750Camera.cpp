@@ -662,7 +662,10 @@ void Sm8750Camera::run()
 {
   // Reserve managed memory before the desktop fragments it; this performs no MMIO.
   // Allocation on demand remains available if the early reserve cannot be made.
-  if (!gOps.reserveDma()) note("early DMA reserve unavailable; allocate on capture");
+  uint32_t noReserve = 0;
+  PE_parse_boot_argn("baldur-camera-no-reserve", &noReserve, sizeof noReserve);
+  if (noReserve) note("skipping early DMA reserve (baldur-camera-no-reserve=1); allocate on capture");
+  else if (!gOps.reserveDma()) note("early DMA reserve unavailable; allocate on capture");
   serve();
 }
 

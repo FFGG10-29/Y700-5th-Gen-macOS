@@ -827,11 +827,11 @@ index 30f0b8f..903a996 100644
  		level = SM8750_IDLE_LEVELS - 1;
  	}
 +	PE_parse_boot_argn("baldur-cpuidle-allow-cluster", &allow_cluster, sizeof(allow_cluster));
-+	baldur_cpuidle_allow_cluster = allow_cluster == 1;
-+	if (!baldur_cpuidle_allow_cluster && level > 1) {
-+		printf("baldur-cpuidle: TB323FU SM8850 erratum: capping runtime cpuidle %u -> 1 (ret 0x00000004 only; "
-+		    "s2idle still uses cl5/ss3; set baldur-cpuidle-allow-cluster=1 to override)\n", level);
-+		level = 1;
++	baldur_cpuidle_allow_cluster = (allow_cluster == 1 || allow_cluster == 2);
++	const uint32_t cap = (allow_cluster == 1) ? (SM8750_IDLE_LEVELS - 1) : (allow_cluster == 2 ? 2u : 1u);
++	if (level > cap) {
++		printf("baldur-cpuidle: capping runtime cpuidle %u -> %u (allow-cluster=%u; s2idle still uses cl5/ss3)\n", level, cap, allow_cluster);
++		level = cap;
 +	}
  	if (level == 3 && !sm8750_llcc_island_ok()) {
  		if (sm8750_llcc_live) {
