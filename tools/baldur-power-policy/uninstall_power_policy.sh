@@ -19,6 +19,7 @@ launchctl bootout "gui/${CONSOLE_UID}/local.baldur.hz-auto" 2>/dev/null || true
 
 rm -f /Library/LaunchDaemons/local.baldur.power-auto.plist \
       /usr/local/sbin/baldur-power-auto.sh \
+      /usr/local/sbin/baldur-power-daemon \
       /usr/local/bin/baldur-hz-auto.sh \
       /etc/baldur_power_policy.conf \
       /tmp/baldur_power_manual

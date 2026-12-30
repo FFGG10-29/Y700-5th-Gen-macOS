@@ -29,7 +29,7 @@ struct CardModel {
   // state
   bool app = false, low = false, holdsDat0 = false;
   unsigned state = 0, ready = 2;
-  int failReads = 0, failWrites = 0, prgPolls = 0;
+  int failReads = 0, failWrites = 0, busyProgPolls = 0;
   uint32_t stuckIn = 0, lastExtAddr = 0, lastCurrLimit = 0xf;
 };
 
@@ -195,12 +195,12 @@ struct Model {
         return payload(status, 64);
       }
       case 13: {
-        if (card.state == 7) {
-          if (card.prgPolls > 0) { --card.prgPolls; return reply(7u << 9); }
-          card.state = 4;
-          return reply(4u << 9 | kR1ReadyForData);
+        if (card.busyProgPolls > 0) {
+          --card.busyProgPolls;
+          const unsigned st = card.busyProgPolls > 0 ? 7u : 4u; // 7=prg, 4=tran
+          return reply((st << 9) | (st == 4u ? kR1ReadyForData : 0u));
         }
-        return reply(r1);
+        return reply((card.state << 9) | kR1ReadyForData);
       }
       case 12: card.state = 4; causes |= kIntDataEnd; return reply(r1);
       case 17: case 18: {
@@ -232,7 +232,7 @@ struct Model {
         reply(r1);
         if (card.failWrites) { --card.failWrites; card.state = 6; causes |= 1u << 21; return; }
         written.assign(dma.begin(), dma.begin() + bytes);
-        if (card.prgPolls > 0) card.state = 7;
+        card.busyProgPolls = 3; // simulate flash programming busy across CMD13 polls
         causes |= kIntDataEnd;
         return;
       }
@@ -356,7 +356,6 @@ int main()
     Model m; Host<Model> h(m); CardInfo c;
     CHECK(h.start() == Result::ok && h.open(c) == Result::ok);
     std::memset(m.dma.data(), 0xa5, kBlock);
-    m.card.prgPolls = 2;
     CHECK(h.write(c, 42, 1) == Result::ok && m.lastBlock == 42 && m.written.size() == kBlock && m.written[0] == 0xa5);
     CHECK(count(m, 24) == 1 && count(m, 13) == 3);
     std::memset(m.dma.data(), 0x5a, 8 * kBlock);
@@ -364,9 +363,26 @@ int main()
     CHECK(h.write(c, 100, 8) == Result::ok && count(m, 25) == 2 && count(m, 12) == 1 && m.written.size() == 8 * kBlock && m.written[4095] == 0x5a);
     CHECK(h.flush(c) == Result::ok);
     CardInfo wp = c; wp.csd.writeProtected = true;
-    CHECK(h.write(wp, 0, 1) == Result::locked);
+    CHECK(h.write(wp, 0, 1) == Result::card);
     m.pullAtWrite = 0;
     CHECK(h.write(c, 7, 2) == Result::gone);
+  }
+  {   // Opt-in CMD24/CMD25 write path: programming CMD13 poll, retry on CRC error, and CSD write-protect refusal.
+    Model m; Host<Model> h(m); CardInfo c;
+    CHECK(h.start() == Result::ok && h.open(c) == Result::ok);
+    std::memset(m.dma.data(), 0x5a, 4096);
+    CHECK(h.write(c, 42, 1) == Result::ok && m.lastBlock == 42 && count(m, 24) == 1 && count(m, 13) >= 3);
+    CHECK(h.write(c, 100, 8) == Result::ok && m.lastBlock == 100 && count(m, 25) == 1);
+
+    // Transient write CRC error triggers CMD12 recovery and succeeds on retry.
+    m.card.failWrites = 1;
+    CHECK(h.write(c, 200, 4) == Result::ok && count(m, 12) >= 1 && count(m, 25) == 3);
+
+    // Hardware/CSD write-protected card is strictly refused without issuing CMD24/CMD25.
+    const unsigned w24 = count(m, 24), w25 = count(m, 25);
+    c.csd.writeProtected = true;
+    CHECK(h.write(c, 300, 1) == Result::card && count(m, 24) == w24 && count(m, 25) == w25);
+    h.stop();
   }
   std::printf("sdhc_host: %s\n", failures ? "FAILED" : "all passed");
   return failures ? 1 : 0;

@@ -203,19 +203,23 @@ class BaldurBacklight : public IOService {
     bool baldurMode = false;
     uint8_t baldurOnCfgD = 0xf8u;
     baldurbacklight::PolicyState policy{};
+    baldurbacklight::AmbientController ambient{};
     uint64_t failures = 0;
     static void applyCall(thread_call_param_t self, thread_call_param_t);
     bool baldurReadAw(Lamp::State &st, uint8_t &cfg4, uint8_t &cfg5, uint8_t &cfgD);
     bool baldurSyncNow(Lamp::State readback[2], bool *okOut = nullptr);
     bool publish(unsigned code, bool calibration);
+    void publishAmbientState();
     void recordReadback(const Lamp::State readback[2], bool ok, unsigned code, bool on, uint64_t seq);
     bool syncNow(Lamp::State readback[2], bool *okOut = nullptr);
     IOReturn request(bool powerRequest, int64_t value, bool sync);
+    IOReturn handleAmbient(int32_t permille, uint32_t lux);
     void shutdown();
 public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
     void free() override;
+    IOReturn setProperties(OSObject *properties) override;
     IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
     using IOService::callPlatformFunction;
     IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
@@ -371,6 +375,69 @@ void BaldurBacklight::applyCall(thread_call_param_t arg, thread_call_param_t) {
     (void)self->syncNow(readback);
 }
 
+void BaldurBacklight::publishAmbientState() {
+    IOLockLock(stateLock);
+    const bool isAuto = ambient.automatic;
+    const bool isReq = ambient.requested();
+    const bool isValid = ambient.haveTarget;
+    const uint32_t lux = ambient.lux;
+    const int32_t permille = ambient.haveTarget ? int32_t(ambient.permille) : -1;
+    const int32_t trim = ambient.trimCode12;
+    IOLockUnlock(stateLock);
+    setProperty("baldur-backlight-auto", isAuto);
+    setProperty("baldur-backlight-auto-requested", isReq);
+    setProperty("baldur-backlight-ambient-valid", isValid);
+    setProperty("baldur-backlight-ambient-lux", uint64_t(lux), 32);
+    setProperty("baldur-backlight-ambient-permille", uint64_t(uint32_t(permille)), 32);
+    setProperty("baldur-backlight-trim", uint64_t(uint32_t(trim)), 32);
+}
+
+IOReturn BaldurBacklight::handleAmbient(int32_t permille, uint32_t lux) {
+    if (!baldurMode) return kIOReturnUnsupported;
+    IOLockLock(stateLock);
+    if (!policy.ready || !ambient.allowed) {
+        IOLockUnlock(stateLock);
+        return kIOReturnUnsupported;
+    }
+    if (ambient.onAmbientTarget(permille, lux)) {
+        policy.target = ambient.code12();
+        ++policy.seq;
+        thread_call_enter(work);
+    }
+    IOLockUnlock(stateLock);
+    publishAmbientState();
+    return kIOReturnSuccess;
+}
+
+IOReturn BaldurBacklight::setProperties(OSObject *properties) {
+    if (!baldurMode || !stateLock) return IOService::setProperties(properties);
+    OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
+    if (!dict) return kIOReturnBadArgument;
+    OSObject *autoObj = dict->getObject("baldur-backlight-auto");
+    if (!autoObj) return IOService::setProperties(properties);
+    bool wantAuto = false;
+    if (auto *b = OSDynamicCast(OSBoolean, autoObj)) {
+        wantAuto = b->getValue();
+    } else if (auto *n = OSDynamicCast(OSNumber, autoObj)) {
+        wantAuto = n->unsigned32BitValue() != 0u;
+    } else {
+        return kIOReturnBadArgument;
+    }
+    IOLockLock(stateLock);
+    if (!ambient.allowed) {
+        IOLockUnlock(stateLock);
+        return kIOReturnUnsupported;
+    }
+    if (ambient.setAutomatic(wantAuto)) {
+        policy.target = ambient.code12();
+        ++policy.seq;
+        thread_call_enter(work);
+    }
+    IOLockUnlock(stateLock);
+    publishAmbientState();
+    return kIOReturnSuccess;
+}
+
 IOReturn BaldurBacklight::request(bool powerRequest, int64_t value, bool sync) {
     IOLockLock(stateLock);
     if (!policy.ready) { IOLockUnlock(stateLock); return kIOReturnNotReady; }
@@ -380,6 +447,9 @@ IOReturn BaldurBacklight::request(bool powerRequest, int64_t value, bool sync) {
         policy.target = baldurMode
             ? baldurbacklight::baldurNitsToCode12(clamped, kPanel[kLastLevel].nits)
             : kPanel[nearest(clamped, false)].code;
+        if (baldurMode && ambient.requested()) {
+            ambient.onUserSlider(policy.target);
+        }
     } else { IOLockUnlock(stateLock); return kIOReturnBadArgument; }
     ++policy.seq;
     if (!sync) thread_call_enter(work);
@@ -412,6 +482,9 @@ IOReturn BaldurBacklight::setPowerState(unsigned long powerStateOrdinal, IOServi
 IOReturn BaldurBacklight::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) {
     if (name && name->isEqualTo("BaldurBacklightNits")) return request(false, int32_t(uintptr_t(p1)), false);
     if (name && name->isEqualTo("BaldurBacklightDisplay")) return request(true, uintptr_t(p1) != 0, p4 != nullptr);
+    if (name && name->isEqualTo("BaldurBacklightAmbient")) {
+        return handleAmbient(int32_t(intptr_t(p1)), uint32_t(uintptr_t(p3)));
+    }
     return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
 }
 
@@ -442,10 +515,14 @@ bool BaldurBacklight::start(IOService *provider) {
         policy.target = s0.code >= baldurbacklight::kBaldurMinCode12 ? s0.code : baldurbacklight::kBaldurDefaultCode12;
         policy.displayPower = (cfgD & 0x80u) != 0u;
         policy.systemAwake = true;
+        uint32_t autoArg = 0;
+        (void)PE_parse_boot_argn("baldur-backlight-auto", &autoArg, sizeof(autoArg));
+        ambient.configure(autoArg == 1u);
         if (!publish(policy.displayPower ? policy.target : 0, true)) {
             shutdown();
             return false;
         }
+        publishAmbientState();
         Lamp::State rb[2] = {s0, s0};
         recordReadback(rb, true, policy.target, policy.displayPower, 0u);
         char diag[160];

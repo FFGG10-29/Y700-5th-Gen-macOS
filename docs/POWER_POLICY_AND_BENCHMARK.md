@@ -88,6 +88,7 @@ sudo ./install_power_policy.sh
 - **激进省电**：`LPM_CAP0_KHZ=1440000`（1.44 GHz）/ `LPM_CAP1_KHZ=1747200`（1.75 GHz）
 - **均衡省电**：`LPM_CAP0_KHZ=1900800`（1.90 GHz）/ `LPM_CAP1_KHZ=2438400`（2.44 GHz）
 - **可选亮屏静置自适应降帧（默认关闭）**：设置 `IDLE_HZ_ENABLE=1`（搭配 `IDLE_HZ=60`、`IDLE_HZ_TIMEOUT_SEC=5`、`IDLE_HZ_ON_AC=0`、`IDLE_WAKE_POLL_MS=250`）可在离电无触控/键鼠输入超过阈值后自动降至 60 Hz，触控或移动指针时自动切回高刷；`baldur-set-hz --daemon` 采用原生 IOKit/CoreGraphics 零 fork 轮询，息屏时自动暂停切换并退避至 `ASLEEP_POLL_SEC=10` 秒，且配置文件保存后自动热重载。
+- **原生零 fork 系统守护与可选电池保护（默认关闭）**：`baldur-power-daemon` 原生合并了三档温控调频与 Wi-Fi PS-poll / `awdl0 down` 守护（通过 IOKit + `sysctlbyname` + BSD `ioctl`，稳态零子进程派生）；并可在 `/etc/baldur_power_policy.conf` 按需启用 `CHARGE_LIMIT_PCT=80`（55–100%，联动 `BaldurPower` 充电上限）与 `AC_HOT_INPUT_SUSPEND_MC=48000` / `AC_HOT_INPUT_RESUME_MC=44000`（插电高负载壳温超阈值时自动暂停给电池充电，降温后自动恢复）。
 
 修改后重启服务生效：
 ```bash

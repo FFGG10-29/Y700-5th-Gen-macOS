@@ -5,6 +5,7 @@
 // c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I/tmp dp_d0_host.cpp -o /tmp/dp_d0_host && /tmp/dp_d0_host
 #include "DpHotplug.h"
 #include "DpQmpPhy.h"
+#include "BaldurDpSleep.h"
 
 #include <algorithm>
 #include <array>
@@ -1510,6 +1511,98 @@ static void testQmpTables()
   CHECK((clampDpDrive(UINT32_MAX, UINT32_MAX) == DpDrive{3, 0}));
 }
 
+void testDpSleepWake()
+{
+  using namespace sm8750dp;
+  using namespace sm8750dp::baldur;
+
+  int tok1 = 1, tok2 = 2, tok3 = 3;
+  PortEvent plugEv{};
+  plugEv.valid = true;
+  plugEv.port = 1;
+  plugEv.dp = true;
+  plugEv.hpd = true;
+  plugEv.pin = 4;
+  plugEv.orientation = 1;
+
+  PortEvent unplugEv = plugEv;
+  unplugEv.dp = false;
+  unplugEv.hpd = false;
+
+  // 1. Sleep with no external monitor -> immediate ack, no teardown, wake does not schedule resume.
+  {
+    BaldurDpSleep pm{};
+    auto a = pm.onWillSleep(&tok1, false);
+    CHECK(!a.needAck && !a.kickWorker && a.staleRef == nullptr);
+    CHECK(pm.sleeping && pm.sleeps == 1 && !pm.takeTeardown());
+    auto w = pm.onWake();
+    CHECK(!w.kickWorker && !pm.sleeping && pm.wakes == 1);
+    PortEvent out{};
+    CHECK(!pm.takeResume(out));
+  }
+
+  // 2. Active DP link -> WillSleep defers ack, worker tears down, duplicate WillSleep acks immediately,
+  //    wake replays saved PortEvent for automatic link retrain.
+  {
+    BaldurDpSleep pm{};
+    CHECK(pm.notePortEvent(plugEv));
+    auto a1 = pm.onWillSleep(&tok1, true);
+    CHECK(a1.needAck && a1.kickWorker && a1.staleRef == nullptr);
+    CHECK(pm.takeTeardown());
+    CHECK(pm.finishTeardown() == &tok1);
+    CHECK(pm.sleeps == 1 && pm.teardowns == 1);
+
+    auto a2 = pm.onWillSleep(&tok2, true);
+    CHECK(!a2.needAck && !a2.kickWorker);
+
+    auto w = pm.onWake();
+    CHECK(w.kickWorker && w.staleRef == nullptr);
+    PortEvent out{};
+    CHECK(pm.takeResume(out));
+    CHECK(out.valid && out.dp && out.hpd && out.port == 1 && out.pin == 4);
+    CHECK(pm.resumes == 1);
+    CHECK(!pm.takeResume(out)); // consumed once
+  }
+
+  // 3. Sleep cancelled (WillNotSleep) before worker ran teardown: staleRef acked, no needless resume.
+  {
+    BaldurDpSleep pm{};
+    CHECK(pm.notePortEvent(plugEv));
+    auto a = pm.onWillSleep(&tok1, true);
+    CHECK(a.needAck && a.kickWorker);
+    auto w = pm.onWake();
+    CHECK(w.staleRef == &tok1 && !w.kickWorker);
+    CHECK(!pm.takeTeardown());
+    PortEvent out{};
+    CHECK(!pm.takeResume(out));
+  }
+
+  // 4. Cable unplugged while asleep -> wake must NOT trigger spurious retrain.
+  {
+    BaldurDpSleep pm{};
+    CHECK(pm.notePortEvent(plugEv));
+    (void)pm.onWillSleep(&tok1, true);
+    CHECK(pm.takeTeardown());
+    CHECK(pm.finishTeardown() == &tok1);
+    CHECK(!pm.notePortEvent(unplugEv)); // suppressed while asleep, updates remembered state
+    auto w = pm.onWake();
+    CHECK(!w.kickWorker);
+    PortEvent out{};
+    CHECK(!pm.takeResume(out));
+  }
+
+  // 5. Cable plugged in while asleep -> suppressed until wake, then resumed automatically.
+  {
+    BaldurDpSleep pm{};
+    (void)pm.onWillSleep(&tok3, false);
+    CHECK(!pm.notePortEvent(plugEv));
+    auto w = pm.onWake();
+    CHECK(w.kickWorker);
+    PortEvent out{};
+    CHECK(pm.takeResume(out) && out.dp && out.hpd);
+  }
+}
+
 int main()
 {
   testEdidTimings();
@@ -1533,6 +1626,7 @@ int main()
   testHpdIrq();
   testBranchHotplug();
   testQmpTables();
+  testDpSleepWake();
   std::printf("Sm8750Dp D0/D1/D2/D6 host tests: %s\n", failures ? "failed" : "passed");
   if (!failures) std::puts("RGB10 stream tests: passed (8 EDID depth codes, 32 mode/link cases, 8 bandwidth edges)");
   return failures != 0;

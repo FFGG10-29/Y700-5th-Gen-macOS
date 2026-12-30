@@ -232,13 +232,16 @@ def link_coff_to_efi(obj_path: str, out_path: str, entry_name: str = "EfiMain"):
                     struct.pack_into("<I", data, p_off, insn)
                 elif r_type == IMAGE_REL_ARM64_PAGEBASE_REL21:
                     insn = struct.unpack_from("<I", data, p_off)[0]
-                    # Extract any existing addend in ADRP imm21? In COFF clang puts 0, still honor it
+                    # Clang's COFF addend is a signed byte offset. Only the
+                    # final ADRP displacement is measured in 4 KiB pages.
                     immlo_old = (insn >> 29) & 0x3
                     immhi_old = (insn >> 5) & 0x7FFFF
-                    addend_pages = (immhi_old << 2) | immlo_old
-                    if addend_pages & (1 << 20):
-                        addend_pages -= (1 << 21)
-                    target_page = (t_rva + (addend_pages << 12)) & ~0xFFF
+                    addend_bytes = (immhi_old << 2) | immlo_old
+                    if addend_bytes & (1 << 20):
+                        addend_bytes -= 1 << 21
+                    target_page = (t_rva + addend_bytes) & ~0xFFF
+                    if not PAGE_ALIGN <= target_page < cur_rva:
+                        raise RuntimeError(f"ADRP at 0x{p_rva:x} targets unmapped page 0x{target_page:x}")
                     pc_page = p_rva & ~0xFFF
                     diff_pages = (target_page - pc_page) >> 12
                     if not (-(1 << 20) <= diff_pages < (1 << 20)):

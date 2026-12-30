@@ -12,6 +12,18 @@
 export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 LC_ALL=C
 
+# Skip heavy 5 s polling (ioreg/ps/vm_stat/netstat) while the built-in display is asleep.
+if [ -x /usr/local/bin/baldur-set-hz ]; then
+  case "$(/usr/local/bin/baldur-set-hz --status 2>/dev/null)" in
+    "STATE ASLEEP"*)
+      echo "Baldur | 息屏"
+      echo "---"
+      echo "屏幕已休眠，暂停 5 秒遥测轮询以降低待机唤醒"
+      exit 0
+      ;;
+  esac
+fi
+
 # --- 1. Battery & Real Hardware Wattage (AppleSmartBattery) ---
 eval "$(ioreg -rn AppleSmartBattery 2>/dev/null | awk '
 function s64(v,   tail) {

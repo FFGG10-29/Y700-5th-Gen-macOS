@@ -4,7 +4,7 @@
 
 适用设备：**联想拯救者 Y700 五代（`TB323FU` / `baldur`，高通 SM8850 / kaanapali）**，原生运行 macOS 27.3（`MiaM1ku/Y700-5th-Gen-macOS` `v0.2.8` 及同内核版本）。
 
-> 位于 [`tools/baldur-boot-gui/BaldurBootGui.efi`](../tools/baldur-boot-gui/BaldurBootGui.efi) 的一键修复二进制（v1.2，SHA-256 `fffd6c77d4eafab719139ed514775146a7f3cf6f217e352796a92c97acdac568`）同时内置了图形双系统启动菜单，完整源码与构建工具链见 [双系统图形启动菜单](./DUALBOOT_BOOT_GUI.md)。
+> USB30 修复随 `BaldurBootGui.efi` 一起运行，请配套部署 `src/menu_assets.rgb`。源码、构建工具和可选的偏好记忆功能见 [双系统图形启动菜单](./DUALBOOT_BOOT_GUI.md)。
 
 ---
 
@@ -37,7 +37,7 @@
 
 ## 二、修复原理与实机对比
 
-`BaldurBootGui.efi` v1.2 在交权给 `UniXNU` 启动 macOS 内核之前，执行以下安全的 SM8850 USB30 冷启动流程（`baldur_power_on_usb30()`）：
+`BaldurBootGui.efi` 在交权给 DarwinBoot 启动 macOS 内核之前，执行以下 SM8850 USB30 冷启动流程（`baldur_power_on_usb30()`）：
 
 1. **动态页表映射 + 硬件安全探测（零崩溃保障）**：
    - 先通过 `EFI_DXE_SERVICES`（`AddMemorySpace(EfiGcdMemoryTypeMemoryMappedIo, 0x00139000, 0x1000, EFI_MEMORY_UC)` + `SetMemorySpaceAttributes`）及兜底 `EFI_CPU_ARCH_PROTOCOL->SetMemoryAttributes` 将 `0x00139000` 映射到 UEFI EL1 页表；
@@ -51,7 +51,7 @@
    - 配置 `RcgMaster`（`0x34/0x38` → 200 MHz `0x105`）与 `RcgUtmi`（`0x4C/0x50` → 19.2 MHz TCXO `0x0`）；
    - 使能 `TCSR_USB2_CLKREF_EN`（`0x01FD505C` bit 0）。
 3. **启动提示可视化**：
-   - 选中 macOS 后底部状态栏会显示 `Starting macOS 27.3 (USB30 ON)...`（或已开启时显示 `USB30 READY`）。
+   - 选中 macOS 后状态栏会显示 `Starting macOS • USB 3.0 on`（已开启时显示 `Starting macOS • USB 3.0 ready`）。
 
 ### 实机修复前后 `ioreg -l -r -c Sm8750UsbHost -d 1` 对比
 
@@ -70,7 +70,7 @@
 1. **进入 macOS 后等待约 15 秒**：上游 `unixnu` 默认配置了 `sm8750-usbhost-delay=15`，进入桌面约 15 秒后 xHCI 控制器上线并开始识别外设，属正常行为。
 2. **双 USB-C 口行为**：长边口（底口，`gpio30=0`）为默认优先接口；若插在短边口（侧口，`gpio30=1`），`Sm8750UsbHost` 空载轮询会自动切换检测，建议优先插**长边口**或带供电的 USB-C 扩展坞。
 3. **VBUS 5V 供电说明**：部分高功耗外设（如机械键盘开满 RGB、移动硬盘）建议使用带 PD 供电的 USB-C Hub，普通鼠标/无线接收器/低功耗键盘直连即可工作。
-4. **安全回退机制完全保留**：本补丁仅修改 `macos_esp` 分区内的 `EFI/UniXNU/Drivers/BaldurBootGui.efi` 与 `unixnu.toml`，**不碰 `boot_a` / `efisp` / 任何安卓分区**；如遇异常，长按 **电源键 + 音量减 15 秒** 即可通过 `tries=1` 自动回到安卓。
+4. **单次启动回退**：OTG 安装入口更新 `macos_esp` 中的菜单、配套图片和 `unixnu.toml`。在 `tries=1` 的单次启动机会耗尽后，若未再次预置，固件会回退到 Android。
 
 ---
 
@@ -85,8 +85,8 @@ chmod +x tools/baldur-boot-gui/deploy_otg_fix.sh
 ```
 脚本会自动：
 - 校验当前处于安卓 Slot A 且具备 Root 权限；
-- 备份原有 `unixnu.toml`（`unixnu.toml.pre_otg_gui.bak`）和原有 `BaldurBootGui.efi`（如有）；
-- 将 `BaldurBootGui.efi` v1.2 写入 `macos_esp/EFI/UniXNU/Drivers/BaldurBootGui.efi` 并做 SHA-256 校验；
+- 首次安装时以 `.pre_otg_gui.bak` 后缀备份 `unixnu.toml` 和已有菜单文件；
+- 将 `BaldurBootGui.efi` 和 `src/menu_assets.rgb` 写入 `macos_esp/EFI/UniXNU/Drivers/`，校验这两个文件和配置的 SHA-256；
 - 在 `unixnu.toml` 的 `BaldurButtonsDxe.efi` 之后注册 `Drivers/BaldurBootGui.efi` 并将 `timeout` 设为 `0`。
 
 ### 2. 重启进入 macOS 验证

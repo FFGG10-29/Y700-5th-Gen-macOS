@@ -26,6 +26,7 @@
 #include "BaldurThermalConnectors.h"   // generated from boards/baldur/board.toml [thermal] (board-header.py)
 #include "Governor.h"
 #include "ThermalEnvelope.h"
+#include "ThermalPollPolicy.h"
 #include "Sm8750ThermalHid.h"
 #include <Sm8750PowerContract.h>
 using namespace sm8750thermal;
@@ -237,6 +238,14 @@ class Sm8750Thermal : public IOService {
     unsigned lastHotCtrl = 0, lastHotSensor = 0;
     int hottestDeciC[3] = {-2049, -2049, -2049};   // the passive zones of CPU cluster 0, CPU cluster 1 and the GPU
     envelope::GpuVote gpuVote{};
+    poll_policy::Tracker pollPolicy{};
+    bool havePrevSm8850Diag = false;
+    int prevDiagMode = -1;
+    unsigned prevDiagProf = ~0u, prevDiagGear = ~0u, prevDiagCeil[2] = {~0u, ~0u};
+    bool prevDiagTsensHealthy = false;
+    envelope::Stage prevDiagStage = envelope::Stage::Nominal;
+    uint32_t prevDiagGpuCap = ~0u;
+    uint64_t prevLevelChanges = 0;
     int publishedThermalState = -1;
     uint32_t publishedWarningLevel = UINT32_MAX;
     uint32_t publishedSpeedLimitPct = 0;
@@ -867,7 +876,6 @@ void Sm8750Thermal::pollSm8850(uint64_t tickNum, bool doXo, bool doLog, uint64_t
         if (!gpuCap || passiveCap < gpuCap) gpuCap = passiveCap;
     }
     if (gpuLevelCount > 0) gpuVote.update(gpuCap, gpuSevere ? gpuCap : 0u, gpuCeiling, adreno830_dcvs_park_if_above);
-    setProperty("gpu-ceiling-khz", gpuCap, 32);
 
     const int peakCpu = hottestDeciC[0] > hottestDeciC[1] ? hottestDeciC[0] : hottestDeciC[1];
     envelope::Stage stage = envelope::Stage::Nominal;
@@ -892,72 +900,114 @@ void Sm8750Thermal::pollSm8850(uint64_t tickNum, bool doXo, bool doLog, uint64_t
         else if (anyJunctionLimited) junctionLimitedMs += nowMs - lastLimitMs;
     }
     lastLimitMs = nowMs;
-    setProperty("skin-limited-ms", skinLimitedMs, 64);
-    setProperty("junction-limited-ms", junctionLimitedMs, 64);
 
-    setProperty("tsens-valid-sensors", totalValid, 32);
-    setProperty("tsens-valid-cpu-sensors", cpuValid, 32);
-    if (socPeak > envelope::kTsensInvalidDeciC) setProperty("hottest-soc-deci-c", uint64_t(uint32_t(socPeak)), 32);
-    char hotName[24];
-    snprintf(hotName, sizeof(hotName), "tsens%u[%u]", hotCtrl, hotSensor);
-    setProperty("hottest-soc-sensor", hotName);
-    if (hottestDeciC[2] > -2049) setProperty("gpu-temp-deci-c", uint64_t(uint32_t(hottestDeciC[2])), 32);
-    if (ddrTemp > envelope::kTsensInvalidDeciC) setProperty("ddr-temp-deci-c", uint64_t(uint32_t(ddrTemp)), 32);
-    setProperty("cpu-mode", uint32_t(curMode), 32);
-    setProperty("cpu-thermal-profile", curMode == 0 ? "read-only" : (prof == 1u ? "performance" : prof == 2u ? "quiet" : "balanced"));
-    setProperty("cpu-thermal-guard", !tsensHealthy ? "no-valid-tsens" : (curMode == 0 ? "read-only" : "ok"));
-    setProperty("thermal-throttle-state", throttleLabel);
-    setProperty("cpu-input-boosts", __atomic_load_n(&schedState.inputBoosts, __ATOMIC_RELAXED), 64);
+    const uint64_t curLevelChanges =
+        __atomic_load_n(&schedState.levelChanges[0], __ATOMIC_RELAXED) +
+        __atomic_load_n(&schedState.levelChanges[1], __ATOMIC_RELAXED);
+    const bool stateChanged =
+        !havePrevSm8850Diag ||
+        curMode != prevDiagMode ||
+        prof != prevDiagProf ||
+        tsensHealthy != prevDiagTsensHealthy ||
+        stage != prevDiagStage ||
+        skinGears.gear != prevDiagGear ||
+        gpuCap != prevDiagGpuCap ||
+        appliedCeiling[0] != prevDiagCeil[0] ||
+        appliedCeiling[1] != prevDiagCeil[1];
+    const bool freqChanged = !havePrevSm8850Diag || (curLevelChanges != prevLevelChanges);
+    havePrevSm8850Diag = true;
+    prevDiagMode = curMode;
+    prevDiagProf = prof;
+    prevDiagTsensHealthy = tsensHealthy;
+    prevDiagStage = stage;
+    prevDiagGear = skinGears.gear;
+    prevDiagGpuCap = gpuCap;
+    prevDiagCeil[0] = appliedCeiling[0];
+    prevDiagCeil[1] = appliedCeiling[1];
+    prevLevelChanges = curLevelChanges;
 
-    char diag[320];
-    const auto safeDeci = [](int32_t d) -> int32_t { return d > envelope::kTsensInvalidDeciC ? d : 0; };
-    const int32_t dSoc = safeDeci(socPeak), dC0 = safeDeci(hottestDeciC[0]), dC1 = safeDeci(hottestDeciC[1]);
-    const int32_t dGpu = safeDeci(hottestDeciC[2]), dDdr = safeDeci(ddrTemp);
-    const uint32_t d0CurMhz = domains[0].count && residencyLevel[0] >= 0 ? (domains[0].levels[residencyLevel[0]].khz + 500u) / 1000u : 0u;
-    const uint32_t d1CurMhz = domains[1].count && residencyLevel[1] >= 0 ? (domains[1].levels[residencyLevel[1]].khz + 500u) / 1000u : 0u;
-    const uint32_t d0CapMhz = domains[0].count ? (domains[0].levels[appliedCeiling[0]].khz + 500u) / 1000u : 0u;
-    const uint32_t d1CapMhz = domains[1].count ? (domains[1].levels[appliedCeiling[1]].khz + 500u) / 1000u : 0u;
-    snprintf(diag, sizeof(diag),
-             "sm8850 mode=%d(%s) prof=%s guard=%s tsens=%u/%u(cpu=%u) die=%d.%dC(%s,c0=%d.%d,c1=%d.%d,gpu=%d.%d,ddr=%d.%d) "
-             "quiet=%d.%dC(g%u) d0=%uMHz[%u..%u,cap=%u,idx=%d/%u] d1=%uMHz[%u..%u,cap=%u,idx=%d/%u] chg=%llu/%llu",
-             curMode, fastSwitchReady ? "fc" : (polledDemandReady ? "poll" : "ro"),
-             prof == 1u ? "perf" : prof == 2u ? "quiet" : "bal", tsensHealthy ? "ok" : "no-tsens",
-             totalValid, baldur::sm8850::kTsensTotalSensors, cpuValid,
-             dSoc / 10, (dSoc < 0 ? -dSoc : dSoc) % 10, hotName,
-             dC0 / 10, (dC0 < 0 ? -dC0 : dC0) % 10,
-             dC1 / 10, (dC1 < 0 ? -dC1 : dC1) % 10,
-             dGpu / 10, (dGpu < 0 ? -dGpu : dGpu) % 10,
-             dDdr / 10, (dDdr < 0 ? -dDdr : dDdr) % 10,
-             lastQuietMilliC > INT32_MIN ? lastQuietMilliC / 1000 : 0,
-             lastQuietMilliC > INT32_MIN ? ((lastQuietMilliC < 0 ? -lastQuietMilliC : lastQuietMilliC) % 1000) / 100 : 0,
-             skinGears.gear,
-             d0CurMhz, minMhzSeen[0] == UINT32_MAX ? 0u : minMhzSeen[0], maxMhzSeen[0], d0CapMhz,
-             residencyLevel[0], domains[0].count ? domains[0].count - 1u : 0u,
-             d1CurMhz, minMhzSeen[1] == UINT32_MAX ? 0u : minMhzSeen[1], maxMhzSeen[1], d1CapMhz,
-             residencyLevel[1], domains[1].count ? domains[1].count - 1u : 0u,
-             (unsigned long long)__atomic_load_n(&schedState.levelChanges[0], __ATOMIC_RELAXED),
-             (unsigned long long)__atomic_load_n(&schedState.levelChanges[1], __ATOMIC_RELAXED));
-    setProperty("baldur-thermal-diag", diag);
+    const poll_policy::Input pIn = {
+        fastSwitchReady || curMode == 0,
+        tsensHealthy,
+        socPeak,
+        stage == envelope::Stage::Nominal,
+        skinGears.gear,
+        anyJunctionLimited || anySkinLimited || anyFloorLimited,
+        stateChanged,
+        freqChanged,
+        doLog,
+        nowMs,
+    };
+    const poll_policy::Decision pDec = pollPolicy.step(pIn);
+
+    if (pDec.publishDiag) {
+        setProperty("gpu-ceiling-khz", gpuCap, 32);
+        setProperty("skin-limited-ms", skinLimitedMs, 64);
+        setProperty("junction-limited-ms", junctionLimitedMs, 64);
+
+        setProperty("tsens-valid-sensors", totalValid, 32);
+        setProperty("tsens-valid-cpu-sensors", cpuValid, 32);
+        if (socPeak > envelope::kTsensInvalidDeciC) setProperty("hottest-soc-deci-c", uint64_t(uint32_t(socPeak)), 32);
+        char hotName[24];
+        snprintf(hotName, sizeof(hotName), "tsens%u[%u]", hotCtrl, hotSensor);
+        setProperty("hottest-soc-sensor", hotName);
+        if (hottestDeciC[2] > -2049) setProperty("gpu-temp-deci-c", uint64_t(uint32_t(hottestDeciC[2])), 32);
+        if (ddrTemp > envelope::kTsensInvalidDeciC) setProperty("ddr-temp-deci-c", uint64_t(uint32_t(ddrTemp)), 32);
+        setProperty("cpu-mode", uint32_t(curMode), 32);
+        setProperty("cpu-thermal-profile", curMode == 0 ? "read-only" : (prof == 1u ? "performance" : prof == 2u ? "quiet" : "balanced"));
+        setProperty("cpu-thermal-guard", !tsensHealthy ? "no-valid-tsens" : (curMode == 0 ? "read-only" : "ok"));
+        setProperty("thermal-throttle-state", throttleLabel);
+        setProperty("cpu-input-boosts", __atomic_load_n(&schedState.inputBoosts, __ATOMIC_RELAXED), 64);
+
+        char diag[320];
+        const auto safeDeci = [](int32_t d) -> int32_t { return d > envelope::kTsensInvalidDeciC ? d : 0; };
+        const int32_t dSoc = safeDeci(socPeak), dC0 = safeDeci(hottestDeciC[0]), dC1 = safeDeci(hottestDeciC[1]);
+        const int32_t dGpu = safeDeci(hottestDeciC[2]), dDdr = safeDeci(ddrTemp);
+        const uint32_t d0CurMhz = domains[0].count && residencyLevel[0] >= 0 ? (domains[0].levels[residencyLevel[0]].khz + 500u) / 1000u : 0u;
+        const uint32_t d1CurMhz = domains[1].count && residencyLevel[1] >= 0 ? (domains[1].levels[residencyLevel[1]].khz + 500u) / 1000u : 0u;
+        const uint32_t d0CapMhz = domains[0].count ? (domains[0].levels[appliedCeiling[0]].khz + 500u) / 1000u : 0u;
+        const uint32_t d1CapMhz = domains[1].count ? (domains[1].levels[appliedCeiling[1]].khz + 500u) / 1000u : 0u;
+        snprintf(diag, sizeof(diag),
+                 "sm8850 mode=%d(%s) prof=%s guard=%s tsens=%u/%u(cpu=%u) die=%d.%dC(%s,c0=%d.%d,c1=%d.%d,gpu=%d.%d,ddr=%d.%d) "
+                 "quiet=%d.%dC(g%u) d0=%uMHz[%u..%u,cap=%u,idx=%d/%u] d1=%uMHz[%u..%u,cap=%u,idx=%d/%u] chg=%llu/%llu",
+                 curMode, fastSwitchReady ? "fc" : (polledDemandReady ? "poll" : "ro"),
+                 prof == 1u ? "perf" : prof == 2u ? "quiet" : "bal", tsensHealthy ? "ok" : "no-tsens",
+                 totalValid, baldur::sm8850::kTsensTotalSensors, cpuValid,
+                 dSoc / 10, (dSoc < 0 ? -dSoc : dSoc) % 10, hotName,
+                 dC0 / 10, (dC0 < 0 ? -dC0 : dC0) % 10,
+                 dC1 / 10, (dC1 < 0 ? -dC1 : dC1) % 10,
+                 dGpu / 10, (dGpu < 0 ? -dGpu : dGpu) % 10,
+                 dDdr / 10, (dDdr < 0 ? -dDdr : dDdr) % 10,
+                 lastQuietMilliC > INT32_MIN ? lastQuietMilliC / 1000 : 0,
+                 lastQuietMilliC > INT32_MIN ? ((lastQuietMilliC < 0 ? -lastQuietMilliC : lastQuietMilliC) % 1000) / 100 : 0,
+                 skinGears.gear,
+                 d0CurMhz, minMhzSeen[0] == UINT32_MAX ? 0u : minMhzSeen[0], maxMhzSeen[0], d0CapMhz,
+                 residencyLevel[0], domains[0].count ? domains[0].count - 1u : 0u,
+                 d1CurMhz, minMhzSeen[1] == UINT32_MAX ? 0u : minMhzSeen[1], maxMhzSeen[1], d1CapMhz,
+                 residencyLevel[1], domains[1].count ? domains[1].count - 1u : 0u,
+                 (unsigned long long)__atomic_load_n(&schedState.levelChanges[0], __ATOMIC_RELAXED),
+                 (unsigned long long)__atomic_load_n(&schedState.levelChanges[1], __ATOMIC_RELAXED));
+        setProperty("baldur-thermal-diag", diag);
+        if (doLog) IOLog("Sm8750Thermal: %s\n", diag);
+    }
 
     publishThermalPressure(stage, speedPct, peakCpu);
-    if (doLog) IOLog("Sm8750Thermal: %s\n", diag);
-    const bool coolNominal = (stage == envelope::Stage::Nominal && !anyJunctionLimited && !anySkinLimited &&
-                              skinGears.gear == 0u && tsensHealthy && socPeak < 650);
-    const unsigned nextMs = (coolNominal && idlePeriodMs > kThermalPeriodMs) ? idlePeriodMs : kThermalPeriodMs;
-    if (!__atomic_load_n(&pmSuspended, __ATOMIC_ACQUIRE)) timer->setTimeoutMS(nextMs);
+    if (!__atomic_load_n(&pmSuspended, __ATOMIC_ACQUIRE)) timer->setTimeoutMS(pDec.nextPeriodMs);
 }
 
 void Sm8750Thermal::poll() {
     if (__atomic_load_n(&pmSuspended, __ATOMIC_ACQUIRE)) return;
     const uint64_t tickNum = polls++;
-    const bool doXo = adcReady && shouldPollXo(tickNum);
-    const bool doLog = shouldLog(tickNum);
     const uint64_t nowMs = nowUs(nullptr) / 1000;
     applyClassPolicy();
     if (sm8850Mode) {
+        const bool doXo = adcReady && pollPolicy.shouldRunXo(nowMs);
+        const bool doLog = pollPolicy.shouldRunLog(nowMs);
         pollSm8850(tickNum, doXo, doLog, nowMs);
         return;
     }
+    const bool doXo = adcReady && shouldPollXo(tickNum);
+    const bool doLog = shouldLog(tickNum);
     uint32_t gpuLevels[scmi::kMaxLevels];
     uint32_t gpuLevelCount = baldur_gpu_levels_khz(gpuLevels, scmi::kMaxLevels);
     if (gpuLevelCount > scmi::kMaxLevels) gpuLevelCount = scmi::kMaxLevels;

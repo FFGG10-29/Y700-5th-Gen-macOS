@@ -264,6 +264,40 @@ static void testBaldurAw99706LinearCurveAndNonZeroFloor()
   CHECK(baldurCode12ToNits(kBaldurMaxCode12, maxNits) == maxNits);
 }
 
+static void testBaldurAmbientAutoBrightnessAndSliderTrim()
+{
+  // 1. Disabled by default: ambient targets are ignored.
+  AmbientController off{};
+  off.configure(false);
+  CHECK(!off.requested() && !off.onAmbientTarget(500, 120u));
+
+  // 2. Enabled (baldur-backlight-auto=1): maps 0..1000 permille onto 16..4095 linear AW99706A codes.
+  AmbientController amb{};
+  amb.configure(true);
+  CHECK(amb.requested() && !amb.automatic);
+  CHECK(amb.onAmbientTarget(0, 1u) && amb.automatic && amb.code12() == kBaldurMinCode12);
+  CHECK(amb.onAmbientTarget(1000, 10000u) && amb.code12() == kBaldurMaxCode12);
+  CHECK(amb.onAmbientTarget(500, 200u));
+  const unsigned mid = amb.code12();
+  CHECK(mid >= 2050u && mid <= 2060u);
+
+  // 3. User slider trim shifts curve while keeping automatic mode active.
+  amb.onUserSlider(mid + 400u);
+  CHECK(amb.automatic && amb.code12() == mid + 400u);
+  // As ambient light drops to 250 permille, trim (+400) carries forward smoothly.
+  CHECK(amb.onAmbientTarget(250, 40u));
+  const unsigned lowBase = baldurPermilleToCode12(250u);
+  CHECK(amb.code12() == lowBase + 400u);
+
+  // 4. Runtime disable (setAutomatic(false)) pauses ambient updates; re-enable resumes immediately.
+  CHECK(!amb.setAutomatic(false) && !amb.automatic && !amb.requested());
+  CHECK(!amb.onAmbientTarget(800, 1000u));
+  CHECK(amb.setAutomatic(true) && amb.automatic && amb.code12() == AmbientController::clamp12(int64_t(baldurPermilleToCode12(800u)) + 400));
+
+  // 5. Sensor departure (-1) exits automatic mode without losing allowed/requested state.
+  CHECK(!amb.onAmbientTarget(-1, 0u) && !amb.automatic && !amb.haveTarget && amb.requested());
+}
+
 int main()
 {
   testSleepForcesOffEvenWithLitDisplayPower();
@@ -271,6 +305,7 @@ int main()
   testRetryAndFailureReporting();
   testConcurrentSequenceCoalescing();
   testBaldurAw99706LinearCurveAndNonZeroFloor();
+  testBaldurAmbientAutoBrightnessAndSliderTrim();
   if (gFailures) {
     std::fprintf(stderr, "baldur-backlight: %u failures in %u checks\n", gFailures, gChecks);
     return 1;

@@ -6,14 +6,19 @@
  * Controls (via BaldurButtonsDxe.efi + any USB keyboard):
  *   Vol+ / Up / Left    : Previous option (pauses countdown)
  *   Vol- / Down / Right : Next option (pauses countdown)
- *   Power / Enter       : Confirm selected OS
+ *   Power / Enter       : Confirm and remember the OS for the next boot
  *   Vol+ & Vol- / Esc   : Flip screen 180° (if held inverted)
  *
+ * To regenerate the bundled menu_assets.h and menu_assets.rgb:
+ *   python3 render_assets.py  (Pillow + NumPy, Noto Sans SC Medium and Bold)
  * Build UEFI .efi:
  *   clang -target aarch64-unknown-windows-msvc -ffreestanding -fno-stack-protector \
- *         -fno-builtin -mno-stack-arg-probe -mno-outline-atomics -fshort-wchar -O2 \
+ *         -fno-builtin -mno-stack-arg-probe -mno-outline-atomics -fshort-wchar -fno-zero-initialized-in-bss -O2 \
  *         -c baldur_boot_gui.c -o baldur_boot_gui.obj
  *   python3 coff2efi.py baldur_boot_gui.obj BaldurBootGui.efi
+ *   Install BaldurBootGui.efi and menu_assets.rgb together in EFI/UniXNU/Drivers/.
+ *   Only on a verified TB323FU, EFI/UniXNU/baldur_pref.cfg containing exactly
+ *   "TB323FU-SDAM2-v1\n" selects the cross-reset store on a read-only ESP.
  *
  * Build Host Preview:
  *   clang -DHOST_PREVIEW -O2 baldur_boot_gui.c -o preview && ./preview preview.ppm
@@ -304,12 +309,14 @@ typedef struct {
     int      log_h;
 } Canvas;
 
+#ifndef HOST_PREVIEW
 static uint32_t mask_shift(uint32_t mask) {
     if (!mask) return 0;
     uint32_t s = 0;
     while ((mask & 1U) == 0) { mask >>= 1; s++; }
     return s;
 }
+#endif
 
 static inline uint32_t pack_rgb(const Canvas *c, uint32_t rgb) {
     uint32_t r = (rgb >> 16) & 0xFFU;
@@ -325,468 +332,145 @@ static inline uint32_t pack_rgb(const Canvas *c, uint32_t rgb) {
     return b | (g << 8) | (r << 16) | 0xFF000000U;
 }
 
-static inline void put_px_raw(const Canvas *c, int lx, int ly, uint32_t packed) {
-    if ((unsigned)lx >= (unsigned)c->log_w || (unsigned)ly >= (unsigned)c->log_h) return;
-    uint32_t px, py;
-    if (c->rot_mode == 1) {
-        /* 270 deg CW (sm8750-rotate=3): matches Y700 Gen 5 standard landscape */
-        px = (uint32_t)ly;
-        py = (c->phys_h - 1U) - (uint32_t)lx;
-    } else if (c->rot_mode == 2) {
-        /* 90 deg CW (180 deg flip of rot_mode 1) */
-        px = (c->phys_w - 1U) - (uint32_t)ly;
-        py = (uint32_t)lx;
+/* ===================== Glass menu rendering ===================== */
+#include "menu_assets.h"
+
+/* The desktop preview reads the same RGB888 file as the firmware. */
+#ifdef HOST_PREVIEW
+static uint8_t *menu_rgb;
+
+static const uint8_t *asset_column(const Tile *tile, UINTN within, UINTN bytes) {
+    (void)bytes;
+    return menu_rgb + tile->offset + within;
+}
+#else
+/* A resident driver must leave the contiguous DarwinBoot window available.
+ * Keep only a read-ahead block and the frequently redrawn tip in one pool. */
+#define ASSET_POOL_BYTES (256U * 1024U)
+static struct {
+    EFI_FILE_PROTOCOL *file;
+    uint8_t *buffer;
+    UINTN start;
+    UINTN end;
+    int failed;
+} art;
+
+static UINTN tip_bytes(void) {
+    return 3U * moving_tip.w * moving_tip.h;
+}
+
+static int read_asset_block(UINTN offset, UINTN length, uint8_t *dest) {
+    UINTN count = length;
+    return !EFI_ERROR(art.file->SetPosition(art.file, offset)) &&
+           !EFI_ERROR(art.file->Read(art.file, &count, dest)) && count == length;
+}
+
+static const uint8_t *asset_column(const Tile *tile, UINTN within, UINTN bytes) {
+    if (art.failed) return NULL;
+    UINTN capacity = ASSET_POOL_BYTES - tip_bytes();
+    if (tile == &moving_tip) {
+        return art.buffer + capacity + within;
+    }
+    UINTN offset = tile->offset + within;
+    if (offset < art.start || offset + bytes > art.end) {
+        /* Keep a whole banner cached while the progress bar shrinks right to left. */
+        UINTN size = 3U * tile->w * tile->h;
+        UINTN start = size <= capacity ? tile->offset : offset;
+        UINTN length = tile->offset + size - start;
+        if (length > capacity) length = capacity;
+        if (length < bytes || !read_asset_block(start, length, art.buffer)) {
+            art.failed = 1;
+            return NULL;
+        }
+        art.start = start;
+        art.end = start + length;
+    }
+    return art.buffer + (offset - art.start);
+}
+#endif
+
+_Static_assert(sizeof(highlight) / sizeof(highlight[0]) == ITEM_COUNT, "Missing highlight");
+_Static_assert(sizeof(banner) / sizeof(banner[0]) > STATUS_COUNTDOWN + COUNTDOWN_SECONDS,
+               "Missing countdown banner");
+
+/* Source coordinates are relative to the tile. Destination is logical landscape. */
+static void draw_slice(const Canvas *c, const Tile *tile, int sx, int sy,
+                       int w, int h, int x, int y) {
+    if (sx < 0 || sy < 0 || sx + w > tile->w || sy + h > tile->h) return;
+    if (x < 0 || y < 0 || x >= c->log_w || y >= c->log_h) return;
+    if (x + w > c->log_w) w = c->log_w - x;
+    if (y + h > c->log_h) h = c->log_h - y;
+
+    for (int col = 0; col < w; col++) {
+        UINTN within = 3U * ((sx + col) * tile->h + sy);
+        const uint8_t *src = asset_column(tile, within, 3U * h);
+        if (!src) return;
+        int lx = x + col;
+        volatile uint32_t *dst;
+        int step;
+        if (c->rot_mode == 1) {
+            dst = c->fb + (size_t)(c->phys_h - 1U - lx) * c->stride + y;
+            step = 1;
+        } else if (c->rot_mode == 2) {
+            dst = c->fb + (size_t)lx * c->stride + (c->phys_w - 1U - y);
+            step = -1;
+        } else {
+            dst = c->fb + (size_t)y * c->stride + lx;
+            step = (int)c->stride;
+        }
+        for (int row = 0; row < h; row++, src += 3) {
+            uint32_t rgb = ((uint32_t)src[0] << 16) | ((uint32_t)src[1] << 8) | src[2];
+            dst[row * step] = pack_rgb(c, rgb);
+        }
+    }
+}
+
+static void draw_tile(const Canvas *c, const Tile *tile) {
+    draw_slice(c, tile, 0, 0, tile->w, tile->h, tile->x, tile->y);
+}
+
+static void draw_full_scene(const Canvas *c, int selected) {
+    draw_tile(c, &backdrop);
+    draw_tile(c, &highlight[selected]);
+}
+
+static void change_selection(const Canvas *c, int previous, int selected) {
+    const Tile *old = &highlight[previous];
+    draw_slice(c, &backdrop, old->x, old->y, old->w, old->h, old->x, old->y);
+    draw_tile(c, &highlight[selected]);
+    draw_tile(c, &banner[STATUS_PAUSED]);
+}
+
+static int countdown_width(int ticks) {
+    if (ticks == 0) return 0;
+    int width = progress.w * ticks / COUNTDOWN_TICKS;
+    return width < progress.h ? progress.h : width;
+}
+
+/* The last confirmed OS auto-boots. Selection or screen rotation pauses the timer.
+ * Between whole seconds just move the rounded tip and expose the track behind it. */
+static void draw_countdown(const Canvas *c, int ticks_left) {
+    int seconds = (ticks_left * TICK_MS + 999) / 1000;
+    const Tile *status = &banner[STATUS_COUNTDOWN + seconds];
+    int width = countdown_width(ticks_left);
+    int cap = moving_tip.w;
+    int tip_x = progress.x + width - cap;
+    if (ticks_left == COUNTDOWN_TICKS || (ticks_left * TICK_MS) % 1000 == 0) {
+        draw_tile(c, status);
+        if (width == 0) return;
+        if (width == progress.w) {
+            draw_tile(c, &progress);
+            return;
+        }
+        draw_slice(c, &progress, 0, 0, width - cap, progress.h, progress.x, progress.y);
     } else {
-        px = (uint32_t)lx;
-        py = (uint32_t)ly;
+        int old_width = countdown_width(ticks_left + 1);
+        if (old_width == width) return;
+        int tail_x = progress.x + width;
+        draw_slice(c, status, tail_x - status->x, progress.y - status->y,
+                   old_width - width, progress.h, tail_x, progress.y);
     }
-    c->fb[(uint64_t)py * c->stride + px] = packed;
-}
-
-static void fill_rect(const Canvas *c, int x, int y, int w, int h, uint32_t rgb) {
-    if (w <= 0 || h <= 0) return;
-    int x0 = x < 0 ? 0 : x;
-    int y0 = y < 0 ? 0 : y;
-    int x1 = (x + w) > c->log_w ? c->log_w : (x + w);
-    int y1 = (y + h) > c->log_h ? c->log_h : (y + h);
-    uint32_t p = pack_rgb(c, rgb);
-
-    if (c->rot_mode == 1) {
-        /* Optimize sequential writes along physical X (= logical Y!) */
-        for (int lx = x0; lx < x1; lx++) {
-            uint32_t py = (c->phys_h - 1U) - (uint32_t)lx;
-            volatile uint32_t *row = c->fb + (uint64_t)py * c->stride;
-            for (int ly = y0; ly < y1; ly++) {
-                row[ly] = p;
-            }
-        }
-    } else if (c->rot_mode == 2) {
-        for (int lx = x0; lx < x1; lx++) {
-            volatile uint32_t *row = c->fb + (uint64_t)lx * c->stride;
-            for (int ly = y0; ly < y1; ly++) {
-                row[(c->phys_w - 1U) - (uint32_t)ly] = p;
-            }
-        }
-    } else {
-        for (int ly = y0; ly < y1; ly++) {
-            volatile uint32_t *row = c->fb + (uint64_t)ly * c->stride;
-            for (int lx = x0; lx < x1; lx++) {
-                row[lx] = p;
-            }
-        }
-    }
-}
-
-static void fill_rrect(const Canvas *c, int x, int y, int w, int h, int r, uint32_t rgb) {
-    if (r <= 0) { fill_rect(c, x, y, w, h, rgb); return; }
-    if (r * 2 > w) r = w / 2;
-    if (r * 2 > h) r = h / 2;
-    /* Center horizontal band */
-    fill_rect(c, x, y + r, w, h - 2 * r, rgb);
-    /* Top and bottom rounded bands */
-    int r2 = r * r;
-    for (int dy = 0; dy < r; dy++) {
-        int cy = r - 1 - dy;
-        /* Find largest dx such that dx^2 + cy^2 <= r^2 */
-        int dx = r;
-        while (dx > 0 && (dx * dx + cy * cy) > r2) dx--;
-        int inset = r - dx;
-        fill_rect(c, x + inset, y + dy, w - 2 * inset, 1, rgb);
-        fill_rect(c, x + inset, y + h - 1 - dy, w - 2 * inset, 1, rgb);
-    }
-}
-
-static void fill_circle(const Canvas *c, int cx, int cy, int r, uint32_t rgb) {
-    int r2 = r * r;
-    for (int dy = -r; dy <= r; dy++) {
-        int dx = r;
-        while (dx > 0 && (dx * dx + dy * dy) > r2) dx--;
-        fill_rect(c, cx - dx, cy + dy, 2 * dx + 1, 1, rgb);
-    }
-}
-
-static void fill_semicircle_top(const Canvas *c, int cx, int cy, int r, uint32_t rgb) {
-    int r2 = r * r;
-    for (int dy = -r; dy <= 0; dy++) {
-        int dx = r;
-        while (dx > 0 && (dx * dx + dy * dy) > r2) dx--;
-        fill_rect(c, cx - dx, cy + dy, 2 * dx + 1, 1, rgb);
-    }
-}
-
-static void draw_thick_line(const Canvas *c, int x0, int y0, int x1, int y1, int rad, uint32_t rgb) {
-    int dx = x1 - x0;
-    int dy = y1 - y0;
-    int steps = (dx < 0 ? -dx : dx);
-    int ady = (dy < 0 ? -dy : dy);
-    if (ady > steps) steps = ady;
-    if (steps == 0) { fill_circle(c, x0, y0, rad, rgb); return; }
-    for (int i = 0; i <= steps; i++) {
-        int px = x0 + (dx * i) / steps;
-        int py = y0 + (dy * i) / steps;
-        fill_circle(c, px, py, rad, rgb);
-    }
-}
-
-static void draw_ring(const Canvas *c, int cx, int cy, int r_out, int r_in, uint32_t rgb) {
-    int ro2 = r_out * r_out;
-    int ri2 = r_in * r_in;
-    uint32_t p = pack_rgb(c, rgb);
-    for (int dy = -r_out; dy <= r_out; dy++) {
-        for (int dx = -r_out; dx <= r_out; dx++) {
-            int d2 = dx * dx + dy * dy;
-            if (d2 <= ro2 && d2 >= ri2) {
-                put_px_raw(c, cx + dx, cy + dy, p);
-            }
-        }
-    }
-}
-
-/* ===================== Compact 5x7 Crisp Bitmap Font (ASCII 32..126) ===================== */
-static const uint8_t FONT5X7[95][5] = {
-    {0x00,0x00,0x00,0x00,0x00}, /* ' ' */
-    {0x00,0x00,0x5F,0x00,0x00}, /* '!' */
-    {0x00,0x07,0x00,0x07,0x00}, /* '"' */
-    {0x14,0x7F,0x14,0x7F,0x14}, /* '#' */
-    {0x24,0x2A,0x7F,0x2A,0x12}, /* '$' */
-    {0x23,0x13,0x08,0x64,0x62}, /* '%' */
-    {0x36,0x49,0x55,0x22,0x50}, /* '&' */
-    {0x00,0x05,0x03,0x00,0x00}, /* ''' */
-    {0x00,0x1C,0x22,0x41,0x00}, /* '(' */
-    {0x00,0x41,0x22,0x1C,0x00}, /* ')' */
-    {0x14,0x08,0x3E,0x08,0x14}, /* '*' */
-    {0x08,0x08,0x3E,0x08,0x08}, /* '+' */
-    {0x00,0x50,0x30,0x00,0x00}, /* ',' */
-    {0x08,0x08,0x08,0x08,0x08}, /* '-' */
-    {0x00,0x60,0x60,0x00,0x00}, /* '.' */
-    {0x20,0x10,0x08,0x04,0x02}, /* '/' */
-    {0x3E,0x51,0x49,0x45,0x3E}, /* '0' */
-    {0x00,0x42,0x7F,0x40,0x00}, /* '1' */
-    {0x42,0x61,0x51,0x49,0x46}, /* '2' */
-    {0x21,0x41,0x45,0x4B,0x31}, /* '3' */
-    {0x18,0x14,0x12,0x7F,0x10}, /* '4' */
-    {0x27,0x45,0x45,0x45,0x39}, /* '5' */
-    {0x3C,0x4A,0x49,0x49,0x30}, /* '6' */
-    {0x01,0x71,0x09,0x05,0x03}, /* '7' */
-    {0x36,0x49,0x49,0x49,0x36}, /* '8' */
-    {0x06,0x49,0x49,0x29,0x1E}, /* '9' */
-    {0x00,0x36,0x36,0x00,0x00}, /* ':' */
-    {0x00,0x56,0x36,0x00,0x00}, /* ';' */
-    {0x08,0x14,0x22,0x41,0x00}, /* '<' */
-    {0x14,0x14,0x14,0x14,0x14}, /* '=' */
-    {0x00,0x41,0x22,0x14,0x08}, /* '>' */
-    {0x02,0x01,0x51,0x09,0x06}, /* '?' */
-    {0x32,0x49,0x79,0x41,0x3E}, /* '@' */
-    {0x7E,0x11,0x11,0x11,0x7E}, /* 'A' */
-    {0x7F,0x49,0x49,0x49,0x36}, /* 'B' */
-    {0x3E,0x41,0x41,0x41,0x22}, /* 'C' */
-    {0x7F,0x41,0x41,0x22,0x1C}, /* 'D' */
-    {0x7F,0x49,0x49,0x49,0x41}, /* 'E' */
-    {0x7F,0x09,0x09,0x09,0x01}, /* 'F' */
-    {0x3E,0x41,0x49,0x49,0x7A}, /* 'G' */
-    {0x7F,0x08,0x08,0x08,0x7F}, /* 'H' */
-    {0x00,0x41,0x7F,0x41,0x00}, /* 'I' */
-    {0x20,0x40,0x41,0x3F,0x01}, /* 'J' */
-    {0x7F,0x08,0x14,0x22,0x41}, /* 'K' */
-    {0x7F,0x40,0x40,0x40,0x40}, /* 'L' */
-    {0x7F,0x02,0x0C,0x02,0x7F}, /* 'M' */
-    {0x7F,0x04,0x08,0x10,0x7F}, /* 'N' */
-    {0x3E,0x41,0x41,0x41,0x3E}, /* 'O' */
-    {0x7F,0x09,0x09,0x09,0x06}, /* 'P' */
-    {0x3E,0x41,0x51,0x21,0x5E}, /* 'Q' */
-    {0x7F,0x09,0x19,0x29,0x46}, /* 'R' */
-    {0x46,0x49,0x49,0x49,0x31}, /* 'S' */
-    {0x01,0x01,0x7F,0x01,0x01}, /* 'T' */
-    {0x3F,0x40,0x40,0x40,0x3F}, /* 'U' */
-    {0x1F,0x20,0x40,0x20,0x1F}, /* 'V' */
-    {0x3F,0x40,0x38,0x40,0x3F}, /* 'W' */
-    {0x63,0x14,0x08,0x14,0x63}, /* 'X' */
-    {0x07,0x08,0x70,0x08,0x07}, /* 'Y' */
-    {0x61,0x51,0x49,0x45,0x43}, /* 'Z' */
-    {0x00,0x7F,0x41,0x41,0x00}, /* '[' */
-    {0x02,0x04,0x08,0x10,0x20}, /* '\' */
-    {0x00,0x41,0x41,0x7F,0x00}, /* ']' */
-    {0x04,0x02,0x01,0x02,0x04}, /* '^' */
-    {0x40,0x40,0x40,0x40,0x40}, /* '_' */
-    {0x00,0x01,0x02,0x04,0x00}, /* '`' */
-    {0x20,0x54,0x54,0x54,0x78}, /* 'a' */
-    {0x7F,0x48,0x44,0x44,0x38}, /* 'b' */
-    {0x38,0x44,0x44,0x44,0x20}, /* 'c' */
-    {0x38,0x44,0x44,0x48,0x7F}, /* 'd' */
-    {0x38,0x54,0x54,0x54,0x18}, /* 'e' */
-    {0x08,0x7E,0x09,0x01,0x02}, /* 'f' */
-    {0x0C,0x52,0x52,0x52,0x3E}, /* 'g' */
-    {0x7F,0x08,0x04,0x04,0x78}, /* 'h' */
-    {0x00,0x44,0x7D,0x40,0x00}, /* 'i' */
-    {0x20,0x40,0x44,0x3D,0x00}, /* 'j' */
-    {0x7F,0x10,0x28,0x44,0x00}, /* 'k' */
-    {0x00,0x41,0x7F,0x40,0x00}, /* 'l' */
-    {0x7C,0x04,0x18,0x04,0x78}, /* 'm' */
-    {0x7C,0x08,0x04,0x04,0x78}, /* 'n' */
-    {0x38,0x44,0x44,0x44,0x38}, /* 'o' */
-    {0x7C,0x14,0x14,0x14,0x08}, /* 'p' */
-    {0x08,0x14,0x14,0x18,0x7C}, /* 'q' */
-    {0x7C,0x08,0x04,0x04,0x08}, /* 'r' */
-    {0x48,0x54,0x54,0x54,0x20}, /* 's' */
-    {0x04,0x3F,0x44,0x40,0x20}, /* 't' */
-    {0x3C,0x40,0x40,0x20,0x7C}, /* 'u' */
-    {0x1C,0x20,0x40,0x20,0x1C}, /* 'v' */
-    {0x3C,0x40,0x30,0x40,0x3C}, /* 'w' */
-    {0x44,0x28,0x10,0x28,0x44}, /* 'x' */
-    {0x0C,0x50,0x50,0x50,0x3C}, /* 'y' */
-    {0x44,0x64,0x54,0x4C,0x44}, /* 'z' */
-    {0x00,0x08,0x36,0x41,0x00}, /* '{' */
-    {0x00,0x00,0x7F,0x00,0x00}, /* '|' */
-    {0x00,0x41,0x36,0x08,0x00}, /* '}' */
-    {0x08,0x04,0x08,0x10,0x08}, /* '~' */
-};
-
-static int str_len(const char *s) {
-    int n = 0;
-    while (s[n]) n++;
-    return n;
-}
-
-static void draw_text(const Canvas *c, int x, int y, const char *s, int scale, uint32_t rgb) {
-    int cx = x;
-    while (*s) {
-        unsigned char ch = (unsigned char)*s++;
-        if (ch >= 32 && ch <= 126) {
-            const uint8_t *glyph = FONT5X7[ch - 32];
-            for (int col = 0; col < 5; col++) {
-                uint8_t bits = glyph[col];
-                for (int row = 0; row < 7; row++) {
-                    if (bits & (1U << row)) {
-                        fill_rect(c, cx + col * scale, y + row * scale, scale, scale, rgb);
-                    }
-                }
-            }
-        }
-        cx += 6 * scale;
-    }
-}
-
-static void draw_text_centered(const Canvas *c, int center_x, int y, const char *s, int scale, uint32_t rgb) {
-    int n = str_len(s);
-    int w = n > 0 ? (n * 6 - 1) * scale : 0;
-    draw_text(c, center_x - w / 2, y, s, scale, rgb);
-}
-
-/* ===================== Vector OS Icons ===================== */
-static void draw_android_icon(const Canvas *c, int cx, int cy, uint32_t fg, uint32_t eye_bg) {
-    /* Antennas */
-    draw_thick_line(c, cx - 58, cy - 88, cx - 96, cy - 148, 10, fg);
-    draw_thick_line(c, cx + 58, cy - 88, cx + 96, cy - 148, 10, fg);
-    /* Dome head */
-    fill_semicircle_top(c, cx, cy + 16, 134, fg);
-    /* Slight rounded chin strip */
-    fill_rrect(c, cx - 134, cy + 4, 268, 28, 12, fg);
-    /* Eyes */
-    fill_circle(c, cx - 54, cy - 44, 16, eye_bg);
-    fill_circle(c, cx + 54, cy - 44, 16, eye_bg);
-    /* Subtle body bar underneath */
-    fill_rrect(c, cx - 134, cy + 48, 268, 86, 26, fg);
-    /* Side arms */
-    fill_rrect(c, cx - 178, cy + 48, 30, 76, 15, fg);
-    fill_rrect(c, cx + 148, cy + 48, 30, 76, 15, fg);
-}
-
-static void draw_macos_icon(const Canvas *c, int cx, int cy, int selected) {
-    /* Classic macOS Finder-style rounded squircle icon */
-    int sz = 256;
-    int x = cx - sz / 2;
-    int y = cy - sz / 2;
-    uint32_t left_col  = selected ? 0x38BDF8U : 0x2563EBU;
-    uint32_t right_col = selected ? 0xE0F2FEU : 0xBFDBFEU;
-    uint32_t face_col  = 0x0F172AU;
-
-    /* Base rounded square (right half bright) */
-    fill_rrect(c, x, y, sz, sz, 56, right_col);
-    /* Left half rich blue */
-    fill_rrect(c, x, y, sz / 2 + 12, sz, 56, left_col);
-    /* Clean center split contour */
-    fill_rect(c, cx - 4, y + 8, 22, sz - 16, left_col);
-    fill_rrect(c, cx - 22, cy - 10, 44, 34, 12, left_col);
-    fill_rect(c, cx + 12, y, sz / 2 - 12 - 56, sz, right_col);
-    fill_rect(c, cx + 12, y + 56, sz / 2 - 12, sz - 112, right_col);
-
-    /* Center nose contour line */
-    draw_thick_line(c, cx + 8, y + 20, cx - 10, cy + 16, 6, face_col);
-    draw_thick_line(c, cx - 10, cy + 16, cx + 16, cy + 16, 6, face_col);
-    draw_thick_line(c, cx + 14, cy + 16, cx + 8, y + sz - 20, 6, face_col);
-
-    /* Eyes */
-    fill_rrect(c, cx - 64, cy - 56, 18, 44, 9, face_col);
-    fill_rrect(c, cx + 48, cy - 56, 18, 44, 9, face_col);
-
-    /* Friendly smile arc */
-    int sx0 = cx - 66, sx1 = cx + 66;
-    for (int sx = sx0; sx <= sx1; sx++) {
-        int dx = sx - cx;
-        int sy = cy + 68 - (dx * dx) / 145;
-        fill_circle(c, sx, sy, 7, face_col);
-    }
-}
-
-static void draw_power_icon(const Canvas *c, int cx, int cy, uint32_t fg, uint32_t bg) {
-    draw_ring(c, cx, cy, 24, 17, fg);
-    /* Gap at top */
-    fill_rect(c, cx - 11, cy - 28, 22, 18, bg);
-    /* Vertical stem */
-    fill_rrect(c, cx - 4, cy - 28, 8, 26, 4, fg);
-}
-
-/* ===================== UI Layout & Rendering ===================== */
-#define BG_COLOR          0x0A0E17U
-#define TEXT_PRIMARY      0xF8FAFCU
-#define TEXT_MUTED        0x94A3B8U
-#define TEXT_DIM          0x64748BU
-
-#define CARD_Y            400
-#define CARD_W            1020
-#define CARD_H            820
-#define CARD_LEFT_X       420
-#define CARD_RIGHT_X      1600
-
-#define SHUT_X            1240
-#define SHUT_Y            1320
-#define SHUT_W            560
-#define SHUT_H            108
-
-#define BAR_X             770
-#define BAR_Y             1520
-#define BAR_W             1500
-#define BAR_H             22
-
-static void draw_os_card(const Canvas *c, int item, int selected) {
-    int x = (item == ITEM_ANDROID) ? CARD_LEFT_X : CARD_RIGHT_X;
-    int y = CARD_Y;
-    int cx = x + CARD_W / 2;
-
-    uint32_t halo   = (item == ITEM_ANDROID) ? 0x064E3BU : 0x0C4A6EU;
-    uint32_t border = selected
-        ? ((item == ITEM_ANDROID) ? 0x10B981U : 0x38BDF8U)
-        : 0x1E293BU;
-    uint32_t fill   = selected
-        ? ((item == ITEM_ANDROID) ? 0x0F1F24U : 0x0F1B2EU)
-        : 0x111827U;
-    uint32_t subcol = selected
-        ? ((item == ITEM_ANDROID) ? 0x6EE7B7U : 0x7DD3FCU)
-        : TEXT_MUTED;
-
-    /* Clear outer halo region first to remove previous glow cleanly */
-    fill_rect(c, x - 16, y - 16, CARD_W + 32, CARD_H + 32, BG_COLOR);
-
-    if (selected) {
-        fill_rrect(c, x - 12, y - 12, CARD_W + 24, CARD_H + 24, 54, halo);
-    }
-    fill_rrect(c, x, y, CARD_W, CARD_H, 44, border);
-    int bw = selected ? 7 : 3;
-    fill_rrect(c, x + bw, y + bw, CARD_W - 2 * bw, CARD_H - 2 * bw, 44 - bw, fill);
-
-    /* Top badge */
-    if (selected) {
-        uint32_t pill_bg = (item == ITEM_ANDROID) ? 0x065F46U : 0x075985U;
-        uint32_t pill_fg = (item == ITEM_ANDROID) ? 0xA7F3D0U : 0xBAE6FDU;
-        fill_rrect(c, cx - 150, y + 44, 300, 56, 28, pill_bg);
-        draw_text_centered(c, cx, y + 61, "SELECTED", 3, pill_fg);
-    } else if (item == ITEM_ANDROID) {
-        fill_rrect(c, cx - 130, y + 44, 260, 56, 28, 0x1E293BU);
-        draw_text_centered(c, cx, y + 61, "DEFAULT", 3, TEXT_DIM);
-    }
-
-    /* OS Icon */
-    int icon_cy = y + 320;
-    if (item == ITEM_ANDROID) {
-        draw_android_icon(c, cx, icon_cy, selected ? 0x3DDC84U : 0x2A9D62U, fill);
-        draw_text_centered(c, cx, y + 540, "Android", 9, TEXT_PRIMARY);
-        draw_text_centered(c, cx, y + 648, "ColorOS 16  (Slot A)", 4, subcol);
-    } else {
-        draw_macos_icon(c, cx, icon_cy, selected);
-        draw_text_centered(c, cx, y + 540, "macOS", 9, TEXT_PRIMARY);
-        draw_text_centered(c, cx, y + 648, "macOS 27.3  (Slot B)", 4, subcol);
-    }
-}
-
-static void draw_shutdown_pill(const Canvas *c, int selected) {
-    fill_rect(c, SHUT_X - 12, SHUT_Y - 12, SHUT_W + 24, SHUT_H + 24, BG_COLOR);
-    if (selected) {
-        fill_rrect(c, SHUT_X - 8, SHUT_Y - 8, SHUT_W + 16, SHUT_H + 16, 46, 0x450A0AU);
-    }
-    uint32_t border = selected ? 0xEF4444U : 0x1E293BU;
-    uint32_t fill   = selected ? 0x2A1215U : 0x111827U;
-    uint32_t fg     = selected ? 0xFCA5A5U : TEXT_MUTED;
-    fill_rrect(c, SHUT_X, SHUT_Y, SHUT_W, SHUT_H, 40, border);
-    int bw = selected ? 5 : 2;
-    fill_rrect(c, SHUT_X + bw, SHUT_Y + bw, SHUT_W - 2 * bw, SHUT_H - 2 * bw, 40 - bw, fill);
-    draw_power_icon(c, SHUT_X + 135, SHUT_Y + SHUT_H / 2, fg, fill);
-    draw_text(c, SHUT_X + 190, SHUT_Y + 38, "Shutdown", 5, fg);
-}
-
-static void draw_countdown(const Canvas *c, int selected, int ticks_left, int paused) {
-    /* Clear status text + bar zone */
-    fill_rect(c, BAR_X - 40, BAR_Y - 68, BAR_W + 80, 120, BG_COLOR);
-
-    if (paused) {
-        draw_text_centered(c, CANVAS_W / 2, BAR_Y - 56, "Countdown paused  -  Press POWER to confirm", 4, 0xFBBF24U);
-        fill_rrect(c, BAR_X, BAR_Y, BAR_W, BAR_H, 11, 0x1E293BU);
-        return;
-    }
-
-    int secs = (ticks_left * TICK_MS + 999) / 1000;
-    if (secs < 0) secs = 0;
-    if (secs > 9) secs = 9;
-
-    char buf[64];
-    const char *prefix = (selected == ITEM_MACOS)
-        ? "Auto-booting macOS in "
-        : "Auto-booting Android in ";
-    int idx = 0;
-    while (prefix[idx]) { buf[idx] = prefix[idx]; idx++; }
-    buf[idx++] = (char)('0' + secs);
-    buf[idx++] = 's';
-    buf[idx++] = '.';
-    buf[idx++] = '.';
-    buf[idx++] = '.';
-    buf[idx]   = '\0';
-
-    draw_text_centered(c, CANVAS_W / 2, BAR_Y - 56, buf, 4, TEXT_MUTED);
-
-    /* Progress track */
-    fill_rrect(c, BAR_X, BAR_Y, BAR_W, BAR_H, 11, 0x1E293BU);
-    int fill_w = (BAR_W * ticks_left) / COUNTDOWN_TICKS;
-    if (fill_w > 22) {
-        uint32_t bar_col = (selected == ITEM_MACOS) ? 0x38BDF8U : 0x10B981U;
-        fill_rrect(c, BAR_X, BAR_Y, fill_w, BAR_H, 11, bar_col);
-    }
-}
-
-static void draw_status_banner(const Canvas *c, const char *msg, uint32_t color) {
-    fill_rect(c, BAR_X - 80, BAR_Y - 76, BAR_W + 160, 140, BG_COLOR);
-    draw_text_centered(c, CANVAS_W / 2, BAR_Y - 40, msg, 5, color);
-}
-
-static void draw_full_scene(const Canvas *c, int selected, int ticks_left, int paused) {
-    fill_rect(c, 0, 0, CANVAS_W, CANVAS_H, BG_COLOR);
-
-    /* Header */
-    draw_text_centered(c, CANVAS_W / 2, 128, "LEGION Y700   DUAL BOOT", 8, TEXT_PRIMARY);
-    draw_text_centered(c, CANVAS_W / 2, 226, "Select Operating System", 4, TEXT_MUTED);
-    /* Subtle divider line */
-    fill_rect(c, CANVAS_W / 2 - 220, 296, 440, 3, 0x1E293BU);
-
-    /* Interactive items */
-    draw_os_card(c, ITEM_ANDROID, selected == ITEM_ANDROID);
-    draw_os_card(c, ITEM_MACOS,   selected == ITEM_MACOS);
-    draw_shutdown_pill(c,         selected == ITEM_SHUTDOWN);
-
-    /* Countdown */
-    draw_countdown(c, selected, ticks_left, paused);
-
-    /* Bottom controls legend */
-    draw_text_centered(c, CANVAS_W / 2, 1730,
-        "VOL+ / VOL- : Switch     |     POWER : Confirm     |     VOL+ & VOL- : Flip & Save",
-        3, TEXT_DIM);
+    draw_slice(c, &moving_tip, 0, 0, cap, progress.h, tip_x, progress.y);
 }
 
 /* ===================== UEFI Entry Point ===================== */
@@ -811,9 +495,14 @@ static EFI_GUID gUniXNULoaderProtocolGuid = {
 static CHAR16 kRotCfgPath[] = {
     '\\','E','F','I','\\','U','n','i','X','N','U','\\','b','a','l','d','u','r','_','g','u','i','.','c','f','g', 0
 };
+static CHAR16 kOsCfgPath[] = {
+    '\\','E','F','I','\\','U','n','i','X','N','U','\\','b','a','l','d','u','r','_','o','s','.','c','f','g', 0
+};
 static CHAR16 kUniXnuTomlPath[] = {
     '\\','E','F','I','\\','U','n','i','X','N','U','\\','u','n','i','x','n','u','.','t','o','m','l', 0
 };
+static CHAR16 kAssetPath[] = L"\\EFI\\UniXNU\\Drivers\\menu_assets.rgb";
+static CHAR16 kPrefPath[] = L"\\EFI\\UniXNU\\baldur_pref.cfg";
 
 static EFI_FILE_PROTOCOL *open_esp_root_with_handle(EFI_HANDLE img, EFI_SYSTEM_TABLE *st, EFI_HANDLE *out_vol) {
     if (out_vol) *out_vol = NULL;
@@ -876,48 +565,78 @@ static EFI_FILE_PROTOCOL *open_esp_root(EFI_HANDLE img, EFI_SYSTEM_TABLE *st) {
     return open_esp_root_with_handle(img, st, NULL);
 }
 
-/* Returns 1 (270 CW), 2 (90 CW), or 0 if not saved/unreadable */
-static int load_saved_rotation(EFI_HANDLE img, EFI_SYSTEM_TABLE *st) {
+static void close_assets(EFI_BOOT_SERVICES *bs) {
+    if (art.file) art.file->Close(art.file);
+    if (art.buffer) bs->FreePool(art.buffer);
+    memset(&art, 0, sizeof(art));
+}
+
+static int open_assets(EFI_HANDLE img, EFI_SYSTEM_TABLE *st) {
+    EFI_BOOT_SERVICES *bs = st->BootServices;
+    if (!bs->AllocatePool || !bs->FreePool || tip_bytes() >= ASSET_POOL_BYTES) return 0;
+    EFI_FILE_PROTOCOL *root = open_esp_root(img, st);
+    if (!root) return 0;
+    EFI_FILE_PROTOCOL *file = NULL;
+    int opened = root->Open &&
+                 !EFI_ERROR(root->Open(root, &file, kAssetPath, EFI_FILE_MODE_READ, 0));
+    root->Close(root);
+    if (!opened || !file) return 0;
+    art.file = file;
+    void *pool = NULL;
+    if (!file->Read || !file->SetPosition ||
+        EFI_ERROR(bs->AllocatePool(2U, ASSET_POOL_BYTES, &pool)) || !pool) {
+        close_assets(bs);
+        return 0;
+    }
+    art.buffer = pool;
+    /* The tip ends the file. Check it before drawing anything on a short read. */
+    if (!read_asset_block(moving_tip.offset, tip_bytes(),
+                          art.buffer + ASSET_POOL_BYTES - tip_bytes())) {
+        close_assets(bs);
+        return 0;
+    }
+    return 1;
+}
+
+static UINTN read_config(EFI_HANDLE img, EFI_SYSTEM_TABLE *st, CHAR16 *path, char *buf, UINTN cap) {
     EFI_FILE_PROTOCOL *root = open_esp_root(img, st);
     if (!root) return 0;
 
-    int mode = 0;
+    UINTN sz = 0;
     EFI_FILE_PROTOCOL *f = NULL;
-    if (root->Open && !EFI_ERROR(root->Open(root, &f, kRotCfgPath, EFI_FILE_MODE_READ, 0)) && f) {
-        uint8_t buf[16];
-        UINTN sz = sizeof(buf) - 1;
-        memset(buf, 0, sizeof(buf));
-        if (f->Read && !EFI_ERROR(f->Read(f, &sz, buf)) && sz >= 5) {
-            if (buf[0] == 'r' && buf[1] == 'o' && buf[2] == 't' && buf[3] == '=') {
-                if (buf[4] == '1') mode = 1;
-                else if (buf[4] == '2') mode = 2;
-            }
-        }
+    if (root->Open && !EFI_ERROR(root->Open(root, &f, path, EFI_FILE_MODE_READ, 0)) && f) {
+        sz = cap;
+        if (!f->Read || EFI_ERROR(f->Read(f, &sz, buf))) sz = 0;
         if (f->Close) f->Close(f);
     }
     if (root->Close) root->Close(root);
-    return mode;
+    return sz;
 }
 
-/* Returns 1 on successful write+flush to ESP, 0 otherwise */
-static int save_rotation(EFI_HANDLE img, EFI_SYSTEM_TABLE *st, int rot_mode) {
-    if (rot_mode != 1 && rot_mode != 2) return 0;
+/* Each preference has its own file. Older menus read and write only rot=N. */
+static char load_setting(EFI_HANDLE img, EFI_SYSTEM_TABLE *st, CHAR16 *path, const char *key) {
+    char buf[6];
+    UINTN sz = read_config(img, st, path, buf, sizeof(buf));
+    if (sz < 5 || buf[0] != key[0] || buf[1] != key[1] || buf[2] != key[2] || buf[3] != '=') return 0;
+    if (path == kOsCfgPath && (sz != sizeof(buf) || buf[5] != '\n')) return 0;
+    return buf[4];
+}
+
+static int save_setting(EFI_HANDLE img, EFI_SYSTEM_TABLE *st, CHAR16 *path, const char *key, char value) {
     EFI_FILE_PROTOCOL *root = open_esp_root(img, st);
     if (!root) return 0;
 
     int ok = 0;
     EFI_FILE_PROTOCOL *f = NULL;
     if (root->Open &&
-        !EFI_ERROR(root->Open(root, &f, kRotCfgPath,
+        !EFI_ERROR(root->Open(root, &f, path,
                               EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0)) && f) {
-        uint8_t data[6] = { 'r', 'o', 't', '=', (uint8_t)('0' + rot_mode), '\n' };
+        char data[6] = { key[0], key[1], key[2], '=', value, '\n' };
         UINTN sz = sizeof(data);
-        if (f->SetPosition) (void)f->SetPosition(f, 0);
-        if (f->Write && !EFI_ERROR(f->Write(f, &sz, data)) && sz == sizeof(data)) {
-            if (f->Flush) (void)f->Flush(f);
-            ok = 1;
-        }
-        if (f->Close) f->Close(f);
+        ok = (!f->SetPosition || !EFI_ERROR(f->SetPosition(f, 0))) &&
+             f->Write && !EFI_ERROR(f->Write(f, &sz, data)) && sz == sizeof(data) &&
+             (!f->Flush || !EFI_ERROR(f->Flush(f)));
+        if (f->Close && EFI_ERROR(f->Close(f))) ok = 0;
     }
     if (ok && root->Flush) (void)root->Flush(root);
     if (root->Close) root->Close(root);
@@ -1185,6 +904,120 @@ static int is_va_mapped_el1(uint64_t addr) {
     return (par & 1ULL) == 0ULL;
 }
 
+/* PMK8850 SDAM2 on TB323FU. The v8 arbiter and its channels are already in
+ * the firmware's AOSS map. Never create mappings to probe other hardware.
+ * The board-specific opt-in file is required before any SPMI access here. */
+#define SPMI_CORE       0x0C400000ULL
+#define SPMI_MAP        0x0C403000ULL
+#define SPMI_OWNER      0x0C42A000ULL
+#define SPMI_OBSERVER   0x0C4C0000ULL
+#define SPMI_CHANNELS   0x0C900000ULL
+#define SPMI_MAX_APIDS  8192U
+#define SDAM2_PPID      0x071U
+#define SDAM2_PREF      0xB8U
+#define PREF_TAG        0xD4U
+
+typedef struct {
+    char rot;
+    char os;
+    int use_sdam;
+    int readable;
+    uint16_t record;
+} MenuPrefs;
+
+static int spmi_done(uint64_t base, EFI_BOOT_SERVICES *bs) {
+    for (unsigned us = 0; us < 1000; us++) {
+        uint32_t status = mmio_rd32(base + 0x08);
+        if (status & 1U) return (status & 0x0EU) == 0;
+        if (!bs->Stall || EFI_ERROR(bs->Stall(1))) break;
+    }
+    return 0;
+}
+
+static int spmi_read_pair(uint64_t base, unsigned reg, EFI_BOOT_SERVICES *bs, uint16_t *out) {
+    mmio_wr32(base, (1U << 27) | (reg << 4) | 1U); /* ExtReadL, two bytes */
+    if (!spmi_done(base, bs)) return 0;
+    *out = (uint16_t)mmio_rd32(base + 0x18);
+    return 1;
+}
+
+/* Resolve the EE0 channel again before every write, including the TYPE /
+ * SUBTYPE cross-check used by the board's RTC driver. */
+static int sdam_channels(EFI_BOOT_SERVICES *bs, uint64_t *observer, uint64_t *channel) {
+    if (!is_va_mapped_el1(SPMI_CORE) || (mmio_rd32(SPMI_CORE) >> 28) != 8) return 0;
+    uint32_t count = mmio_rd32(SPMI_CORE + 4) & 0x1FFFU;
+    if (!count || count > SPMI_MAX_APIDS) return 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t map = SPMI_MAP + 4ULL * i;
+        if ((map & 0xFFFU) == 0 && !is_va_mapped_el1(map)) return 0;
+        if ((mmio_rd32(map) & 0xFFFU) != SDAM2_PPID) continue;
+        uint64_t owner = SPMI_OWNER + 4ULL * i;
+        if (!is_va_mapped_el1(owner) || (mmio_rd32(owner) & 7U) != 0) continue;
+        *observer = SPMI_OBSERVER + 0x20ULL * i;
+        *channel = SPMI_CHANNELS + 0x200ULL * i;
+        if (!is_va_mapped_el1(*observer) || !is_va_mapped_el1(*channel)) return 0;
+        uint16_t kind, checked, header;
+        return spmi_read_pair(*observer, 0x04, bs, &kind) && (kind & 0xFFU) && kind != 0xFFFFU &&
+               spmi_read_pair(*channel, 0x04, bs, &checked) && checked == kind &&
+               spmi_read_pair(*observer, 0x44, bs, &header) && (header & 0xFFU) == 4;
+    }
+    return 0;
+}
+
+/* Two bytes in one transaction. Accept only blank storage or a tagged value
+ * with its complement. An unexpected or changed record belongs to someone else. */
+static int sdam_read_prefs(EFI_BOOT_SERVICES *bs, uint16_t *record, uint64_t *observer, uint64_t *channel) {
+    if (!sdam_channels(bs, observer, channel) ||
+        !spmi_read_pair(*observer, SDAM2_PREF, bs, record)) return 0;
+    uint8_t tag = (uint8_t)*record;
+    return *record == 0 || ((tag & 0xFCU) == PREF_TAG && (*record >> 8) == (tag ^ 0xFFU));
+}
+
+static MenuPrefs load_prefs(EFI_HANDLE img, EFI_SYSTEM_TABLE *st) {
+    MenuPrefs prefs = {0};
+    prefs.rot = load_setting(img, st, kRotCfgPath, "rot");
+    prefs.os = load_setting(img, st, kOsCfgPath, "sys");
+    static const char marker[] = "TB323FU-SDAM2-v1\n";
+    char buf[sizeof(marker)];
+    if (read_config(img, st, kPrefPath, buf, sizeof(buf)) != sizeof(marker) - 1) return prefs;
+    for (UINTN i = 0; i < sizeof(marker) - 1; ++i) {
+        if (buf[i] != marker[i]) return prefs;
+    }
+    prefs.use_sdam = 1;
+    uint64_t observer, channel;
+    prefs.readable = sdam_read_prefs(st->BootServices, &prefs.record, &observer, &channel);
+    if (prefs.readable && prefs.record) {
+        prefs.rot = (prefs.record & 1U) ? '2' : '1';
+        prefs.os = (prefs.record & 2U) ? 'B' : 'A';
+    }
+    return prefs;
+}
+
+static int save_prefs(EFI_HANDLE img, EFI_SYSTEM_TABLE *st, MenuPrefs *prefs, char rot, char os) {
+    if (prefs->use_sdam) {
+        uint64_t observer, channel;
+        uint16_t before, after;
+        EFI_BOOT_SERVICES *bs = st->BootServices;
+        if (!prefs->readable || !sdam_read_prefs(bs, &before, &observer, &channel) ||
+            before != prefs->record) return 0;
+        uint8_t tag = PREF_TAG | (rot == '2' ? 1U : 0U) | (os == 'B' ? 2U : 0U);
+        uint16_t next = tag | ((tag ^ 0xFFU) << 8);
+        if (next != before) {
+            mmio_wr32(channel + 0x10, next);
+            mmio_wr32(channel, (SDAM2_PREF << 4) | 1U); /* ExtWriteL, two bytes */
+            if (!spmi_done(channel, bs) || !spmi_read_pair(observer, SDAM2_PREF, bs, &after) ||
+                after != next) return 0;
+            prefs->record = after;
+        }
+    } else {
+        if (rot != prefs->rot && !save_setting(img, st, kRotCfgPath, "rot", rot)) return 0;
+        if (os != prefs->os && !save_setting(img, st, kOsCfgPath, "sys", os)) return 0;
+    }
+    prefs->rot = rot;
+    prefs->os = os;
+    return 1;
+}
+
 static int guid_eq(const EFI_GUID *a, const EFI_GUID *b) {
     if (a->Data1 != b->Data1 || a->Data2 != b->Data2 || a->Data3 != b->Data3) return 0;
     for (int i = 0; i < 8; i++) {
@@ -1350,9 +1183,9 @@ EFI_STATUS EfiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     cv.g_shift   = mask_shift(gop->Mode->Info->PixelInformation.GreenMask);
     cv.b_shift   = mask_shift(gop->Mode->Info->PixelInformation.BlueMask);
 
+    MenuPrefs prefs = load_prefs(ImageHandle, SystemTable);
     if (cv.phys_w < cv.phys_h) {
-        int saved_rot = load_saved_rotation(ImageHandle, SystemTable);
-        cv.rot_mode = (saved_rot == 1 || saved_rot == 2) ? saved_rot : 1; /* Default 270° CW landscape matching sm8750-rotate=3 */
+        cv.rot_mode = prefs.rot == '2' ? 2 : 1;
         cv.log_w    = (int)cv.phys_h;
         cv.log_h    = (int)cv.phys_w;
     } else {
@@ -1361,8 +1194,23 @@ EFI_STATUS EfiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
         cv.log_h    = (int)cv.phys_h;
     }
 
+    int selected = prefs.os == 'B' ? ITEM_MACOS : ITEM_ANDROID;
     EFI_SIMPLE_TEXT_INPUT_PROTOCOL *inputs[MAX_INPUTS];
     int n_inputs = collect_inputs(SystemTable, inputs, MAX_INPUTS);
+
+    /* Lazy ConIn can print a BDS warning on its first read. Paint over it. */
+    drain_inputs(inputs, n_inputs);
+    if (!open_assets(ImageHandle, SystemTable)) return EFI_SUCCESS;
+
+    /* Give the user the full countdown after the glass background is visible. */
+    int ticks_left = COUNTDOWN_TICKS;
+    int paused = 0;
+    draw_full_scene(&cv, selected);
+    draw_countdown(&cv, ticks_left);
+    if (art.failed) {
+        close_assets(bs);
+        return EFI_SUCCESS;
+    }
     drain_inputs(inputs, n_inputs);
 
     /* Create 50 ms periodic timer so UEFI dispatches BaldurButtonsDxe polling cleanly */
@@ -1379,20 +1227,19 @@ EFI_STATUS EfiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
         }
     }
 
-    int selected   = ITEM_ANDROID; /* Default: Android */
-    int ticks_left = COUNTDOWN_TICKS;
-    int paused     = 0;
-
-    draw_full_scene(&cv, selected, ticks_left, paused);
-
     int chosen = -1;
-    while (chosen < 0) {
-        /* Wait 1 tick (50 ms) */
+    while (chosen < 0 && !art.failed) {
+        /* A failed wait is not an elapsed tick. Fall back to a timed stall. */
         if (has_timer) {
             UINTN ev_idx = 0;
-            bs->WaitForEvent(1, &tick_ev, &ev_idx);
-        } else if (bs->Stall) {
-            bs->Stall((UINTN)TICK_MS * 1000U);
+            if (EFI_ERROR(bs->WaitForEvent(1, &tick_ev, &ev_idx))) {
+                if (bs->CloseEvent) bs->CloseEvent(tick_ev);
+                has_timer = 0;
+            }
+        }
+        if (!has_timer && (!bs->Stall || EFI_ERROR(bs->Stall((UINTN)TICK_MS * 1000U)))) {
+            if (!paused) draw_tile(&cv, &banner[STATUS_PAUSED]);
+            paused = 1;
         }
 
         /* Re-discover inputs lazily if none found yet */
@@ -1413,27 +1260,20 @@ EFI_STATUS EfiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
                 chosen = selected;
                 break;
             } else if (key.ScanCode == SCAN_ESC) {
-                /* Flip 180 deg in case tablet is held inverted, and auto-save to ESP */
+                /* Flipping must never persist a highlighted but unconfirmed OS. */
                 if (cv.rot_mode == 1) cv.rot_mode = 2;
                 else if (cv.rot_mode == 2) cv.rot_mode = 1;
-                int saved = save_rotation(ImageHandle, SystemTable, cv.rot_mode);
+                int saved = cv.rot_mode != 0 &&
+                            save_prefs(ImageHandle, SystemTable, &prefs, '0' + cv.rot_mode, prefs.os);
                 paused = 1;
-                draw_full_scene(&cv, selected, ticks_left, paused);
-                if (saved) {
-                    draw_status_banner(&cv,
-                        cv.rot_mode == 2 ? "Screen flipped 180 deg (auto-saved)" : "Screen restored (auto-saved)",
-                        0x34D399U);
-                } else {
-                    draw_status_banner(&cv, "Screen flipped (ESP save failed)", 0xFBBF24U);
-                }
+                draw_full_scene(&cv, selected);
+                int status = cv.rot_mode == 2 ? STATUS_FLIPPED : STATUS_RESTORED;
+                draw_tile(&cv, &banner[saved ? status : STATUS_FLIP_FAILED]);
                 continue;
             }
 
             if (selected != prev) {
-                draw_os_card(&cv, ITEM_ANDROID, selected == ITEM_ANDROID);
-                draw_os_card(&cv, ITEM_MACOS,   selected == ITEM_MACOS);
-                draw_shutdown_pill(&cv,         selected == ITEM_SHUTDOWN);
-                draw_countdown(&cv, selected, ticks_left, paused);
+                change_selection(&cv, prev, selected);
             }
         }
 
@@ -1446,39 +1286,52 @@ EFI_STATUS EfiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
                 break;
             }
             /* Update smooth countdown bar every tick */
-            draw_countdown(&cv, selected, ticks_left, paused);
+            draw_countdown(&cv, ticks_left);
         }
     }
 
     if (has_timer && tick_ev && bs->CloseEvent) {
         bs->CloseEvent(tick_ev);
     }
+    if (art.failed) {
+        close_assets(bs);
+        return EFI_SUCCESS;
+    }
 
-    if (chosen == ITEM_ANDROID) {
-        draw_status_banner(&cv, "Rebooting to Android (ColorOS 16)...", 0x34D399U);
+    /* Only an explicit OS confirmation changes the preference. A read-only
+     * ESP must not block boot, and shutdown must never become a default. */
+    if (ticks_left > 0 && (chosen == ITEM_ANDROID || chosen == ITEM_MACOS)) {
+        char next_os = chosen == ITEM_MACOS ? 'B' : 'A';
+        if (next_os != prefs.os) {
+            (void)save_prefs(ImageHandle, SystemTable, &prefs, prefs.rot, next_os);
+        }
+    }
+
+    int status = chosen == ITEM_ANDROID ? STATUS_ANDROID : STATUS_OFF;
+    if (chosen == ITEM_MACOS) {
+        int usb_rc = baldur_power_on_usb30(SystemTable);
+        status = STATUS_MACOS;
+        if (usb_rc == 1) status = STATUS_USB_ON;
+        if (usb_rc == 2) status = STATUS_USB_READY;
+    }
+    draw_tile(&cv, &banner[status]);
+    close_assets(bs);
+    if (chosen == ITEM_MACOS) {
+        if (bs->Stall) bs->Stall(400000U);
+        for (uint32_t y = 0; y < cv.phys_h; y++) {
+            volatile uint32_t *row = cv.fb + (size_t)y * cv.stride;
+            for (uint32_t x = 0; x < cv.phys_w; x++) row[x] = 0xFF000000U;
+        }
+        /* Boot macOS directly via DarwinBoot (skips UniXNU's built-in menu completely); falls back if Boot() fails. */
+        try_direct_boot_macos(ImageHandle, SystemTable);
+    } else if (rt && rt->ResetSystem) {
         if (bs->Stall) bs->Stall(150000U);
-        if (rt && rt->ResetSystem) {
+        if (chosen == ITEM_SHUTDOWN) {
+            rt->ResetSystem(EfiResetShutdown, EFI_SUCCESS, 0, NULL);
+        } else {
             rt->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
             rt->ResetSystem(EfiResetWarm, EFI_SUCCESS, 0, NULL);
         }
-    } else if (chosen == ITEM_SHUTDOWN) {
-        draw_status_banner(&cv, "Shutting down...", 0xF87171U);
-        if (bs->Stall) bs->Stall(150000U);
-        if (rt && rt->ResetSystem) {
-            rt->ResetSystem(EfiResetShutdown, EFI_SUCCESS, 0, NULL);
-        }
-    } else {
-        /* ITEM_MACOS: ensure SM8850 USB30 GDSC + clocks are up, clear screen, return EFI_SUCCESS to UniXNU */
-        int usb_rc = baldur_power_on_usb30(SystemTable);
-        const char *msg = "Starting macOS 27.3...";
-        if (usb_rc == 1)      msg = "Starting macOS 27.3 (USB30 ON)...";
-        else if (usb_rc == 2) msg = "Starting macOS 27.3 (USB30 READY)...";
-        else if (usb_rc < 0)  msg = "Starting macOS 27.3 (USB30 UNMAPPED)...";
-        draw_status_banner(&cv, msg, 0x38BDF8U);
-        if (bs->Stall) bs->Stall(400000U);
-        fill_rect(&cv, 0, 0, CANVAS_W, CANVAS_H, 0x000000U);
-        /* Boot macOS directly via DarwinBoot (skips UniXNU's built-in menu completely); falls back if Boot() fails. */
-        try_direct_boot_macos(ImageHandle, SystemTable);
     }
 
     return EFI_SUCCESS;
@@ -1488,40 +1341,77 @@ EFI_STATUS EfiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
 #include <stdio.h>
 #include <stdlib.h>
 
+static int preview_arg(const char *text, int maximum) {
+    char *end;
+    long value = strtol(text, &end, 10);
+    return end == text || *end || value < 0 || value > maximum ? -1 : (int)value;
+}
+
 int main(int argc, char **argv) {
     const char *out_path = (argc > 1) ? argv[1] : "preview.ppm";
-    uint32_t *buf = (uint32_t *)calloc((size_t)CANVAS_W * CANVAS_H, sizeof(uint32_t));
-    if (!buf) return 1;
+    int selected = argc > 2 ? preview_arg(argv[2], ITEM_COUNT - 1) : ITEM_ANDROID;
+    int ticks = argc > 3 ? preview_arg(argv[3], COUNTDOWN_TICKS) : COUNTDOWN_TICKS * 3 / 4;
+    int paused = argc > 4 ? preview_arg(argv[4], 1) : selected != ITEM_ANDROID;
+    int rotation = argc > 5 ? preview_arg(argv[5], 2) : 0;
+    if (argc > 6 || selected < 0 || ticks < 0 || paused < 0 || rotation < 0 ||
+        (selected == ITEM_SHUTDOWN && !paused)) {
+        fprintf(stderr, "Usage: %s output.ppm [selection 0-2] [ticks 0-%d] [paused 0-1] [rotation 0-2]\n"
+                        "Shutdown (selection 2) requires a paused countdown.\n", argv[0], COUNTDOWN_TICKS);
+        return 2;
+    }
 
-    Canvas cv;
+    FILE *assets = fopen("menu_assets.rgb", "rb");
+    if (!assets) {
+        perror("menu_assets.rgb");
+        return 1;
+    }
+    size_t size = moving_tip.offset + 3U * moving_tip.w * moving_tip.h;
+    menu_rgb = malloc(size);
+    int valid = menu_rgb && fread(menu_rgb, 1, size, assets) == size &&
+                fgetc(assets) == EOF && !ferror(assets);
+    fclose(assets);
+    if (!valid) {
+        fprintf(stderr, "Expected %zu bytes in menu_assets.rgb\n", size);
+        free(menu_rgb);
+        return 1;
+    }
+    uint32_t *buf = calloc((size_t)CANVAS_W * CANVAS_H, sizeof(*buf));
+    if (!buf) { free(menu_rgb); return 1; }
+    Canvas cv = {0};
     cv.fb        = buf;
-    cv.phys_w    = CANVAS_W;
-    cv.phys_h    = CANVAS_H;
-    cv.stride    = CANVAS_W;
+    cv.phys_w    = rotation ? CANVAS_H : CANVAS_W;
+    cv.phys_h    = rotation ? CANVAS_W : CANVAS_H;
+    cv.stride    = cv.phys_w;
     cv.pixel_fmt = 1; /* BGRR */
-    cv.rot_mode  = 0; /* direct landscape for preview */
+    cv.rot_mode  = rotation;
     cv.log_w     = CANVAS_W;
     cv.log_h     = CANVAS_H;
 
-    draw_full_scene(&cv, ITEM_ANDROID, COUNTDOWN_TICKS * 3 / 4, 0);
+    /* Exercise the same incremental updates as a real boot. */
+    int initial = paused ? ITEM_ANDROID : selected;
+    draw_full_scene(&cv, initial);
+    for (int t = COUNTDOWN_TICKS; t >= ticks; t--) draw_countdown(&cv, t);
+    if (selected != initial) change_selection(&cv, initial, selected);
+    else if (paused) draw_tile(&cv, &banner[STATUS_PAUSED]);
+    free(menu_rgb);
 
     FILE *f = fopen(out_path, "wb");
     if (!f) { free(buf); return 1; }
-    fprintf(f, "P6\n%d %d\n255\n", CANVAS_W, CANVAS_H);
-    uint8_t *row = (uint8_t *)malloc((size_t)CANVAS_W * 3);
-    for (int y = 0; y < CANVAS_H; y++) {
-        for (int x = 0; x < CANVAS_W; x++) {
-            uint32_t p = buf[y * CANVAS_W + x];
-            row[x * 3 + 0] = (uint8_t)((p >> 16) & 0xFFU);
-            row[x * 3 + 1] = (uint8_t)((p >> 8)  & 0xFFU);
-            row[x * 3 + 2] = (uint8_t)(p & 0xFFU);
+    fprintf(f, "P6\n%u %u\n255\n", cv.phys_w, cv.phys_h);
+    uint8_t row[CANVAS_W * 3];
+    for (uint32_t y = 0; y < cv.phys_h; y++) {
+        for (uint32_t x = 0; x < cv.phys_w; x++) {
+            uint32_t p = buf[y * cv.stride + x];
+            row[x * 3 + 0] = (uint8_t)(p >> 16);
+            row[x * 3 + 1] = (uint8_t)(p >> 8);
+            row[x * 3 + 2] = (uint8_t)p;
         }
-        fwrite(row, 1, (size_t)CANVAS_W * 3, f);
+        if (fwrite(row, 3, cv.phys_w, f) != cv.phys_w) break;
     }
-    fclose(f);
-    free(row);
     free(buf);
-    printf("Rendered %dx%d preview to %s\n", CANVAS_W, CANVAS_H, out_path);
+    int failed = ferror(f);
+    if (fclose(f) || failed) return 1;
+    printf("Rendered %ux%u preview to %s\n", cv.phys_w, cv.phys_h, out_path);
     return 0;
 }
 #endif

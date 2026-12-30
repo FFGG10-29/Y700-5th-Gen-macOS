@@ -31,20 +31,41 @@ LOG=/data/adb/dualboot_bootmenu.log
     sleep 1
   done
 
-  service call android.hardware.boot.IBootControl/default 9 i32 1
-  blockdev --flushbufs /dev/block/sde
+  # Android can enumerate the boot LUN as sdd or sde. Resolve both slots
+  # before changing the active one.
+  boot_a=$(readlink -f /dev/block/by-name/boot_a)
+  boot_b=$(readlink -f /dev/block/by-name/boot_b)
+  lun=${boot_a%%[0-9]*}
+  case "$lun" in
+    /dev/block/sdd|/dev/block/sde) ;;
+    *) echo "ERROR: Unexpected boot device: $boot_a"; exit 1 ;;
+  esac
+  if [ "${boot_b%%[0-9]*}" != "$lun" ] || [ "$boot_a" = "$boot_b" ] ||
+     [ "$boot_a" = "$lun" ] || [ "$boot_b" = "$lun" ] ||
+     [ ! -b "$boot_a" ] || [ ! -b "$boot_b" ] || [ ! -b "$lun" ]; then
+    echo "ERROR: Invalid boot partition pair: $boot_a $boot_b"
+    exit 1
+  fi
+  echo "Boot LUN: $lun"
 
-  DRY_OUT=$(/data/adb/baldur-set-tries1 /dev/block/sde --dry 2>&1)
-  echo "$DRY_OUT"
-  if ! echo "$DRY_OUT" | grep -q "DRY RUN OK"; then
-    echo "ERROR: --dry gate failed; reverting active slot to 0!"
+  run_tries() {
+    expected=$1
+    shift
+    result=$(/data/adb/baldur-set-tries1 "$lun" "$@" 2>&1)
+    status=$?
+    echo "$result"
+    [ "$status" = 0 ] && echo "$result" | grep -q "^$expected"
+  }
+  if ! service call android.hardware.boot.IBootControl/default 9 i32 1 ||
+     ! blockdev --flushbufs "$lun" ||
+     ! run_tries "DRY RUN OK" --dry ||
+     ! run_tries "SET_TRIES1_OK!" ||
+     ! sync || ! blockdev --flushbufs "$lun"; then
+    echo "ERROR: Failed to arm Slot B, requesting rollback to Slot A"
     service call android.hardware.boot.IBootControl/default 9 i32 0
     sync
     exit 1
   fi
 
-  /data/adb/baldur-set-tries1 /dev/block/sde
-  sync
-  blockdev --flushbufs /dev/block/sde
   echo "ARMED_OK: Next reboot/power-on will launch BaldurBootGui.efi (Android / macOS)."
 } >"$LOG" 2>&1

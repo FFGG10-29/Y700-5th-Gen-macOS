@@ -38,6 +38,110 @@ inline uint32_t baldurCode12ToNits(unsigned code12, uint32_t maxNitsFixed)
     return uint32_t((uint64_t(code12) * uint64_t(maxNitsFixed) + kBaldurMaxCode12 / 2u) / kBaldurMaxCode12);
 }
 
+// Opt-in ambient light auto-brightness controller for AW99706A (12-bit linear 16..4095).
+// Consumes permille targets (0..1000, -1 to leave automatic mode) published by Sm8750Sensors
+// (AutoLight.c) via callPlatformFunction("BaldurBacklightAmbient"), while keeping the macOS
+// Control Center slider active as a persistent user trim offset.
+inline unsigned baldurPermilleToCode12(uint32_t permille)
+{
+    const uint32_t p = permille > 1000u ? 1000u : permille;
+    const unsigned span = kBaldurMaxCode12 - kBaldurMinCode12;
+    return kBaldurMinCode12 + unsigned((uint64_t(p) * uint64_t(span) + 500u) / 1000u);
+}
+
+struct AmbientController {
+    bool allowed = false;     // baldur-backlight-auto=1 boot-arg
+    bool userManual = false;  // setProperties("baldur-backlight-auto", 0)
+    bool haveTarget = false;
+    bool automatic = false;
+    uint32_t permille = 0;
+    uint32_t lux = 0;
+    uint32_t targets = 0;
+    int32_t trimCode12 = 0;
+    unsigned pendingUserCode12 = 0;
+
+    void configure(bool enableAuto)
+    {
+        allowed = enableAuto;
+        userManual = false;
+        haveTarget = false;
+        automatic = false;
+        permille = 0;
+        lux = 0;
+        targets = 0;
+        trimCode12 = 0;
+        pendingUserCode12 = 0;
+    }
+
+    bool requested() const { return allowed && !userManual; }
+
+    static unsigned clamp12(int64_t v)
+    {
+        if (v < int64_t(kBaldurMinCode12)) return kBaldurMinCode12;
+        if (v > int64_t(kBaldurMaxCode12)) return kBaldurMaxCode12;
+        return unsigned(v);
+    }
+
+    unsigned code12() const
+    {
+        const unsigned base = baldurPermilleToCode12(haveTarget ? permille : 0u);
+        return clamp12(int64_t(base) + int64_t(trimCode12));
+    }
+
+    // Receive BaldurBacklightAmbient(permille, source, lux). Returns true when caller should apply code12().
+    bool onAmbientTarget(int32_t nextPermille, uint32_t nextLux)
+    {
+        if (!allowed) return false;
+        if (nextPermille < 0) {
+            haveTarget = false;
+            automatic = false;
+            return false;
+        }
+        permille = nextPermille > 1000 ? 1000u : uint32_t(nextPermille);
+        lux = nextLux;
+        ++targets;
+        if (userManual) return false;
+        haveTarget = true;
+        automatic = true;
+        if (pendingUserCode12 != 0u) {
+            const unsigned base = baldurPermilleToCode12(permille);
+            trimCode12 = int32_t(pendingUserCode12) - int32_t(base);
+            pendingUserCode12 = 0u;
+        }
+        return true;
+    }
+
+    // User moved brightness slider while auto-brightness is requested: preserve automatic mode
+    // and record the difference as a persistent curve trim.
+    void onUserSlider(unsigned userCode12)
+    {
+        if (!requested()) return;
+        const unsigned clamped = clamp12(int64_t(userCode12));
+        if (!haveTarget) {
+            pendingUserCode12 = clamped;
+            return;
+        }
+        pendingUserCode12 = 0u;
+        trimCode12 = int32_t(clamped) - int32_t(baldurPermilleToCode12(permille));
+    }
+
+    // Runtime toggle via setProperties("baldur-backlight-auto", 0|1).
+    // Returns true when automatic mode immediately resumes with a cached target to apply.
+    bool setAutomatic(bool on)
+    {
+        if (!allowed) return false;
+        userManual = !on;
+        if (!on) {
+            automatic = false;
+            pendingUserCode12 = 0u;
+            return false;
+        }
+        if (!haveTarget) return false;
+        automatic = true;
+        return true;
+    }
+};
+
 struct LampState {
     unsigned code = 0;
     uint8_t control = 0;

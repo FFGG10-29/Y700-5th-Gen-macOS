@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "Governor.h"
 #include "ThermalEnvelope.h"
+#include "ThermalPollPolicy.h"
 
 #include <chrono>
 #include <cstring>
@@ -849,6 +850,83 @@ void testSm8850JunctionAndSkinEnvelope()
     CHECK(imm.step(1220));     // >= 122.0 C latches immediately
 }
 
+void testSm8850AdaptivePollAndDiagThrottling()
+{
+    using namespace sm8750thermal::poll_policy;
+    Tracker tr{};
+
+    // Wall-clock XO (1 s) and Log (60 s) intervals remain exact across varying timer periods.
+    CHECK(tr.shouldRunXo(0u));
+    CHECK(!tr.shouldRunXo(500u));
+    CHECK(tr.shouldRunXo(1000u));
+    CHECK(!tr.shouldRunXo(1500u));
+    CHECK(tr.shouldRunXo(2000u));
+    CHECK(tr.shouldRunLog(0u));
+    CHECK(!tr.shouldRunLog(59500u));
+    CHECK(tr.shouldRunLog(60000u));
+
+    // 1. First tick always publishes diag and stays at 100 ms.
+    Input in{};
+    in.fastSwitchOrReadOnly = true;
+    in.tsensHealthy = true;
+    in.socPeakDeciC = 420; // 42.0 C cool
+    in.nominalStage = true;
+    in.skinGear = 0u;
+    in.anyLimited = false;
+    in.stateChanged = true;
+    in.freqChanged = true;
+    in.nowMs = 1000u;
+    Decision d = tr.step(in);
+    CHECK(d.publishDiag && d.nextPeriodMs == kBasePeriodMs);
+
+    // 2. Subsequent steady ticks within 1 s skip diag IORegistry churn; backoff engages at >= 2 s and >= 5 s.
+    in.stateChanged = false;
+    in.freqChanged = false;
+    in.nowMs = 1100u;
+    d = tr.step(in);
+    CHECK(!d.publishDiag && d.nextPeriodMs == kBasePeriodMs); // starts cool-idle window at 1100 ms
+
+    in.nowMs = 2000u; // 1 s since last diag -> refreshes diag, still < 2 s cool-idle
+    d = tr.step(in);
+    CHECK(d.publishDiag && d.nextPeriodMs == kBasePeriodMs);
+
+    in.nowMs = 3100u; // 2000 ms elapsed cool-idle -> 250 ms light idle
+    d = tr.step(in);
+    CHECK(d.publishDiag && d.nextPeriodMs == kLightIdlePeriodMs);
+
+    in.nowMs = 3350u; // 250 ms later -> skips diag, stays 250 ms
+    d = tr.step(in);
+    CHECK(!d.publishDiag && d.nextPeriodMs == kLightIdlePeriodMs);
+
+    in.nowMs = 6100u; // 5000 ms elapsed cool-idle -> 500 ms deep idle
+    d = tr.step(in);
+    CHECK(d.publishDiag && d.nextPeriodMs == kDeepIdlePeriodMs);
+
+    // 3. Any warmth (>= 55 C), throttling, frequency change, or polled CPUFreq snaps immediately back to 100 ms.
+    in.nowMs = 6600u;
+    in.socPeakDeciC = kCoolCeilingDeciC; // 55.0 C
+    d = tr.step(in);
+    CHECK(d.nextPeriodMs == kBasePeriodMs);
+
+    in.socPeakDeciC = 420;
+    in.nowMs = 7000u;
+    (void)tr.step(in);
+    in.nowMs = 12500u;
+    CHECK(tr.step(in).nextPeriodMs == kDeepIdlePeriodMs);
+
+    // Polled CPUFreq mode (fastSwitchOrReadOnly == false) never backs off.
+    in.fastSwitchOrReadOnly = false;
+    in.nowMs = 13000u;
+    CHECK(tr.step(in).nextPeriodMs == kBasePeriodMs);
+
+    // State change immediately forces diag publish and resets backoff.
+    in.fastSwitchOrReadOnly = true;
+    in.stateChanged = true;
+    in.nowMs = 13100u;
+    d = tr.step(in);
+    CHECK(d.publishDiag && d.nextPeriodMs == kBasePeriodMs);
+}
+
 }  // namespace
 
 int main()
@@ -879,5 +957,6 @@ int main()
     testSm8850TsensTableAndDecoder();
     testSm8850ScmiSmallShmemAndFastChannelGuard();
     testSm8850JunctionAndSkinEnvelope();
+    testSm8850AdaptivePollAndDiagThrottling();
     return 0;
 }

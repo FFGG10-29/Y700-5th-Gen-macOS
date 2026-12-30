@@ -87,7 +87,7 @@ struct Command {
   uint8_t opcode;
   uint32_t argument;
   Reply reply;
-  uint16_t blockBytes = 0, blocks = 0;   // a read or write of blocks * blockBytes via the DMA buffer
+  uint16_t blockBytes = 0, blocks = 0;   // a data transfer of blocks * blockBytes via the DMA buffer
   bool write = false;
   uint32_t r[4] = {};
 };
@@ -230,7 +230,7 @@ class Host {
       io.w32(kAdmaAddressHigh, uint32_t(io.descriptorBus() >> 32));
       io.w16(kBlockSize, uint16_t(7u << 12 | c.blockBytes));
       io.w16(kBlockCount, c.blocks);
-      mode = kModeDma | kModeCount | (c.write ? 0 : kModeRead);
+      mode = uint16_t(kModeDma | kModeCount | (c.write ? 0u : kModeRead));
       // Auto-CMD12 stops multiple-block reads and writes cleanly at the controller.
       if (c.blocks > 1) mode |= kModeMulti | kModeAuto12;
     }
@@ -509,10 +509,11 @@ public:
     return io.gone() ? Result::gone : e;
   }
 
-  // `blocks` (at most kMaxBytes / kBlock) from the DMA buffer to the card, waiting for internal flash programming to complete.
+  // Write `blocks` (at most kMaxBytes / kBlock) from the DMA buffer via CMD24/CMD25, then poll CMD13
+  // until the card finishes internal flash programming and returns to transfer state.
   Result write(const CardInfo &card, uint64_t block, uint16_t blocks)
   {
-    if (card.csd.writeProtected) return Result::locked;
+    if (!blocks || card.csd.writeProtected) return Result::card;
     if (!card.csd.ultraCapacity && (block >> 32) != 0) return Result::unsupported;
     Result e = Result::ok;
     for (unsigned attempt = 0; attempt <= 5; ++attempt) {
@@ -521,11 +522,27 @@ public:
         if (e == Result::gone) return e;
         if (e != Result::ok) continue;
       }
-      Command c{uint8_t(blocks > 1 ? 25 : 24), uint32_t(card.csd.blockAddressed ? block : block * kBlock), Reply::r1, kBlock, blocks, true};
+      Command c{uint8_t(blocks > 1 ? 25 : 24), uint32_t(card.csd.blockAddressed ? block : block * kBlock),
+                Reply::r1, kBlock, blocks, true};
       e = issue(c);
       if (e == Result::ok && (c.r[0] & kR1Errors)) e = Result::card;
-      if (e == Result::ok) e = waitReady(card);
-      if (e == Result::ok || e == Result::gone) return e;
+      if (e == Result::ok) {
+        bool ready = false;
+        for (unsigned ms = 0; ms < 5000; ++ms) {
+          uint32_t st = 0;
+          e = command(13, card.rca << 16, Reply::r1, &st);
+          if (e != Result::ok) break;
+          if (st & kR1Errors) { e = Result::card; break; }
+          if ((st & kR1ReadyForData) && ((st >> 9) & 0xf) == kStateTransfer) {
+            ready = true;
+            break;
+          }
+          io.sleepMs(1);
+        }
+        if (ready) return Result::ok;
+        if (e == Result::ok) e = Result::dataTimeout;
+      }
+      if (e == Result::gone) return e;
       uint32_t status = 0;
       if (command(13, card.rca << 16, Reply::r1, &status) != Result::ok || ((status >> 9) & 0xf) != kStateTransfer)
         command(12, 0, Reply::r1b);

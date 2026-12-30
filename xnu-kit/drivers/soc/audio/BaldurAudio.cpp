@@ -3,6 +3,7 @@
 // Portable AudioReach encoders, sequencing and completion tracking are from Sm8750Audio.
 #include <IOKit/IOService.h>
 #include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <LogLine.h>
@@ -10,6 +11,7 @@
 #include "Hardware.h"
 #include "HardwareJobs.h"
 #include "AudioRecovery.h"
+#include "AudioSleepGuard.h"
 #include "AudioPcm.h"
 #include "CapturePipeline.h"
 #include "OutputVolume.h"
@@ -55,6 +57,9 @@ bool started, cleaning, streaming, tdmClockHeld, acquiringHeldClock, releasingHe
 DspSession dsp;
 GraphLeftovers leftovers;
 Amplifiers amps;
+AudioSleepGuard sleepGuard;
+IONotifier *sleepNotifier;
+bool playbackActiveLocked;
 Sm8750OutputSink outputSink;
 uint32_t playbackEpoch, openedEpoch, attemptedEpoch=~0u, failedEpoch;
 bool priming, primeHaveBase, readyNotified;
@@ -423,7 +428,13 @@ void worker(void *,wait_result_t) {
         uint32_t epoch;
         uint64_t dropped;
         IOLockLock(lock);
-        has=rx.pop(m); seen=link; output=enablePlayback && requested; epoch=playbackEpoch; dropped=rx.dropped+rxOversize;
+        has=rx.pop(m); seen=link;
+        const bool sleepingNow=sleepGuard.sleeping;
+        if(!sleepingNow && sleepGuard.consumeResumeAfterSleep(enablePlayback && requested)) {
+            attemptedEpoch=~0u;
+        }
+        output=enablePlayback && requested && !sleepingNow;
+        epoch=playbackEpoch; dropped=rx.dropped+rxOversize;
         IOLockUnlock(lock);
         if(dropped!=droppedSeen) {
             droppedSeen=dropped;
@@ -504,14 +515,21 @@ void worker(void *,wait_result_t) {
         if(enableCapture && (probe.state==SpfReady || baldurcapture::active()))
             baldurcapture::advance(now,!started || seq.state!=ArSeqWaiting);
         publishReady(ready,ready && enableCapture && baldurcapture::usable());
+        void *sleepAckRef=nullptr;
+        bool sleepTimedOut=false;
         IOLockLock(lock);
+        playbackActiveLocked=started;
+        if(sleepGuard.waitingQuiesce) {
+            sleepAckRef=sleepGuard.pollQuiesce(started,nowMs(),&sleepTimedOut);
+        }
         // Run a pending new open after its previous graph has finished unwinding.
         const bool captureActive=enableCapture && baldurcapture::active();
-        bool needStart=(available && requested && !started && attemptedEpoch!=playbackEpoch) ||
-                       (inputAvailable && !captureActive && baldurcapture::needsStartLocked());
-        if(!wakeup && !rx.count && !needStart) {
-            if(started || captureActive || (link.up && !dsp.down && probe.state!=SpfReady)) {
-                const unsigned waitMs=(started||captureActive)?10:100;
+        const bool sleepingTail=sleepGuard.sleeping;
+        bool needStart=(!sleepingTail && available && requested && !started && attemptedEpoch!=playbackEpoch) ||
+                       (!sleepingTail && inputAvailable && !captureActive && baldurcapture::needsStartLocked());
+        if(!sleepAckRef && !wakeup && !rx.count && !needStart) {
+            if(started || sleepGuard.waitingQuiesce || captureActive || (link.up && !dsp.down && probe.state!=SpfReady)) {
+                const unsigned waitMs=(started||sleepGuard.waitingQuiesce||captureActive)?10:100;
                 const uint64_t sleepStart=nowMs();
                 uint64_t deadline;
                 clock_interval_to_deadline(waitMs,kMillisecondScale,&deadline);
@@ -527,6 +545,11 @@ void worker(void *,wait_result_t) {
             } else IOLockSleep(lock,&wakeup,THREAD_UNINT);
         }
         wakeup=false; IOLockUnlock(lock);
+        if(sleepAckRef) {
+            IOLog("BaldurAudio: S2idle quiesce %s (sleeps=%u ok=%u timeout=%u); acknowledging sleep\n",
+                  sleepTimedOut?"TIMEOUT":"done",sleepGuard.sleeps,sleepGuard.quiesceOk,sleepGuard.quiesceTimeout);
+            acknowledgeSleepWakeNotification(sleepAckRef);
+        }
     }
 }
 }
@@ -537,6 +560,31 @@ extern "C" const Sm8750PcmTransport *sm8750_pcm_dsp() {
 }
 class BaldurAudio : public IOService {
     OSDeclareDefaultStructors(BaldurAudio);
+    static IOReturn sleepWakeEntry(void *,void *,UInt32 messageType,IOService *,void *messageArgument,vm_size_t) {
+        if(!lock) return kIOReturnSuccess;
+        auto *pmNote=static_cast<IOPowerStateChangeNotification *>(messageArgument);
+        AudioPmCallbackAction act{};
+        switch(messageType) {
+            case kIOMessageSystemWillSleep:
+                IOLockLock(lock);
+                act=sleepGuard.onWillSleep(pmNote?pmNote->powerRef:nullptr,playbackActiveLocked,nowMs());
+                if(act.kickWorker) wake();
+                IOLockUnlock(lock);
+                if(act.needAck && pmNote) pmNote->returnValue=AudioSleepGuard::kSleepAckUs;
+                break;
+            case kIOMessageSystemWillNotSleep:
+            case kIOMessageSystemHasPoweredOn:
+                IOLockLock(lock);
+                act=sleepGuard.onWake(requested);
+                if(act.kickWorker) wake();
+                IOLockUnlock(lock);
+                break;
+            default:
+                return kIOReturnSuccess;
+        }
+        if(act.staleRef) acknowledgeSleepWakeNotification(act.staleRef);
+        return kIOReturnSuccess;
+    }
 public:
     bool start(IOService *provider) override {
         if(!IOService::start(provider)||service) return false;
@@ -582,6 +630,8 @@ public:
         IOLockUnlock(lock);
         if(!registered) return false;
         fPowerJoined=(sm8750power::join(this)==kIOReturnSuccess);
+        sleepNotifier=registerSleepWakeInterest(&BaldurAudio::sleepWakeEntry,this);
+        setProperty("AudioSleepGuard",sleepNotifier?"armed":"unavailable");
         return true;
     }
     IOReturn setPowerState(unsigned long state, IOService *) override {

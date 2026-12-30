@@ -291,6 +291,12 @@ fi
 _airdrop_pref=/Library/Preferences/com.apple.Sharing
 /usr/bin/defaults read "$_airdrop_pref" PINPairingAirDrop >/dev/null 2>&1 || \
     {{ /usr/bin/defaults write "$_airdrop_pref" PINPairingAirDrop -bool false 2>/dev/null && say "set PINPairingAirDrop=false"; }}
+# Disable Apple Music HLS streaming unless explicitly configured: Music.app's default HLS path
+# asks mobileactivationd for SEP SDCRT attestation via lskdd and fails with -42765 on non-SEP
+# tablets. noHLS=true falls back to progressive 256 kbps AAC (.m4p) via FigCPEFP/fairplayd.
+_music_pref=/Library/Preferences/com.apple.Music
+/usr/bin/defaults read "$_music_pref" noHLS >/dev/null 2>&1 || \
+    {{ /usr/bin/defaults write "$_music_pref" noHLS -bool true 2>/dev/null && say "set Music noHLS=true"; }}
 _bt_skip=/private/etc/bluetool/SkipBluetoothAutomaticFirmwareUpdate
 [ -e "$_bt_skip" ] || {{ /bin/mkdir -p /private/etc/bluetool && : > "$_bt_skip" && say "created $_bt_skip"; }}
 _bt_dbg=/Library/Preferences/com.apple.MobileBluetooth.debug

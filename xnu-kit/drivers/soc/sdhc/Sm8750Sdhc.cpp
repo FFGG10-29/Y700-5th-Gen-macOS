@@ -50,7 +50,10 @@ public:
   char *getVendorString() override { return const_cast<char *>("Generic"); }
   char *getProductString() override { return fName[0] ? fName : const_cast<char *>("microSD"); }
   char *getRevisionString() override { return const_cast<char *>(""); }
-  char *getAdditionalDeviceInfoString() override { return const_cast<char *>(fWriteEnabled ? "microSD slot" : "microSD slot, read-only"); }
+  char *getAdditionalDeviceInfoString() override
+  {
+    return const_cast<char *>(fWritable ? "microSD slot, read/write" : "microSD slot, read-only");
+  }
   IOReturn reportBlockSize(UInt64 *value) override { *value = kBlock; return kIOReturnSuccess; }
   IOReturn reportEjectability(bool *value) override { *value = true; return kIOReturnSuccess; }
   IOReturn reportRemovability(bool *value) override { *value = true; return kIOReturnSuccess; }
@@ -125,12 +128,12 @@ private:
   sm8750usbhost::IdentityTxn fRoute;
   uint32_t fPathAddress, fPathUnit;
   uint16_t fPathWidth;
-  bool fWriteEnabled;
   sm8750irq::Waiter fOwn;           // the slot thread's wake-up word without the pin's interrupt
   volatile uint32_t *fWake;         // the word in use
   // Under fLock:
   CardInfo fCard;
   char fName[6];
+  bool fWritable;
   bool fOnline, fRefused, fAsleep, fResume, fPowerSeenOn;
 };
 OSDefineMetaClassAndStructors(Sm8750Sdhc, IOBlockStorageDevice)
@@ -459,9 +462,13 @@ bool Sm8750Sdhc::start(IOService *provider)
 {
   uint32_t enabled = 0, readOnly = 0;
   if (!PE_parse_boot_argn("baldur-sdhc", &enabled, sizeof enabled) || !enabled) return false;
-  PE_parse_boot_argn("baldur-sdhc-ro", &readOnly, sizeof readOnly);
-  fWriteEnabled = (readOnly == 0);
+  uint32_t rw = 0;
+  // Accept the upstream opt-in knob (baldur-sdhc-rw=1) and the fork's opt-out knob (baldur-sdhc-ro=1).
+  if (PE_parse_boot_argn("baldur-sdhc-rw", &rw, sizeof rw)) fWritable = (rw == 1);
+  else if (PE_parse_boot_argn("baldur-sdhc-ro", &readOnly, sizeof readOnly)) fWritable = (readOnly == 0);
+  else fWritable = true;
   if (!IOBlockStorageDevice::start(provider)) return false;
+  setProperty("BaldurSdhcWritable", fWritable ? kOSBooleanTrue : kOSBooleanFalse);
   fLock = IOLockAlloc();
   fHost = new Host<Io>(fIo);
   fWake = &fOwn.gen;
@@ -481,7 +488,7 @@ IOReturn Sm8750Sdhc::setPowerState(unsigned long state, IOService *)
     if (fPowerSeenOn && !fAsleep) {
       fAsleep = true;
       if (fOnline && !fResume) {
-        if (fWriteEnabled) fHost->flush(fCard);
+        if (fWritable) fHost->flush(fCard);
         takeDown();
       }
     }
@@ -522,14 +529,14 @@ IOReturn Sm8750Sdhc::doEjectMedia()
 IOReturn Sm8750Sdhc::reportWriteProtection(bool *value)
 {
   IOLockLock(fLock);
-  *value = !fOnline || !fWriteEnabled || fCard.csd.writeProtected;
+  *value = !fWritable || !fOnline || fCard.csd.writeProtected;
   IOLockUnlock(fLock);
   return kIOReturnSuccess;
 }
 
 IOReturn Sm8750Sdhc::doSynchronizeCache()
 {
-  if (!fWriteEnabled) return kIOReturnSuccess;
+  if (!fWritable) return kIOReturnSuccess;
   const bool ordered = fQueue.beginOrdered();
   IOReturn r = kIOReturnSuccess;
   IOLockLock(fLock);
@@ -564,6 +571,15 @@ IOReturn Sm8750Sdhc::reportMaxValidBlock(UInt64 *value)
   return kIOReturnSuccess;
 }
 
+IOReturn Sm8750Sdhc::reportWriteProtection(bool *value)
+{
+  if (!value) return kIOReturnBadArgument;
+  IOLockLock(fLock);
+  *value = !fWritable || !fOnline || fCard.csd.writeProtected;
+  IOLockUnlock(fLock);
+  return kIOReturnSuccess;
+}
+
 IOReturn Sm8750Sdhc::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 count, IOStorageAttributes *,
                                       IOStorageCompletion *completion)
 {
@@ -571,33 +587,34 @@ IOReturn Sm8750Sdhc::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, 
   if (!buffer || !completion || !completion->action || !count) return kIOReturnBadArgument;
   const IODirection dir = buffer->getDirection();
   if (dir != kIODirectionIn && dir != kIODirectionOut) return kIOReturnBadArgument;
-  if (dir == kIODirectionOut) {
+  const bool isWrite = (dir == kIODirectionOut);
+  if (isWrite) {
     bool wp = true;
-    reportWriteProtection(&wp);
+    (void)reportWriteProtection(&wp);
     if (wp) return kIOReturnNotWritable;
   }
   if (const IOReturn r = reportMaxValidBlock(&last); r != kIOReturnSuccess) return r;
   if (block > last || count > last - block + 1 || buffer->getLength() / kBlock < count) return kIOReturnBadArgument;
-  return fQueue.submit(this, buffer, block, count, *completion, 0);
+  return fQueue.submit(this, buffer, block, count, *completion, isWrite ? 1u : 0u);
 }
 
-BlockIOResult Sm8750Sdhc::transfer(IOMemoryDescriptor *buffer, UInt64 block, UInt64 count, UInt64)
+BlockIOResult Sm8750Sdhc::transfer(IOMemoryDescriptor *buffer, UInt64 block, UInt64 count, UInt64 flags)
 {
+  const bool isWrite = (flags != 0);
   UInt64 done = 0;
   IOReturn result = kIOReturnSuccess;
-  const bool isWrite = buffer->getDirection() == kIODirectionOut;
   while (done < count && result == kIOReturnSuccess) {
     const uint16_t step = uint16_t(count - done < kMaxBytes / kBlock ? count - done : kMaxBytes / kBlock);
     IOLockLock(fLock);
     while (fAsleep || fResume) IOLockSleep(fLock, &fResume, THREAD_UNINT);
     if (!fOnline) {
       result = kIOReturnNoMedia;
+    } else if (isWrite && (!fWritable || fCard.csd.writeProtected)) {
+      result = kIOReturnNotWritable;
     } else if (block + done + step > fCard.csd.blocks) {   // the card changed since the request was accepted
       result = kIOReturnBadArgument;
     } else if (isWrite) {
-      if (!fWriteEnabled || fCard.csd.writeProtected) {
-        result = kIOReturnNotWritable;
-      } else if (buffer->readBytes(done * kBlock, fIo.base, step * kBlock) != step * kBlock) {
+      if (buffer->readBytes(done * kBlock, fIo.base, step * kBlock) != step * kBlock) {
         result = kIOReturnIOError;
       } else {
         const Result e = fHost->write(fCard, block + done, step);
