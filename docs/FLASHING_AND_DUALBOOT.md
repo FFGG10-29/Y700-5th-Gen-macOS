@@ -26,6 +26,9 @@
 1. 确认平板已使用免解 BL 的 `efisp`，且 Android 已获取 Root。
 2. 开机连接 USB，在电脑端执行 `adb shell "su -c id"`，确认输出包含 `uid=0(root)`。
 3. 在 Android 系统中禁用官方 OTA 更新服务。
+4. **确保 B 槽位非空**：部分全新出厂或从未 OTA 升级过的机器 **B 槽位为空**，直接切到 B 槽引导会立刻回退 Android。若遇到 B 槽位为空的情况，只需任选以下一种方式把 B 槽补齐，再继续后续写入 `boot_b` 的步骤即可：
+   - 在 **Recovery** 中刷入一次**同版本官方卡刷包**（自动填充 B 槽）；
+   - 或在已 Root 环境下将 **A 槽位对应的分区文件 `dd` 同步到 B 槽位**（注意不要改动 `boot_a` 及受保护的现役 A 槽系统）。
 
 ### 步骤 2：在已 Root 的 Android 中自动划分 macOS 分区（`baldur-partition.sh`）
 
