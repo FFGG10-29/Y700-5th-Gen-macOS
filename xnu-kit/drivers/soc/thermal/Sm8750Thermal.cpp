@@ -4,53 +4,36 @@
 // Hardware reference: linux-sm8750 91cf63eb6f80c6dec942f7bdc95cb6b031677387 (baldur-v0.12.2),
 // drivers/cpufreq/scmi-cpufreq.c, drivers/firmware/arm_scmi/{driver.c,perf.c,quirks.c},
 // kernel/sched/cpufreq_schedutil.c, drivers/thermal/qcom/tsens-v2.c and arch/arm64/boot/dts/qcom/sm8750-baldur.dts.
-#include <IOKit/IOService.h>
-#include <IOKit/IODeviceMemory.h>
-#include <IOKit/IOLib.h>
-#include <IOKit/IOMessage.h>
-#include <IOKit/IOWorkLoop.h>
-#include <IOKit/IOTimerEventSource.h>
-#include <IOKit/pwr_mgt/IOPM.h>
-#include <IOKit/pwr_mgt/RootDomain.h>
-#include <kern/clock.h>
-#include <kern/thread_call.h>
-#include <libkern/c++/OSDictionary.h>
-#include <libkern/c++/OSNumber.h>
-#include <libkern/c++/OSSymbol.h>
-#include <sys/reboot.h>
-#include <sys/sysctl.h>
-#include <machine/machine_routines.h>
-#include <pexpert/pexpert.h>
-#include "Scmi.h"
-#include "PmicAdc.h"
-#include "BaldurThermalConnectors.h"   // generated from boards/baldur/board.toml [thermal] (board-header.py)
-#include "Governor.h"
-#include "ThermalEnvelope.h"
-#include "ThermalPollPolicy.h"
-#include "Sm8750ThermalHid.h"
-#include <Sm8750PowerContract.h>
+#include "Sm8750ThermalInternal.h"
+
 using namespace sm8750thermal;
+using namespace sm8750thermal_internal;
 
 extern "C" {
-void adreno830_dcvs_park(void);
-void adreno830_dcvs_park_if_above(uint32_t requiredKhz);
-// The fused bin's GPU levels in kHz, lowest first, up to the effective top; returns how many.
-uint32_t baldur_gpu_levels_khz(uint32_t *khz, uint32_t capacity);
 // The reported thermal state (envelope::Stage), -1 while unknown: before the first poll and after stop.
 volatile int32_t sm8750_thermal_state = -1;
-int reboot_kernel(int howto, char *message);
 }
 
+namespace sm8750thermal_internal {
+
+int cpuMode = 2;
+int thermalProfile = 0;
+
+uint64_t nowUs(void *) {
+    uint64_t ns;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000;
+}
+
+void delayUs(void *, uint32_t us) {
+    if (us >= 1000) IOSleep((us + 999) / 1000);
+    else IODelay(us);
+}
+
+}  // namespace sm8750thermal_internal
+
 namespace {
-// Mode 2 switches on scheduler events (Governor.h); the poll reads TSENS, applies the cooling states and publishes.
-constexpr unsigned kThermalPeriodMs = 100;
-// The XO and connector thermistors are read every second: the XO zone's trip-crossing latency.
-constexpr uint64_t kXoPollTicks = 1000 / kThermalPeriodMs, kLogPollTicks = 60000 / kThermalPeriodMs;
-constexpr bool shouldPollXo(uint64_t tickNum) { return (tickNum % kXoPollTicks) == 0; }
-constexpr bool shouldLog(uint64_t tickNum) { return (tickNum % kLogPollTicks) == 0; }
-static_assert(shouldPollXo(0) && shouldLog(0) && shouldPollXo(kLogPollTicks) && shouldLog(kLogPollTicks),
-              "periodic log ticks must coincide with XO ADC poll ticks");
-int cpuMode = 2, fixed0 = 0, fixed1 = 0, cap0 = 0, cap1 = 0, allClusters = 1, thermalProfile = 0;
+int fixed0 = 0, fixed1 = 0, cap0 = 0, cap1 = 0, allClusters = 1;
 uint32_t gPolledDemandReady = 0;
 int config SYSCTL_HANDLER_ARGS;
 SYSCTL_NODE_MANUAL(_kern, OID_AUTO, baldur_cpu, CTLFLAG_RW, 0, "CPU frequency policy");
@@ -67,80 +50,12 @@ struct sysctl_oid *controls[] = {&sysctl__kern_baldur_cpu, &sysctl__kern_baldur_
     &sysctl__kern_baldur_cpu_fixed0_khz, &sysctl__kern_baldur_cpu_fixed1_khz,
     &sysctl__kern_baldur_cpu_cap0_khz, &sysctl__kern_baldur_cpu_cap1_khz,
     &sysctl__kern_baldur_cpu_all_clusters, &sysctl__kern_baldur_cpu_thermal_profile};
-uint64_t nowUs(void *) {
-    uint64_t ns;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    return ns / 1000;
-}
-void delayUs(void *, uint32_t us) {
-    if (us >= 1000) IOSleep((us + 999) / 1000);
-    else IODelay(us);
-}
-struct Region {
-    IOMemoryMap *map = nullptr;
-    volatile uint32_t *base = nullptr;
-    bool open(uint64_t pa, uint32_t bytes) {
-        if (!pa || !bytes) return false;
-        const uint64_t page = pa & ~0xfffULL;
-        const uint64_t offset = pa & 0xfffULL;
-        const uint64_t span = (offset + bytes + 0xfffULL) & ~0xfffULL;
-        auto *mem = IODeviceMemory::withRange(page, span);
-        map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-        OSSafeReleaseNULL(mem);
-        if (map) base = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress() + offset);
-        return map != nullptr;
-    }
-    uint32_t read(unsigned offset) const {
-#if defined(__aarch64__)
-        uint32_t v = 0;
-        volatile uint8_t *p = reinterpret_cast<volatile uint8_t *>(const_cast<uint32_t *>(base)) + offset;
-        __asm__ volatile("ldr %w0, [%1]\n\tdsb ld" : "=r"(v) : "r"(p) : "memory");
-        return v;
-#else
-        return base[offset / 4];
-#endif
-    }
-    void write(unsigned offset, uint32_t value) {
-#if defined(__aarch64__)
-        volatile uint8_t *p = reinterpret_cast<volatile uint8_t *>(const_cast<uint32_t *>(base)) + offset;
-        __asm__ volatile("dsb st\n\tstr %w0, [%1]\n\tdsb sy" : : "r"(value), "r"(p) : "memory");
-#else
-        base[offset / 4] = value;
-        __builtin_arm_dsb(0xf);
-#endif
-    }
-    void close() { OSSafeReleaseNULL(map); base = nullptr; }
-};
-struct MmioMap {
-    IOMemoryMap *map = nullptr;
-    volatile void *addr = nullptr;
-    bool open(uint64_t pa, uint32_t bytes) {
-        if (!pa || !bytes) return false;
-        const uint64_t page = pa & ~0xfffULL;
-        const uint64_t offset = pa & 0xfffULL;
-        const uint64_t span = (offset + bytes + 0xfffULL) & ~0xfffULL;
-        auto *mem = IODeviceMemory::withRange(page, span);
-        map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-        OSSafeReleaseNULL(mem);
-        if (!map) return false;
-        addr = reinterpret_cast<volatile void *>(map->getVirtualAddress() + offset);
-        return true;
-    }
-    void close() { OSSafeReleaseNULL(map); addr = nullptr; }
-};
+
 // The connector thermistors' last good readings, for the charge pump driver (sm8750_thermal_connector). The lock lives
 // as long as the kernel: a reader may come at any time.
-struct ConnectorReading { int32_t milliC; uint64_t atMs; bool valid; };
-constexpr unsigned kConnectors = sizeof(adc::connectors) / sizeof(adc::connectors[0]);
 IOSimpleLock *connectorLock;
 ConnectorReading connectorReadings[kConnectors];
-void storeConnector(unsigned i, const ConnectorReading &r) {
-    IOSimpleLock *lock = __atomic_load_n(&connectorLock, __ATOMIC_ACQUIRE);
-    if (!lock) return;
-    IOSimpleLockLock(lock);
-    connectorReadings[i] = r;
-    IOSimpleLockUnlock(lock);
-}
+
 void halt(thread_call_param_t, thread_call_param_t) {
     static char reason[] = "Critical TSENS temperature";
     reboot_kernel(RB_HALT, reason);
@@ -170,17 +85,28 @@ void setArray(IOService *service, const char *name, const uint64_t *values, unsi
     if (array) service->setProperty(name, array);
     OSSafeReleaseNULL(array);
 }
-bool gpuCeiling(unsigned khz) {
-    auto *matching = IOService::serviceMatching("Sm8750Gpu");
-    auto *service = matching ? IOService::copyMatchingService(matching) : nullptr;
-    OSSafeReleaseNULL(matching);
-    if (!service) return false;
-    auto ret = service->callPlatformFunction("sm8750-gpu-ceiling", false,
-                           reinterpret_cast<void *>(uintptr_t(khz)), nullptr, nullptr, nullptr);
-    service->release();
-    return ret == kIOReturnSuccess;
+}  // namespace
+
+namespace sm8750thermal_internal {
+
+void storeConnector(unsigned i, const ConnectorReading &r) {
+    IOSimpleLock *lock = __atomic_load_n(&connectorLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    IOSimpleLockLock(lock);
+    connectorReadings[i] = r;
+    IOSimpleLockUnlock(lock);
 }
+
+uint64_t schedLevelChanges(unsigned d) {
+    return d < 2 ? __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED) : 0;
 }
+
+uint64_t schedInputBoosts() {
+    return __atomic_load_n(&schedState.inputBoosts, __ATOMIC_RELAXED);
+}
+
+}  // namespace sm8750thermal_internal
+
 // The last good reading of the connector thermistor `name` (board.toml [thermal]) and its uptime in ms: 0, or -61 for
 // a channel without one (not read yet, or failed for the boot), -2 for a name that is not a connector.
 extern "C" int sm8750_thermal_connector(const char *name, int32_t *milliC, uint64_t *atMs) {
@@ -200,83 +126,6 @@ extern "C" int sm8750_thermal_connector(const char *name, int32_t *milliC, uint6
 }
 extern "C" void sm8750_cpu_input_boost(void) { boostInputNow(); }
 
-class Sm8750Thermal : public IOService {
-    OSDeclareDefaultStructors(Sm8750Thermal)
-    Region tm[baldur::sm8850::kTsensCount], shm, mbox, spmi[5];
-    MmioMap fcSetChanMap[2], fcSetDbMap[2], fcGetMap[2];
-    uint64_t fcSetChanPa[2]{}, fcSetDbPa[2]{}, fcGetChanPa[2]{};
-    bool sm8850Mode = false;
-    uint32_t baldurThermalArg = 0, baldurCpufreqArg = 0, baldurAdcArg = 1;
-    uint32_t scmiRingSeq = 0;
-    adc::Adc adc;
-    bool adcReady = false;
-    scmi::Channel channel;
-    scmi::Domain domains[2]{};
-    scmi::FastChannel fcGet[2]{};
-    int saved[2] = {-1, -1}, applied[2] = {-1, -1};
-    uint32_t minMhzSeen[2] = {UINT32_MAX, UINT32_MAX}, maxMhzSeen[2]{};
-    int32_t peakCpuDeciC[2] = {envelope::kTsensInvalidDeciC, envelope::kTsensInvalidDeciC};
-    uint64_t boostSamples[2]{};
-    uint64_t residency[2][scmi::kMaxLevels]{}, residencyStamp[2]{};
-    int residencyLevel[2] = {-1, -1};
-    bool taskDemand = false, fastSwitchReady = false, polledDemandReady = false;
-    char fastSwitchReason[128]{};
-    int appliedClassPolicy = -1;
-    void applyClassPolicy();
-    envelope::Zones zones{};
-    envelope::JunctionCeiling junctionCeil[2]{};
-    envelope::SkinGearTracker skinGears{};
-    unsigned maxSkinGear = 0;
-    int32_t maxQuietMilliC = INT32_MIN;
-    uint64_t lastLimitMs = 0, skinLimitedMs = 0, junctionLimitedMs = 0;
-    envelope::CriticalTracker critTracker{};
-    uint64_t lastValidCpuTsensMs = 0;
-    unsigned lastValidTsens = 0, lastValidCpuTsens = 0;
-    int32_t lastSocPeakDeciC = envelope::kTsensInvalidDeciC;
-    int32_t lastDdrDeciC = envelope::kTsensInvalidDeciC;
-    int32_t lastQuietMilliC = INT32_MIN;
-    unsigned lastHotCtrl = 0, lastHotSensor = 0;
-    int hottestDeciC[3] = {-2049, -2049, -2049};   // the passive zones of CPU cluster 0, CPU cluster 1 and the GPU
-    envelope::GpuVote gpuVote{};
-    poll_policy::Tracker pollPolicy{};
-    bool havePrevSm8850Diag = false;
-    int prevDiagMode = -1;
-    unsigned prevDiagProf = ~0u, prevDiagGear = ~0u, prevDiagCeil[2] = {~0u, ~0u};
-    bool prevDiagTsensHealthy = false;
-    envelope::Stage prevDiagStage = envelope::Stage::Nominal;
-    uint32_t prevDiagGpuCap = ~0u;
-    uint64_t prevLevelChanges = 0;
-    int publishedThermalState = -1;
-    uint32_t publishedWarningLevel = UINT32_MAX;
-    uint32_t publishedSpeedLimitPct = 0;
-    unsigned onlineCpuCount = 8;
-    const OSSymbol *symThermalWarning = nullptr;
-    const OSSymbol *symCpuPowerLimits = nullptr;
-    adc::Err connectorErr[sizeof(adc::connectors) / sizeof(adc::connectors[0])]{};
-    bool halting = false, attached = false, pmJoined = false, wentOff = false;
-    volatile bool pmSuspended = false;
-    uint32_t idlePeriodMs = 250u;
-    uint64_t polls = 0;
-    IOWorkLoop *loop = nullptr;
-    IOTimerEventSource *timer = nullptr;
-    thread_call_t shutdownCall = nullptr;
-    bool prepareHardware();
-    void startPolling();
-    void initScmi();
-    void initAdc();
-    void readConnectors();
-    void publishThermalPressure(envelope::Stage stage, uint32_t speedLimitPct, int peakCpuDeciC);
-    void scaleCpu(unsigned domain, unsigned thermalCeilingLevel, unsigned coolingState, uint64_t now, bool critical,
-                  bool tsensHealthy);
-    void pollSm8850(uint64_t tickNum, bool doXo, bool doLog, uint64_t nowMs);
-    void poll();
-    void cleanup();
-    static void tick(OSObject *owner, IOTimerEventSource *) { static_cast<Sm8750Thermal *>(owner)->poll(); }
-public:
-    bool start(IOService *provider) override;
-    void stop(IOService *provider) override;
-    IOReturn setPowerState(unsigned long state, IOService *whatDevice) override;
-};
 OSDefineMetaClassAndStructors(Sm8750Thermal, IOService)
 
 void Sm8750Thermal::initScmi() {
@@ -452,91 +301,6 @@ void Sm8750Thermal::initScmi() {
     }
 }
 
-void Sm8750Thermal::initAdc() {
-    using namespace adc;
-    if (sm8850Mode) {
-        if (!baldurAdcArg) {
-            setProperty("adc-ready", false);
-            setProperty("adc-status", "disabled-by-boot-arg");
-            return;
-        }
-        if (!spmi[0].open(sm8850::kSpmiCore, sm8850::kSpmiCoreBytes) ||
-            !spmi[1].open(sm8850::kSpmiBus0Owner, sm8850::kSpmiBus0OwnerBytes) ||
-            !spmi[4].open(sm8850::kSpmiChnlMap, sm8850::kSpmiChnlMapBytes)) {
-            setProperty("adc-ready", false);
-            setProperty("adc-status", "spmi-v8-map-failed");
-            return;
-        }
-        Io io = {spmi,
-            [](void *p, Win w, uint32_t o) { return static_cast<Region *>(p)[unsigned(w)].read(o); },
-            [](void *p, Win w, uint32_t o, uint32_t v) { static_cast<Region *>(p)[unsigned(w)].write(o, v); },
-            delayUs, nowUs};
-        const Err findErr = adc.find(io);
-        setProperty("adc-arbiter-version", adc.arbiter.version, 32);
-        setProperty("adc-apid", uint64_t(uint32_t(adc.where.apid)), 32);
-        if (findErr != Err::none) {
-            setProperty("adc-ready", false);
-            setProperty("adc-status", errName(findErr));
-            return;
-        }
-        const uint64_t obsvPa = sm8850::kSpmiObsv + uint64_t(sm8850::kSpmiObsvStride) * uint64_t(adc.where.apid);
-        const uint64_t chnlPa = sm8850::kSpmiChnls + uint64_t(sm8850::kSpmiChnlStride) * uint64_t(adc.where.apid);
-        if (!spmi[2].open(obsvPa, sm8850::kSpmiObsvStride) || !spmi[3].open(chnlPa, sm8850::kSpmiChnlStride)) {
-            setProperty("adc-ready", false);
-            setProperty("adc-status", "spmi-v8-channel-map-failed");
-            return;
-        }
-        Survey survey;
-        const Err survErr = adc.survey(survey);
-        if (survErr != Err::none) {
-            setProperty("adc-ready", false);
-            setProperty("adc-status", errName(survErr));
-            return;
-        }
-        adc.enableWrites();
-        adcReady = true;
-        setProperty("adc-ready", true);
-        setProperty("adc-status", "ok-spmi-v8");
-        return;
-    }
-    if (!spmi[0].open(kSpmiCore, kCoreBytes) || !spmi[1].open(kSpmiCnfg, kCnfgBytes) ||
-        !spmi[2].open(kSpmiObsv, kObsvBytes)) return;
-    Io io = {spmi, [](void *p, Win w, uint32_t o) { return static_cast<Region *>(p)[unsigned(w)].read(o); },
-          [](void *p, Win w, uint32_t o, uint32_t v) { static_cast<Region *>(p)[unsigned(w)].write(o, v); }, delayUs, nowUs};
-    if (adc.find(io) != Err::none ||
-        !spmi[3].open(kSpmiChnls + uint64_t(kChnlStride) * adc.where.apid, kChnlBytes)) return;
-    Survey survey;
-    if (adc.survey(survey) != Err::none) return;
-    adc.enableWrites();
-    adcReady = true;
-}
-
-// The connector thermistors (board.toml [thermal]), published for the charge pump's guard. A channel that fails stays
-// off for the boot with its reason published, as the ADC driver's per-channel errors mean.
-void Sm8750Thermal::readConnectors() {
-    static constexpr adc::ChannelDesc kSm8850Connectors[2] = {adc::sm8850::kUsbConn, adc::sm8850::kBattConn};
-    const unsigned count = sm8850Mode ? 2u : unsigned(sizeof(adc::connectors) / sizeof(adc::connectors[0]));
-    for (unsigned i = 0; i < count && i < kConnectors && adcReady; ++i) {
-        const auto &c = sm8850Mode ? kSm8850Connectors[i] : adc::connectors[i];
-        if (connectorErr[i] != adc::Err::none) continue;
-        adc::Reading reading;
-        connectorErr[i] = adc.convert(c, reading);
-        char key[48];
-        snprintf(key, sizeof(key), "%s-code", c.name);
-        setProperty(key, reading.code, 32);
-        snprintf(key, sizeof(key), "%s-status", c.name);
-        setProperty(key, adc::errName(connectorErr[i]));
-        snprintf(key, sizeof(key), "%s-mC", c.name);
-        storeConnector(i, {reading.milliC, nowUs(nullptr) / 1000, connectorErr[i] == adc::Err::none});
-        if (connectorErr[i] == adc::Err::none) setProperty(key, uint64_t(uint32_t(reading.milliC)), 32);
-        else {
-            removeProperty(key);
-            IOLog("Sm8750Thermal: %s unavailable (%s)\n", c.name, adc::errName(connectorErr[i]));
-            if (adc.stopped != adc::Err::none) adcReady = false;
-        }
-    }
-}
-
 void Sm8750Thermal::applyClassPolicy() {
     const int value = __atomic_load_n(&allClusters, __ATOMIC_RELAXED);
     if (value == appliedClassPolicy) return;
@@ -548,46 +312,6 @@ void Sm8750Thermal::applyClassPolicy() {
     sched_perfcontrol_inherit_recommendation_from_tg(PERFCONTROL_CLASS_BACKGROUND, value != 0);
     appliedClassPolicy = value;
     setProperty("all-clusters", value != 0);
-}
-
-void Sm8750Thermal::publishThermalPressure(envelope::Stage stage, uint32_t speedLimitPct, int peakCpuDeciC) {
-    const int32_t stateVal = static_cast<int32_t>(stage);
-    const uint32_t warnLevel = envelope::iopmThermalWarningLevel(stage);
-    __atomic_store_n(&sm8750_thermal_state, stateVal, __ATOMIC_RELEASE);
-    setProperty("thermal-state", uint64_t(uint32_t(stateVal)), 32);
-    setProperty("thermal-warning-level", warnLevel, 32);
-    setProperty("cpu-speed-limit", speedLimitPct, 32);
-    if (peakCpuDeciC > -2049)
-        setProperty("hottest-cpu-deci-c", uint64_t(uint32_t(peakCpuDeciC)), 32);
-
-    IOPMrootDomain *root = getPMRootDomain();
-    if (root && symThermalWarning && warnLevel != publishedWarningLevel) {
-        if (root->systemPowerEventOccurred(symThermalWarning, warnLevel) == kIOReturnSuccess)
-            publishedWarningLevel = warnLevel;
-    }
-    if (root && symCpuPowerLimits && (speedLimitPct != publishedSpeedLimitPct || stateVal != publishedThermalState)) {
-        OSDictionary *limits = OSDictionary::withCapacity(3);
-        OSNumber *speedNum = OSNumber::withNumber(speedLimitPct, 32);
-        OSNumber *cpusNum = OSNumber::withNumber(onlineCpuCount, 32);
-        OSNumber *schedNum = OSNumber::withNumber(100ULL, 32);
-        if (limits && speedNum && cpusNum && schedNum) {
-            limits->setObject(kIOPMCPUPowerLimitProcessorSpeedKey, speedNum);
-            limits->setObject(kIOPMCPUPowerLimitProcessorCountKey, cpusNum);
-            limits->setObject(kIOPMCPUPowerLimitSchedulerTimeKey, schedNum);
-            if (root->systemPowerEventOccurred(symCpuPowerLimits, limits) == kIOReturnSuccess)
-                publishedSpeedLimitPct = speedLimitPct;
-        }
-        OSSafeReleaseNULL(schedNum);
-        OSSafeReleaseNULL(cpusNum);
-        OSSafeReleaseNULL(speedNum);
-        OSSafeReleaseNULL(limits);
-    }
-    if (stateVal != publishedThermalState) {
-        IOLog("Sm8750Thermal: thermal state %d -> %d (IOPM warning %u, CPU speed limit %u%%, peak CPU %d deci-C)\n",
-              publishedThermalState, stateVal, warnLevel, speedLimitPct, peakCpuDeciC);
-        publishedThermalState = stateVal;
-        messageClients(kIOMessageServicePropertyChange, const_cast<char *>("thermal-state"));
-    }
 }
 
 void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned coolingState, uint64_t now, bool critical,
@@ -730,389 +454,6 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     }
     snprintf(name, sizeof(name), "cpu%u-scmi-status", d); setProperty(name, uint32_t(status), 32);
     snprintf(name, sizeof(name), "cpu%u-demand-khz", d); setProperty(name, reqKhz, 32);
-}
-
-void Sm8750Thermal::pollSm8850(uint64_t tickNum, bool doXo, bool doLog, uint64_t nowMs) {
-    (void)tickNum;
-    int32_t cdevMax[3] = {envelope::kTsensInvalidDeciC, envelope::kTsensInvalidDeciC, envelope::kTsensInvalidDeciC};
-    int32_t socPeak = envelope::kTsensInvalidDeciC;
-    int32_t ddrTemp = envelope::kTsensInvalidDeciC;
-    unsigned hotCtrl = 0, hotSensor = 0;
-    unsigned totalValid = 0, cpuValid = 0;
-
-    for (unsigned c = 0; c < baldur::sm8850::kTsensCount; ++c) {
-        if (!tm[c].base) continue;
-        const auto &spec = baldur::sm8850::tsens[c];
-        for (unsigned s = 0; s < spec.count && s < baldur::sm8850::kTsensMaxSensors; ++s) {
-            const unsigned off = 0xa0u + 4u * s;
-            const uint32_t r0 = tm[c].read(off);
-            const uint32_t r1 = (r0 & envelope::kTsensTrdyBit) ? r0 : tm[c].read(off);
-            const uint32_t r2 = ((r0 & envelope::kTsensTrdyBit) || (r1 & envelope::kTsensTrdyBit) ||
-                                 ((r0 & 0xfffu) == (r1 & 0xfffu) && r0 != 0u))
-                                    ? r1
-                                    : tm[c].read(off);
-            int32_t temp = envelope::kTsensInvalidDeciC;
-            if (!envelope::resolveTsensReads(r0, r1, r2, temp)) continue;
-            ++totalValid;
-            if (temp > socPeak) {
-                socPeak = temp;
-                hotCtrl = c;
-                hotSensor = s;
-            }
-            if (spec.cdev >= 0 && spec.cdev < 3 && s >= spec.passiveFirst && s <= spec.passiveLast) {
-                if (spec.cdev < 2) ++cpuValid;
-                if (temp > cdevMax[spec.cdev]) cdevMax[spec.cdev] = temp;
-            }
-            if (c == baldur::sm8850::kDdrCtrl && s == baldur::sm8850::kDdrSensor) ddrTemp = temp;
-        }
-    }
-
-    lastValidTsens = totalValid;
-    lastValidCpuTsens = cpuValid;
-    lastSocPeakDeciC = socPeak;
-    lastDdrDeciC = ddrTemp;
-    lastHotCtrl = hotCtrl;
-    lastHotSensor = hotSensor;
-    for (unsigned i = 0; i < 3; ++i) {
-        if (cdevMax[i] > envelope::kTsensInvalidDeciC) {
-            hottestDeciC[i] = cdevMax[i];
-            if (i < 2 && cdevMax[i] > peakCpuDeciC[i]) peakCpuDeciC[i] = cdevMax[i];
-        }
-    }
-    if (cpuValid > 0) lastValidCpuTsensMs = nowMs;
-    const bool tsensHealthy = lastValidCpuTsensMs != 0 && nowMs >= lastValidCpuTsensMs &&
-                              (nowMs - lastValidCpuTsensMs) <= baldur::sm8850::kTsensStaleMs;
-
-    const bool critical = critTracker.step(socPeak);
-    if (critical) {
-        const uint64_t critNow = mach_absolute_time();
-        uint32_t speedPct = 100u;
-        for (unsigned d = 0; d < 2; ++d) {
-            scaleCpu(d, 0u, domains[d].count ? domains[d].count - 1u : 0u, critNow, true, tsensHealthy);
-            if (domains[d].count) {
-                const uint32_t pct = envelope::cpuSpeedLimitPercent(domains[d].levels[0].khz,
-                                                                    domains[d].levels[domains[d].count - 1].khz);
-                if (pct < speedPct) speedPct = pct;
-            }
-        }
-        setProperty("cpu-thermal-guard", "critical");
-        setProperty("thermal-throttle-state", "critical");
-        publishThermalPressure(envelope::Stage::Critical, speedPct, socPeak);
-        adreno830_dcvs_park();
-        if (!halting) {
-            halting = true;
-            IOLog("Sm8750Thermal: SM8850 critical trip (%d deci-C on tsens%u[%u]), requesting halt\n",
-                  socPeak, hotCtrl, hotSensor);
-            thread_call_enter(shutdownCall);
-        }
-        timer->setTimeoutMS(1000);
-        return;
-    }
-
-    const unsigned prof = envelope::knownProfile(unsigned(__atomic_load_n(&thermalProfile, __ATOMIC_RELAXED)));
-    if (doXo) {
-        adc::Reading reading;
-        auto err = adc.convert(adc::sm8850::kQuiet, reading);
-        if (err == adc::Err::none) {
-            lastQuietMilliC = reading.milliC;
-            skinGears.update(reading.milliC, prof);
-            if (skinGears.gear > maxSkinGear) maxSkinGear = skinGears.gear;
-            if (reading.milliC > maxQuietMilliC) maxQuietMilliC = reading.milliC;
-            setProperty("skin-gear-max", maxSkinGear, 32);
-            if (maxQuietMilliC > 0) setProperty("quiet-max-mC", uint64_t(uint32_t(maxQuietMilliC)), 32);
-            setProperty("quiet-mC", uint64_t(uint32_t(reading.milliC)), 32);
-            setProperty("skin-gear", skinGears.gear, 32);
-        } else {
-            removeProperty("quiet-mC");
-            if (adc.stopped != adc::Err::none) adcReady = false;
-        }
-        if (adcReady) {
-            err = adc.convert(adc::sm8850::kXo, reading);
-            if (err == adc::Err::none) setProperty("xo-mC", uint64_t(uint32_t(reading.milliC)), 32);
-            else removeProperty("xo-mC");
-            if (adc.stopped != adc::Err::none) adcReady = false;
-        }
-        if (adcReady) {
-            err = adc.convert(adc::sm8850::kSkin, reading);
-            if (err == adc::Err::none) setProperty("skin-mC", uint64_t(uint32_t(reading.milliC)), 32);
-            else removeProperty("skin-mC");
-            if (adc.stopped != adc::Err::none) adcReady = false;
-        }
-        readConnectors();
-    }
-
-    const uint64_t now = mach_absolute_time();
-    uint32_t speedPct = 100u;
-    bool anyJunctionLimited = false, anySkinLimited = false, anyFloorLimited = false;
-    unsigned appliedCeiling[2] = {0, 0};
-
-    for (unsigned d = 0; d < 2; ++d) {
-        if (!domains[d].count) continue;
-        const unsigned top = domains[d].count - 1u;
-        const unsigned jLevel = junctionCeil[d].update(domains[d], hottestDeciC[d], prof, nowMs);
-        if (jLevel < top) anyJunctionLimited = true;
-        bool skinLim = false;
-        const unsigned effLevel = envelope::sm8850EffectiveCeiling(
-            domains[d], saved[d], tsensHealthy, jLevel, skinGears.cpuCapKhz(d), skinLim);
-        if (skinLim) anySkinLimited = true;
-        if (effLevel == 0u && tsensHealthy) anyFloorLimited = true;
-        appliedCeiling[d] = effLevel;
-        const unsigned coolState = top >= effLevel ? (top - effLevel) : 0u;
-        scaleCpu(d, effLevel, coolState, now, false, tsensHealthy);
-        const uint32_t pct = envelope::cpuSpeedLimitPercent(domains[d].levels[effLevel].khz,
-                                                            domains[d].levels[top].khz);
-        if (pct < speedPct) speedPct = pct;
-    }
-
-    // GPU ceiling: BaldurGpu (AGXAccelerator) manages its own GMU DCVS + TSENS5 85 C thermal throttle;
-    // only escalate to emergency adreno830_dcvs_park_if_above on severe GPU (>= 105 C) or skin gear 4 (>= 49 C).
-    uint32_t gpuLevels[scmi::kMaxLevels];
-    uint32_t gpuLevelCount = baldur_gpu_levels_khz(gpuLevels, scmi::kMaxLevels);
-    if (gpuLevelCount > scmi::kMaxLevels) gpuLevelCount = scmi::kMaxLevels;
-    uint32_t gpuCap = skinGears.gpuCapKhz();
-    const bool gpuSevere = (hottestDeciC[2] >= baldur::gpuPassive.milliC / 100) || (skinGears.gear >= 4u);
-    if (gpuLevelCount > 0 && hottestDeciC[2] >= baldur::gpuPassive.milliC / 100) {
-        const uint32_t passiveCap = gpuLevels[gpuLevelCount > 2 ? gpuLevelCount - 2 : 0];
-        if (!gpuCap || passiveCap < gpuCap) gpuCap = passiveCap;
-    }
-    if (gpuLevelCount > 0) gpuVote.update(gpuCap, gpuSevere ? gpuCap : 0u, gpuCeiling, adreno830_dcvs_park_if_above);
-
-    const int peakCpu = hottestDeciC[0] > hottestDeciC[1] ? hottestDeciC[0] : hottestDeciC[1];
-    envelope::Stage stage = envelope::Stage::Nominal;
-    const char *throttleLabel = "nominal";
-    const int curMode = __atomic_load_n(&cpuMode, __ATOMIC_RELAXED);
-    if (!tsensHealthy) {
-        throttleLabel = "guard-no-tsens";
-        stage = curMode ? envelope::Stage::Fair : envelope::Stage::Nominal;
-    } else if (socPeak >= baldur::sm8850::kHotDeciC || peakCpu >= baldur::sm8850::kFloorDeciC ||
-               anyFloorLimited || skinGears.gear >= 4u) {
-        stage = envelope::Stage::Serious;
-        throttleLabel = skinGears.gear >= 4u ? "skin-serious" : "junction-serious";
-    } else if (anyJunctionLimited || anySkinLimited) {
-        stage = envelope::Stage::Fair;
-        throttleLabel = anySkinLimited ? "skin-gear" : "junction-throttle";
-    }
-
-    // How long each limit held the CPU ceiling below the top OPP: what separates a throttled benchmark from a governor that never
-    // asked for speed.
-    if (lastLimitMs && nowMs > lastLimitMs) {
-        if (anySkinLimited) skinLimitedMs += nowMs - lastLimitMs;
-        else if (anyJunctionLimited) junctionLimitedMs += nowMs - lastLimitMs;
-    }
-    lastLimitMs = nowMs;
-
-    const uint64_t curLevelChanges =
-        __atomic_load_n(&schedState.levelChanges[0], __ATOMIC_RELAXED) +
-        __atomic_load_n(&schedState.levelChanges[1], __ATOMIC_RELAXED);
-    const bool stateChanged =
-        !havePrevSm8850Diag ||
-        curMode != prevDiagMode ||
-        prof != prevDiagProf ||
-        tsensHealthy != prevDiagTsensHealthy ||
-        stage != prevDiagStage ||
-        skinGears.gear != prevDiagGear ||
-        gpuCap != prevDiagGpuCap ||
-        appliedCeiling[0] != prevDiagCeil[0] ||
-        appliedCeiling[1] != prevDiagCeil[1];
-    const bool freqChanged = !havePrevSm8850Diag || (curLevelChanges != prevLevelChanges);
-    havePrevSm8850Diag = true;
-    prevDiagMode = curMode;
-    prevDiagProf = prof;
-    prevDiagTsensHealthy = tsensHealthy;
-    prevDiagStage = stage;
-    prevDiagGear = skinGears.gear;
-    prevDiagGpuCap = gpuCap;
-    prevDiagCeil[0] = appliedCeiling[0];
-    prevDiagCeil[1] = appliedCeiling[1];
-    prevLevelChanges = curLevelChanges;
-
-    const poll_policy::Input pIn = {
-        fastSwitchReady || curMode == 0,
-        tsensHealthy,
-        socPeak,
-        stage == envelope::Stage::Nominal,
-        skinGears.gear,
-        anyJunctionLimited || anySkinLimited || anyFloorLimited,
-        stateChanged,
-        freqChanged,
-        doLog,
-        nowMs,
-    };
-    const poll_policy::Decision pDec = pollPolicy.step(pIn);
-
-    if (pDec.publishDiag) {
-        setProperty("gpu-ceiling-khz", gpuCap, 32);
-        setProperty("skin-limited-ms", skinLimitedMs, 64);
-        setProperty("junction-limited-ms", junctionLimitedMs, 64);
-
-        setProperty("tsens-valid-sensors", totalValid, 32);
-        setProperty("tsens-valid-cpu-sensors", cpuValid, 32);
-        if (socPeak > envelope::kTsensInvalidDeciC) setProperty("hottest-soc-deci-c", uint64_t(uint32_t(socPeak)), 32);
-        char hotName[24];
-        snprintf(hotName, sizeof(hotName), "tsens%u[%u]", hotCtrl, hotSensor);
-        setProperty("hottest-soc-sensor", hotName);
-        if (hottestDeciC[2] > -2049) setProperty("gpu-temp-deci-c", uint64_t(uint32_t(hottestDeciC[2])), 32);
-        if (ddrTemp > envelope::kTsensInvalidDeciC) setProperty("ddr-temp-deci-c", uint64_t(uint32_t(ddrTemp)), 32);
-        setProperty("cpu-mode", uint32_t(curMode), 32);
-        setProperty("cpu-thermal-profile", curMode == 0 ? "read-only" : (prof == 1u ? "performance" : prof == 2u ? "quiet" : "balanced"));
-        setProperty("cpu-thermal-guard", !tsensHealthy ? "no-valid-tsens" : (curMode == 0 ? "read-only" : "ok"));
-        setProperty("thermal-throttle-state", throttleLabel);
-        setProperty("cpu-input-boosts", __atomic_load_n(&schedState.inputBoosts, __ATOMIC_RELAXED), 64);
-
-        char diag[320];
-        const auto safeDeci = [](int32_t d) -> int32_t { return d > envelope::kTsensInvalidDeciC ? d : 0; };
-        const int32_t dSoc = safeDeci(socPeak), dC0 = safeDeci(hottestDeciC[0]), dC1 = safeDeci(hottestDeciC[1]);
-        const int32_t dGpu = safeDeci(hottestDeciC[2]), dDdr = safeDeci(ddrTemp);
-        const uint32_t d0CurMhz = domains[0].count && residencyLevel[0] >= 0 ? (domains[0].levels[residencyLevel[0]].khz + 500u) / 1000u : 0u;
-        const uint32_t d1CurMhz = domains[1].count && residencyLevel[1] >= 0 ? (domains[1].levels[residencyLevel[1]].khz + 500u) / 1000u : 0u;
-        const uint32_t d0CapMhz = domains[0].count ? (domains[0].levels[appliedCeiling[0]].khz + 500u) / 1000u : 0u;
-        const uint32_t d1CapMhz = domains[1].count ? (domains[1].levels[appliedCeiling[1]].khz + 500u) / 1000u : 0u;
-        snprintf(diag, sizeof(diag),
-                 "sm8850 mode=%d(%s) prof=%s guard=%s tsens=%u/%u(cpu=%u) die=%d.%dC(%s,c0=%d.%d,c1=%d.%d,gpu=%d.%d,ddr=%d.%d) "
-                 "quiet=%d.%dC(g%u) d0=%uMHz[%u..%u,cap=%u,idx=%d/%u] d1=%uMHz[%u..%u,cap=%u,idx=%d/%u] chg=%llu/%llu",
-                 curMode, fastSwitchReady ? "fc" : (polledDemandReady ? "poll" : "ro"),
-                 prof == 1u ? "perf" : prof == 2u ? "quiet" : "bal", tsensHealthy ? "ok" : "no-tsens",
-                 totalValid, baldur::sm8850::kTsensTotalSensors, cpuValid,
-                 dSoc / 10, (dSoc < 0 ? -dSoc : dSoc) % 10, hotName,
-                 dC0 / 10, (dC0 < 0 ? -dC0 : dC0) % 10,
-                 dC1 / 10, (dC1 < 0 ? -dC1 : dC1) % 10,
-                 dGpu / 10, (dGpu < 0 ? -dGpu : dGpu) % 10,
-                 dDdr / 10, (dDdr < 0 ? -dDdr : dDdr) % 10,
-                 lastQuietMilliC > INT32_MIN ? lastQuietMilliC / 1000 : 0,
-                 lastQuietMilliC > INT32_MIN ? ((lastQuietMilliC < 0 ? -lastQuietMilliC : lastQuietMilliC) % 1000) / 100 : 0,
-                 skinGears.gear,
-                 d0CurMhz, minMhzSeen[0] == UINT32_MAX ? 0u : minMhzSeen[0], maxMhzSeen[0], d0CapMhz,
-                 residencyLevel[0], domains[0].count ? domains[0].count - 1u : 0u,
-                 d1CurMhz, minMhzSeen[1] == UINT32_MAX ? 0u : minMhzSeen[1], maxMhzSeen[1], d1CapMhz,
-                 residencyLevel[1], domains[1].count ? domains[1].count - 1u : 0u,
-                 (unsigned long long)__atomic_load_n(&schedState.levelChanges[0], __ATOMIC_RELAXED),
-                 (unsigned long long)__atomic_load_n(&schedState.levelChanges[1], __ATOMIC_RELAXED));
-        setProperty("baldur-thermal-diag", diag);
-        if (doLog) IOLog("Sm8750Thermal: %s\n", diag);
-    }
-
-    publishThermalPressure(stage, speedPct, peakCpu);
-    if (!__atomic_load_n(&pmSuspended, __ATOMIC_ACQUIRE)) timer->setTimeoutMS(pDec.nextPeriodMs);
-}
-
-void Sm8750Thermal::poll() {
-    if (__atomic_load_n(&pmSuspended, __ATOMIC_ACQUIRE)) return;
-    const uint64_t tickNum = polls++;
-    const uint64_t nowMs = nowUs(nullptr) / 1000;
-    applyClassPolicy();
-    if (sm8850Mode) {
-        const bool doXo = adcReady && pollPolicy.shouldRunXo(nowMs);
-        const bool doLog = pollPolicy.shouldRunLog(nowMs);
-        pollSm8850(tickNum, doXo, doLog, nowMs);
-        return;
-    }
-    const bool doXo = adcReady && shouldPollXo(tickNum);
-    const bool doLog = shouldLog(tickNum);
-    uint32_t gpuLevels[scmi::kMaxLevels];
-    uint32_t gpuLevelCount = baldur_gpu_levels_khz(gpuLevels, scmi::kMaxLevels);
-    if (gpuLevelCount > scmi::kMaxLevels) gpuLevelCount = scmi::kMaxLevels;
-    zones.setMaxState(envelope::kGpu, gpuLevelCount ? gpuLevelCount - 1 : 0);
-    bool critical = false;
-    for (unsigned c = 0; c < 4; ++c) {
-        if (!tm[c].base) continue;
-        int peak = -2049, passivePeak = -2049;
-        unsigned hottest = 0, valid = 0;
-        for (unsigned s = 0; s < baldur::tsens[c].count && s < envelope::Zones::kTsensSensors; ++s) {
-            // Linux tsens_read_temp (drivers/thermal/qcom/tsens.c, MAX_READ_RETRY): up to three reads for a sample with the
-            // VALID bit; without one, the second read when it equals the first, else the third when it equals the second.
-            uint32_t reads[3] = {}, raw = 0;
-            bool got = false;
-            for (unsigned r = 0; r < 3 && !got; ++r) {
-                reads[r] = tm[c].read(0xa0 + 4 * s);
-                if (reads[r] & (1u << 21)) { raw = reads[r]; got = true; }
-            }
-            if (!got) {
-                if ((reads[0] & 0xfff) == (reads[1] & 0xfff)) raw = reads[1];
-                else if ((reads[1] & 0xfff) == (reads[2] & 0xfff)) raw = reads[2];
-                else continue;
-            }
-            int temp = int(raw & 0xfff);
-            if (temp & 0x800) temp -= 4096;
-            if (temp > peak) { peak = temp; hottest = s; }
-            ++valid;
-            if (temp * 100 >= baldur::criticalMilliC) critical = true;
-            zones.sample(zones.tsens[c][s], temp * 100, nowMs);
-            if (c < 3 && s >= 1 && s <= baldur::tsens[c].passiveLast && temp > passivePeak) passivePeak = temp;
-        }
-        if (c < 3 && passivePeak > -2049) hottestDeciC[c] = passivePeak;
-        if (doLog || critical) {
-            if (valid) IOLog("Sm8750Thermal: TSENS%u peak s%u = %d deci-C (%u valid)\n", c, hottest, peak, valid);
-            else IOLog("Sm8750Thermal: TSENS%u no valid sensors\n", c);
-        }
-    }
-    if (critical) {
-        const uint64_t critNow = mach_absolute_time();
-        uint32_t speedPct = 100u;
-        for (unsigned d = 0; d < 2; ++d) {
-            scaleCpu(d, 0u, 0u, critNow, true, true);
-            if (domains[d].count) {
-                const uint32_t pct = envelope::cpuSpeedLimitPercent(domains[d].levels[0].khz,
-                                                                    domains[d].levels[domains[d].count - 1].khz);
-                if (pct < speedPct) speedPct = pct;
-            }
-        }
-        publishThermalPressure(envelope::Stage::Critical, speedPct, baldur::criticalMilliC / 100);
-        adreno830_dcvs_park();
-        if (!halting) {
-            halting = true;
-            IOLog("Sm8750Thermal: critical trip, requesting halt\n");
-            thread_call_enter(shutdownCall);
-        }
-        timer->setTimeoutMS(1000);
-        return;
-    }
-    if (doXo) {
-        adc::Reading reading;
-        auto err = adc.convert(adc::xo, reading);
-        if (err == adc::Err::none) {
-            zones.sample(zones.xo, reading.milliC, nowMs);
-            setProperty("xo-mC", uint64_t(uint32_t(reading.milliC)), 32);
-            if (doLog || zones.xo.hotState.reached) IOLog("Sm8750Thermal: XO %d mC\n", reading.milliC);
-        } else {
-            removeProperty("xo-mC");
-            if (doLog || adc.stopped != adc::Err::none) {
-                IOLog("Sm8750Thermal: XO unavailable (%s)\n", adc::errName(err));
-                if (adc.stopped != adc::Err::none) adcReady = false;
-            }
-        }
-        if (adcReady) {
-            err = adc.convert(adc::skin, reading);
-            if (err == adc::Err::none) setProperty("skin-mC", uint64_t(uint32_t(reading.milliC)), 32);
-            else removeProperty("skin-mC");
-            if (adc.stopped != adc::Err::none) adcReady = false;
-        }
-        readConnectors();
-    }
-    const uint64_t now = mach_absolute_time();
-    uint32_t speedPct = 100u;
-    for (unsigned d = 0; d < 2; ++d) {
-        if (!domains[d].count) continue;
-        const unsigned state = zones.cdev[d].state;
-        const unsigned level = envelope::cpuCeilingLevel(domains[d], state);
-        scaleCpu(d, level, state, now, false, true);
-        const uint32_t pct = envelope::cpuSpeedLimitPercent(domains[d].levels[level].khz,
-                                                            domains[d].levels[domains[d].count - 1].khz);
-        if (pct < speedPct) speedPct = pct;
-    }
-    const unsigned gpuState = zones.cdev[envelope::kGpu].state;
-    const uint32_t gpuCap = envelope::gpuCeilingKhz(gpuLevels, gpuLevelCount, gpuState);
-    gpuVote.update(gpuCap, gpuCap, gpuCeiling, adreno830_dcvs_park_if_above);
-    setProperty("gpu-cooling-state", gpuState, 32);
-    setProperty("gpu-ceiling-khz", gpuCap, 32);
-    if (hottestDeciC[2] > -2049) setProperty("gpu-temp-deci-c", uint64_t(uint32_t(hottestDeciC[2])), 32);
-    const int peakCpu = hottestDeciC[0] > hottestDeciC[1] ? hottestDeciC[0] : hottestDeciC[1];
-    setProperty("cpu-input-boosts", __atomic_load_n(&schedState.inputBoosts, __ATOMIC_RELAXED), 64);
-    publishThermalPressure(zones.stage(), speedPct, peakCpu);
-    if (doLog)
-        IOLog("Sm8750Thermal: thermal state %d (CPU %d/%d deci-C, states %u/%u; GPU %d deci-C, state %u, %u kHz)\n",
-              sm8750_thermal_state, hottestDeciC[0], hottestDeciC[1], zones.cdev[0].state, zones.cdev[1].state,
-              hottestDeciC[2], gpuState, gpuCap);
-    if (!__atomic_load_n(&pmSuspended, __ATOMIC_ACQUIRE)) timer->setTimeoutMS(kThermalPeriodMs);
 }
 
 void Sm8750Thermal::cleanup() {

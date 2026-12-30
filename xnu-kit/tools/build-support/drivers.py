@@ -196,8 +196,10 @@ def graphics():
     # Compile BaldurGpu (SM8850 Gen 8.2 GMU + 3D + NativeAdreno ABI v2 AGXAccelerator) into Sm8750Gpu kext.
     gpu = DRIVERS / 'soc/gpu'
     bgpu = gpu / 'BaldurGpu'
-    sources = [bgpu / n for n in ('BaldurGpuProbe.cpp', 'BaldurAgxAccelerator.cpp', 'BaldurGpuGlue.cpp', 'BaldurMemoryRequest.cpp',
-                                     'BaldurGpuFirmware.c')]
+    sources = [bgpu / n for n in ('BaldurGpuPlatform.cpp', 'BaldurGpuSmmuPower.cpp', 'BaldurGpuHfi.cpp',
+                                     'BaldurGpuProbe.cpp', 'BaldurAgxSoftGpu.cpp', 'BaldurAgxMemory.cpp',
+                                     'BaldurAgxGlSurface.cpp', 'BaldurAgxAccelerator.cpp', 'BaldurGpuGlue.cpp',
+                                     'BaldurMemoryRequest.cpp', 'BaldurGpuFirmware.c')]
     compile_driver('Sm8750Gpu', sources, [bgpu, INCLUDE, gpu],
                    ['XNU_TARGET_OS_OSX=1'], descriptor=gpu / 'Sm8750Gpu.json')
 
@@ -233,12 +235,13 @@ def backlight():
     adapter = display / 'dpu'
     run(sys.executable, adapter / 'board-header.py', PROJECT / 'boards/baldur/board.toml', INCLUDE / 'BaldurDpuBoard.h')
     dpu = display / 'Sm8750Dpu'
-    compile_driver('Sm8750Dpu', [dpu / n for n in ('Sm8750Dpu.cpp', 'DpuFlip.cpp', 'DpuSlices.cpp')],
+    compile_driver('Sm8750Dpu', [dpu / n for n in ('Sm8750Dpu.cpp', 'DpuFlip.cpp', 'DpuSlices.cpp', 'DpuSlicesPanel.cpp', 'DpuSlicesCold.cpp')],
                    [INCLUDE, adapter], ['SM8750_DPU_IOSURFACE_CACHE_MODE=1'], descriptor=adapter / 'Sm8750Dpu.json')
     compile_driver('BaldurPanel', [display / 'BaldurPanel/BaldurPanel.cpp'], [INCLUDE],
                    descriptor=display / 'BaldurPanel/BaldurPanel.json')
     # GopShot.h, the frame capture layout, is the one of userland/gop-shot.
-    compile_driver('NativeGopDisplay', [display / 'NativeGopDisplay/NativeGopDisplay.cpp'],
+    compile_driver('NativeGopDisplay', [display / 'NativeGopDisplay' / n for n in (
+                       'NativeGopDisplay.cpp', 'NativeGopCompose.cpp', 'NativeGopExternalDp.cpp', 'NativeGopColorTiming.cpp')],
                    [INCLUDE, display, PROJECT / 'userland/gop-shot'], ['NATIVE_GOP_IOMFB_ABI=2'],
                    descriptor=display / 'gop/NativeGopDisplay.json')
 
@@ -250,8 +253,9 @@ def storage_driver(persistent=False):
         defines.append('NATIVE_UFS_DATA_WRITES=1')
     # The driver publishes no block device of its own (the system disk is NativeRamBlock's), so upstream's link
     # descriptor, with its IOBlockStorageDevice subclass check, does not describe it.
-    compile_driver('NativeUfs', [DRIVERS / 'soc/ufs/NativeUfs.cpp'], includes, defines,
-                   descriptor=DRIVERS / 'soc/ufs/NativeUfs.json',
+    ufs = DRIVERS / 'soc/ufs'
+    compile_driver('NativeUfs', [ufs / n for n in ('NativeUfs.cpp', 'NativeUfsSmmu.cpp', 'NativeUfsStore.cpp', 'NativeUfsDiagSlot.cpp')],
+                   includes, defines, descriptor=ufs / 'NativeUfs.json',
                    destination=Path('/build/persistent-kexts') if persistent else OUTPUT)
 
 
@@ -260,7 +264,9 @@ def usb_host():
     host = DRIVERS / 'soc/usb/host'
     power = DRIVERS / 'soc/power'
     run(sys.executable, host / 'board-header.py', board, INCLUDE / 'BaldurUsbHostBoard.h')
-    compile_driver('Sm8750UsbHost', [host / 'Sm8750UsbHost/Sm8750UsbHost.cpp'],
+    compile_driver('Sm8750UsbHost',
+                   [host / 'Sm8750UsbHost' / n for n in ('Sm8750UsbHost.cpp', 'UsbHostPhy.cpp', 'UsbHostNub.cpp',
+                                                         'UsbHostSession.cpp', 'UsbHostRole.cpp')],
                    [host / 'Sm8750UsbHost', DRIVERS / 'soc/usb/Sm8750Dwc3', power / 'Sm8750Power', INCLUDE],
                    descriptor=host / 'Sm8750UsbHost.json')
     abi = host / 'tooling/k27/xhci-abi.py'
@@ -343,7 +349,8 @@ def bluetooth_driver():
     board_header = work / 'BaldurWifiBoard.h'
     run(sys.executable, DRIVERS / 'soc/wifi/board-header.py', PROJECT / 'boards/baldur/board.toml', board_header)
     includes = [work, bt, DRIVERS / 'soc/power/Sm8750Power', INCLUDE]
-    sources = [bt / 'Sm8750Bluetooth.cpp', bt / 'BtFirmware.c', bt / 'QbtTty.c',
+    sources = [bt / 'Sm8750Bluetooth.cpp', bt / 'Sm8750BluetoothHw.cpp', bt / 'Sm8750BluetoothReport.cpp',
+               bt / 'BtFirmware.c', bt / 'QbtTty.c',
                DRIVERS / 'common/fat/FatVolume.c']
     compile_driver('Sm8750Bluetooth', sources, includes, ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
                    descriptor=bt / 'Sm8750Bluetooth.json')
@@ -354,7 +361,7 @@ def video_driver():
     stage_common_headers()
     run(sys.executable, video / 'video-pin.py', PROJECT / 'boards/baldur/board.toml',
         PROJECT / 'pins/vendor-firmware.lock.toml', INCLUDE / 'BaldurVideoBoard.h')
-    sources = [video / name for name in ('Sm8750Video.cpp',
+    sources = [video / name for name in ('Sm8750Video.cpp', 'Sm8750VideoSurvey.cpp', 'Sm8750VideoNative.cpp',
                'vt/Sm8750VideoVTParavirt.cpp', 'vt/Sm8750VideoVTHost.cpp',
                'vt/Sm8750VideoVTEncHost.cpp')]
     sources += [DRIVERS / 'common/mdt/QcomMdt.c', DRIVERS / 'common/scm/Sm8750Scm.c']
@@ -402,7 +409,7 @@ def thermal_driver():
     thermal = DRIVERS / 'soc/thermal'
     stage_common_headers()
     run(sys.executable, thermal / 'board-header.py', PROJECT / 'boards/baldur/board.toml', INCLUDE / 'BaldurThermalConnectors.h')
-    compile_driver('Sm8750Thermal', [thermal / 'Sm8750Thermal.cpp'], [INCLUDE, DRIVERS / 'common/hid'],
+    compile_driver('Sm8750Thermal', [thermal / n for n in ('Sm8750Thermal.cpp', 'Sm8750ThermalAdc.cpp', 'Sm8750ThermalPoll.cpp')], [INCLUDE, DRIVERS / 'common/hid'],
                    ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=thermal / 'Sm8750Thermal.json')
 
 

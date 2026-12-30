@@ -244,12 +244,10 @@ def main() -> None:
             + ("panic_on_crash_disabled=1 " if args.panic_on_crash_disabled else "")
             + "native-gop-display-status=1 native-gop-display-builtin=1 native-gop-display-copy=3 native-gop-display-hz=165"
             + (
-                " project-image=1 gpuprobe=0xf7 gpu-submit-uche=0 iceagx_client=1 baldur-touch=1"
+                " project-image=1 gpuprobe=0xf7 iceagx_client=1 baldur-touch=1"
                 " baldur-adsp=1 baldur-battery=1 sm8750-sensors=4 sm8750-sensors-axes=a-x+y+z sm8750-rotate=3"
                 " baldur-buttons=2 baldur-backlight=2"
-                " baldur-wifi=1 sm8750-wifi=8 sm8750-wifi-blind=1 sm8750-wifi-l8status=0"
-                " sm8750-wifi-iova=1 sm8750-wifi-apple80211=1 sm8750-wifi-native-boot=1"
-                " sm8750-wifi-phy=3 sm8750-wifi-sheng=0x7b sm8750-wifi-shadow=1 sm8750-wifi-rddm=0"
+                " baldur-wifi=1 sm8750-wifi=8 sm8750-wifi-l8status=0 sm8750-wifi-native-boot=1"
                 " baldur-bt=1 sm8750-bt=1"
                 " sm8750-rtc=1 baldur-thermal=1 baldur-cpufreq=1"
                 f" baldur-cpuidle={cpuidle_level} baldur-s2idle=1 baldur-s2idle-state=1 baldur-buttons-sleep={buttons_sleep_val} sm8750-wifi-sleepoff={wifi_sleepoff_val}"
@@ -278,9 +276,7 @@ def main() -> None:
                 ) if name in with_set)
                 + (f" native-ufs-ahit={args.ufs_ahit}" if args.ufs_ahit > 0 else "")
                 + ("" if "sdhc" in args.without else " baldur-sdhc=1")
-                + (" baldur-sdhc-ro=1" if "sdhc-write" in args.without else "") +
-                # The station dozes between beacons once idle (machdep.sm8750_wifi_ps switches it live).
-                " sm8750-wifi-ps=1"
+                + (" baldur-sdhc-ro=1" if "sdhc-write" in args.without else "")
                 + usb_mode_args
                 # The GMU takes the power off the GPU core between two frames, as Android's kernel lets it.
                 + ("" if "gpu-ifpc" in args.without else " gpu-ifpc=1")

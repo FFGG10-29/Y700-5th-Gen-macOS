@@ -22,8 +22,13 @@ WORK.mkdir(exist_ok=True)
 subprocess.run([sys.executable, BALDUR / 'board-header.py', PROJECT / 'boards/baldur/board.toml',
                 WORK / 'BaldurWifiBoard.h'], check=True)
 includes = [WORK, WIFI, BALDUR / 'include', driver['INCLUDE']]
-driver['compile_driver']('Sm8750Wifi', [WIFI / 'Sm8750Wifi.cpp', BALDUR / 'WifiFirmware.cpp', WIFI / 'WifiQrtr.c',
-                        WIFI / 'WifiProfileFile.c'], includes, descriptor=BALDUR / 'Sm8750Wifi.json')
+driver['compile_driver'](
+    'Sm8750Wifi',
+    [WIFI / 'Sm8750Wifi.cpp', WIFI / 'WifiCoreLog.cpp', WIFI / 'WifiHwPlatform.cpp', WIFI / 'WifiSmmuDiag.cpp',
+     BALDUR / 'WifiFirmware.cpp', WIFI / 'WifiQrtr.c', WIFI / 'WifiProfileFile.c'],
+    includes,
+    descriptor=BALDUR / 'Sm8750Wifi.json',
+)
 driver['compile_driver']('Sm8750WifiEthernet', [WIFI / 'Sm8750WifiEthernet.cpp'], includes,
                          descriptor=BALDUR / 'Sm8750WifiEthernet.json')
 
