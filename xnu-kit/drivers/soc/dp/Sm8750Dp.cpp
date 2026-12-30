@@ -390,6 +390,22 @@ class Sm8750Dp : public IOService {
     if (self) self->processPendingWork();
   }
 
+  void deliverNotice(const DisplaySubscription::Notice &notice)
+  {
+    if (!notice.callback) return;
+    subscription.deliver(notice);
+    IOLockLock(queueLock);
+    if (subscription.drained()) IOLockWakeup(queueLock, &subscription, false);
+    IOLockUnlock(queueLock);
+  }
+
+  void waitSubscriptionDrained()
+  {
+    IOLockLock(queueLock);
+    while (!subscription.drained()) IOLockSleep(queueLock, &subscription, THREAD_UNINT);
+    IOLockUnlock(queueLock);
+  }
+
   void notifyDisplayIfChanged(bool forceCatchup)
   {
     DisplaySubscription::Notice notice{};
@@ -401,7 +417,7 @@ class Sm8750Dp : public IOService {
     IOLockUnlock(queueLock);
     IOLockUnlock(workLock);
 
-    subscription.deliver(notice);
+    deliverNotice(notice);
   }
 
   void processPendingWork()
@@ -875,7 +891,7 @@ class Sm8750Dp : public IOService {
         }
         IOLockUnlock(workLock);
         if (!owns) return kIOReturnBadArgument;
-        while (!subscription.drained()) IOSleep(1);
+        waitSubscriptionDrained();
         IOLockLock(workLock);
         const bool ok = engine.unregisterDisplay(*reg, length);
         if (ok) publishState();
@@ -990,8 +1006,8 @@ class Sm8750Dp : public IOService {
       displayCatchupPending = false;
       IOLockUnlock(queueLock);
       IOLockUnlock(workLock);
-      subscription.deliver(stopNotice);
-      while (!subscription.drained()) IOSleep(1);
+      deliverNotice(stopNotice);
+      waitSubscriptionDrained();
       IOLockLock(workLock);
       engine.teardownHardware(true);
       IOLockUnlock(workLock);

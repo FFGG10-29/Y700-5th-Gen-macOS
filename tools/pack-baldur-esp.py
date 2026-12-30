@@ -104,6 +104,10 @@ def main() -> None:
                     help="Opt-in UFS auto-hibernate idle timer in ms (native-ufs-ahit=MS, 1..100000; 0 = off)")
     ap.add_argument("--charge-limit", type=int, default=80,
                     help="Bypass charge limit percentage (baldur-charge-limit=N, 55..100; 0 = off; default: 80)")
+    ap.add_argument("--vm-compressor", type=int, choices=(2, 4), default=4,
+                    help="XNU vm_compressor mode: 4 = RAM compression + encrypted swap (default), 2 = RAM compression only (no swap)")
+    ap.add_argument("--panic-on-crash-disabled", action="store_true",
+                    help="Append panic_on_crash_disabled=1 (dev/debug only; omitted by default for daily use)")
     ap.add_argument("--without", action="append", default=[], choices=("sdhc", "sdhc-write", "gpu-ifpc", "ext-dp"),
                     help="Leave out this boot argument, so it stays off (repeatable)")
     ap.add_argument("--trustcache", type=Path, default=None, help="Override trustcache path")
@@ -236,9 +240,9 @@ def main() -> None:
         "firmware-version": "DarwinBoot-baldur",
         "dram-type": "LPDDR5X",
         "baldur-boot-args": (
-            "vm_compressor=4 droidvm-timebase-hz=24000000 "
-            "panic_on_crash_disabled=1 "
-            "native-gop-display-status=1 native-gop-display-builtin=1 native-gop-display-copy=3 native-gop-display-hz=165"
+            f"vm_compressor={args.vm_compressor} droidvm-timebase-hz=24000000 "
+            + ("panic_on_crash_disabled=1 " if args.panic_on_crash_disabled else "")
+            + "native-gop-display-status=1 native-gop-display-builtin=1 native-gop-display-copy=3 native-gop-display-hz=165"
             + (
                 " project-image=1 gpuprobe=0xf7 gpu-submit-uche=0 iceagx_client=1 baldur-touch=1"
                 " baldur-adsp=1 baldur-battery=1 sm8750-sensors=4 sm8750-sensors-axes=a-x+y+z sm8750-rotate=3"

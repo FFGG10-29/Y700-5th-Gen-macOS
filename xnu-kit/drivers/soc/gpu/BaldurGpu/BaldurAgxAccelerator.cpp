@@ -6084,9 +6084,13 @@ bool Sm8750Gpu::start(IOService *provider)
 	static bool started = false;
 	if (started) return true;
 	started = true;
-	uint32_t gp = 0, soft = 0;
+	uint32_t gp = 0, soft = 0, rtnc = 1u;
 	PE_parse_boot_argn("gpuprobe", &gp, sizeof(gp));
 	PE_parse_boot_argn("baldur-soft-metal", &soft, sizeof(soft));
+	if (PE_parse_boot_argn("agx-rtnc", &rtnc, sizeof(rtnc))) {
+		opd2515_agx_set_rt_nc(rtnc);
+		IOLog("BaldurGpu: agx-rtnc=%u (from boot-arg)\n", opd2515_agx_get_rt_nc());
+	}
 	if (gp != 0) {
 		IOLog("BaldurGpu: starting SM8850 Adreno 840v2 hardware GPU driver (gpuprobe=0x%x)\n", gp);
 		opd2515_gpu_probe();
