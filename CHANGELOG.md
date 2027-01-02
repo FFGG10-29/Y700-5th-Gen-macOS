@@ -1,5 +1,299 @@
 # 更新日志 (Changelog)
 
+## [v0.3.7] - 2027-01-02
+
+> `v0.3.7` 修复 **息屏与过夜充电停滞、充电限制写入 `0 uA` 导致充电芯片锁死及 `s2idle` 唤醒状态漏刷新** 问题，同时为 `baldur-osk` **嵌入 `Info.plist`、预授用户级麦克风 TCC 权限并新增 TouchKeys 虚拟键盘设置面板**。全量 53 项宿主机 ASan/UBSan 单元测试、`baldur_standard_charge` 与 `check-repo.sh` 已通过，并已重编更新 12 / 16 / 24 GB 三版本 ESP 镜像。日常更新仅需通过 `baldur-arm-once.sh` 更新 `macos_esp`（启动异常重启即自动回退 Android）。
+
+### 息屏充电与休眠唤醒修复
+- **`BaldurPower` 与 `BaldurStandardCharge`（`xnu-kit/drivers/soc/power/BaldurPower.cpp`、`BaldurStandardCharge.h`、`tests/baldur_standard_charge.cpp`）**：
+  - 充电限制保持阶段将 `BATT_CHG_CTRL_LIM` 目标值由 `0 uA` 调整为 `100 mA`（`kHoldFccUA = 100000`），避免 Lenovo TB-323FU（Kaanapali SoCCP）在 `0 uA` 下掉回 5 V 或锁死在「未充电」状态；若固件先前停留在 `FCC = 0 uA`，驱动自动恢复最大充电电流。
+  - 接入外接电源且处于充电状态时，驱动持有 CPU 电源唤醒断言（IORegistry 属性 `ChargingKeepAwake`），阻止 `s2idle` 中断过夜充电；电池充满、达到充电上限、开启输入挂起或拔出电源后立即释放。
+  - 在 `shutdownCallback` 中监听 `kIOMessageSystemHasPoweredOn`，每次 `s2idle` 唤醒均主动刷新 battmgr / UCSI 状态并解除被隔离的合约，避免因 `sm8750_pm` 回拨 `mach_absolute_time` 而漏检唤醒。
+- **`baldur-osk` 息屏自动休眠仲裁（`tools/baldur-osk/BaldurOskCore.h`、`baldur-osk.m`、`tests/baldur_osk_core_test.c`）**：
+  - 新增 `baldur_screen_off_sleep_action` 仲裁逻辑与 `baldurIsExternalPowerConnected` 检测；接入外接电源时不再强制调用 `IOPMSleepSystem` 进入 `s2idle`。
+  - 息屏期间拔出外接电源时，重置完整的空闲等待时间后再尝试休眠；亮屏时同步清除休眠阻塞标记。
+- **`baldur-power-policy` 息屏温控恢复（`tools/baldur-power-policy/src/power_policy.h`、`baldur_power_daemon.m`、`tests/test_power_policy.cpp`）**：
+  - 息屏轮询循环新增 `baldurPowerShouldReleaseHotInputSuspendOnSleep` 检查；机身温度回落至恢复阈值、拔出外接电源或关闭高温停充阈值时及时解除 `baldur-input-suspend`，避免息屏后充电长期停留在挂起状态。
+
+### 虚拟键盘设置面板与麦克风 TCC 预授权
+- **TouchKeys 设置面板（`tools/baldur-osk/BaldurOskSettings.h`、`BaldurControlCenter.h`、`baldur-osk.m`、`touchkeys/BaldurKeys.h`、`BaldurKeys.m`）**：
+  - 新增按需加载的 Liquid Glass 虚拟键盘与离线语音设置面板（关闭即销毁），可从下拉控制中心虚拟键盘行右侧按钮或键盘长按菜单打开。
+  - 支持配置布局（26 键 / 九宫格 / English）、悬浮或底部停靠模式、缩放比例、自动弹出、外接键盘自动隐藏、语音开关、SenseVoice 模型安装/卸载状态及麦克风权限授权。
+- **内置 `Info.plist` 与用户级麦克风 TCC 预授权（`tools/baldur-osk/Info.plist`、`baldur-voice-model.sh`、`tools/build-baldur-project.py`、`.github/workflows/build-baldur.yml`、`tools/check-repo.sh`）**：
+  - 编译 `baldur-osk` 时将 `Info.plist`（`CFBundleIdentifier = org.baldur.osk`、`NSMicrophoneUsageDescription`）嵌入 `__TEXT,__info_plist` 并绑定签名，纳入 `check-repo.sh` 静态校验。
+  - `firstboot.sh`、`power-helper.sh` 与 `baldur-voice-model grant-mic` 同步为 `org.baldur.osk` 与二进制路径预授 `kTCCServiceAccessibility`、`kTCCServicePostEvent` 及 macOS 27.3 `ProtectedSystem` 用户级 `kTCCServiceMicrophone` 权限。
+
+### 镜像与验证
+- 重编并签名 `kernelcollection.bin` 与 `baldur-osk`，刷新 `baldur.trustcache` 与 Project APFS，重新打包 `12 / 16 / 24 GB` 三版本 `baldur-macos-esp-*.img.gz` 并更新 `SHA256SUMS.txt`。
+
+## [v0.3.6] - 2027-01-01
+
+> `v0.3.6` 内置 **手写笔完整桥接服务（`baldur-pen-bridge` + `baldur-pen` CLI）**，开箱支持 **开机/唤醒自动开启 NT36536 主动笔扫描、4096 级压感与双轴倾角、四向旋屏差值对齐（不破坏 `BaldurAudio` 左右声道自动切换）、外接 DP 多屏内置屏锁定及 Lenovo Tab Pen Plus 蓝牙侧键三手势**，无需手动安装或弹窗授权。日常更新仅需通过 `baldur-arm-once.sh` 更新 `macos_esp`（启动异常重启即自动回退 Android）。
+
+### 手写笔压感、倾角、旋屏与蓝牙侧键支持
+- **新增 `baldur-pen-bridge` 守护服务（`tools/baldur-pen/`）**：
+  - 通过 `IOHIDDeviceOpen(Seize)` 读取 `BaldurStylusHID` 原始 10 字节报告，以原生 `CGEvent` `kCGEventTabletProximity` / `kCGEventMouseSubtypeTabletPoint` 注入 **4096 级压感与双轴倾角**（无边记、Photoshop、Krita、Preview 均生效）；
+  - **四向旋屏差值映射与多屏安全**：在落笔时读取内核 `baldur-touch-rotation` 并仅补齐与 `CGDisplayRotation` 的差值角度（`delta = (display - kernel) mod 360`），彻底避免双重旋转同时保留 `sm8750-rotated` 与 `BaldurAudio` 扬声器自动声道互换；通过 `CGDisplayIsBuiltin()` 锁定平板内置屏坐标，外接 DP 主屏时笔尖仍精准落在平板上；
+  - **Lenovo Tab Pen Plus（`0x17ef:0x617f`）蓝牙侧键三手势**：支持单击右键（`right_click`）、双击撤销（`cmd_z`）、长按重做（`cmd_shift_z`，可改为 `eraser_toggle` / `middle_click` / `none`），断线与休眠后自动重连；默认配置位于 `/etc/baldur-pen.conf`（支持热加载及 `auto_enable_pen = 1/0` 开关）。
+- **打包、TCC 预授权与单测（`tools/build-baldur-project.py`、`tools/run-baldur-host-tests.sh`、`.github/workflows/build-baldur.yml`、`docs/BUILD_FROM_SOURCE.md`）**：
+  - 内置 `/opt/baldur/libexec/baldur-pen-bridge`、`/opt/baldur/bin/baldur-pen`（软链 `/usr/local/bin/baldur-pen`）、`/System/Library/LaunchDaemons/org.baldur.pen-bridge.plist` 与默认 `/etc/baldur-pen.conf`（不覆盖已有用户配置）；`firstboot.sh` 自动为 `baldur-pen-bridge` 预授 `kTCCServicePostEvent`、`kTCCServiceListenEvent`、`kTCCServiceAccessibility` 并拉起服务；
+  - 补充 `pen_bridge_host.c` ASan/UBSan 宿主机单元测试，更新 `baldur.trustcache`（13 Mach-Os）并重打 12 / 16 / 24 GB 三版本 ESP 镜像。
+
+## [v0.3.5] - 2027-01-01
+
+> `v0.3.5` 将 `baldur-osk` 内置虚拟键盘引擎全面升级为 **`liouly/TouchKeys`（指间键盘）**，开箱支持 **九宫格拼音、26 键悬浮/停靠全键盘、English 布局、`libmecabra` 原生拼音候选、`BaldurHaptics` 震动反馈与内置 `sherpa-onnx` 离线语音引擎**（语音模型按需通过 `/opt/baldur/bin/baldur-voice-model install` 下载，ESP 仅增约 6 MB 保持 48 MB 轻量），同时完整保留 **PIN / 手势触控锁屏、下拉控制中心、悬浮触控板、重启回安卓及零 TCC 锁屏 HID 输入**。日常更新仅需通过 `baldur-arm-once.sh` 更新 `macos_esp`（启动异常重启即自动回退 Android）。
+
+### 虚拟键盘引擎升级（TouchKeys）
+- **集成 `liouly/TouchKeys` 键盘引擎至 `baldur-osk`（`tools/baldur-osk/touchkeys/`、`baldur-osk.m`、`BaldurControlCenter.h`）**：
+  - 替换旧版 Liquid Glass 键面为 TouchKeys 的 **九宫格拼音**、**悬浮/底部停靠 26 键拼音** 与 **English** 布局，支持长按「中/英」切换布局与自动弹出、长按空格滑动光标、拖角缩放及 `BaldurHaptics` 触觉反馈；
+  - 完整保留 `baldur-osk` 既有的 **PIN / 手势触控锁屏**、**下拉控制中心**（停靠/悬浮、自动弹出与外接键盘自动隐藏双向同步）、**悬浮触控板** 与 **重启到安卓** 能力；
+  - LoginWindow（`uid=0`）、原生锁屏、安全密码框及无 `PostEvent` 权限时的 ASCII/功能键自动经 `BaldurHidKbd`（`0x1af4:0x4b42` 零 TCC 虚拟 HID 键盘）注入，原生锁屏解锁后自动调用 `baldurKeysRecreatePanel()` 重建桌面空间面板，防止滞留 SkyLight 锁屏空间。
+- **内置 `sherpa-onnx` 离线语音引擎与按需模型管理（`tools/baldur-osk/baldur-voice-model.sh`）**：
+  - 静态链接 `sherpa-onnx` v1.12.23（不打入 228 MB 模型以控制 ESP 体积在 ~48 MB），自动扫描 `~/Library/Application Support/org.baldur.osk/voice`、`/Library/Application Support/org.baldur.osk/voice` 及 `/Applications/TouchKeys.app/Contents/Resources`；
+  - 未安装模型时自动隐藏底部语音区并在长按菜单提供引导入口；新增 `/opt/baldur/bin/baldur-voice-model`（`install` / `status` / `uninstall`，SHA-256 校验 SenseVoice int8 模型），下载后重新打开键盘即自动激活「按住说 → 预览划选修改 → 一键填入」离线语音输入。
+- **TCC 预授权与构建链同步（`tools/build-baldur-project.py`、`.github/workflows/build-baldur.yml`、`docs/BUILD_FROM_SOURCE.md`、`baldur_osk_core_test.c`）**：
+  - `firstboot.sh` 为 `/opt/baldur/libexec/baldur-osk` 同步预授 `kTCCServiceAccessibility` 与 `kTCCServicePostEvent`，开箱即支持中文拼音与跨应用输入；
+  - 补充 TouchKeys 布局/语音区高度/旋转坐标 ASan+UBSan 单测，重编并签名 `baldur-osk`，同步刷新 `baldur.trustcache`（11 Mach-Os）与 12 / 16 / 24 GB 三版本 ESP 镜像。
+
+## [v0.3.4] - 2027-01-01
+
+> `v0.3.4` 彻底修复 **外接 DisplayPort `kPrepare` `why=smmu-walk-cfg` 无画面问题（#80）**，合入 **12 项社区与核心 PR**，涵盖 **NativeMetal 渲染修复（#77 / #81，重编签名 `NMAdrenoMetal.bundle`）**、**触控 PIN/手势锁屏息屏唤醒防失效（#92，重编 `baldur-osk`）**、**BaldurStatus HiDPI 刷新率切换修复（#93）**、**完整 ESP 沙盒视频解码插件与 TrustCache 打包修复（#79）**、**VideoVT / Wi-Fi 驱动稳定性修复（#84 / #85）**、**16 GB 默认 UEFI 防误重打包保护（#78）** 及 **诊断 / 基准 / 回归测试增强（#82 / #83 / #86 / #87）**。全量 52 项 ASan/UBSan 宿主机单元测试与 `check-repo.sh` 已通过；日常更新仅需通过 `baldur-arm-once.sh` 更新 `macos_esp`（启动异常重启即自动回退 Android）。
+
+### 外接 DisplayPort 修复（#80）
+- **修复 SM8850 apps-SMMU `CB_TCR2.PASize` 硬编码 40-bit 导致 `why=smmu-walk-cfg`（`BaldurDpSmmu.h`、`Sm8750Dp.cpp`、`dp_direct_smmu_host.cpp`）**：
+  - SM8850 `apps-smmu@0x15000000` 的 `IDR2.OAS = 1`（36-bit），`BaldurDpSmmu` 原先硬编码写入 `PASize = 2`（40-bit），导致 `BaldurDpMapping::readWalk()` 因 `output (2) > maximumOutput (1)` 拒绝 `kPrepare`；
+  - `BaldurDpSmmu::look()` 现读取并校验 `IDR2`（要求 S1TS、4 KiB 颗粒与 `OAS >= 1`），按 `IDR2.OAS` 动态生成并校验 `CB_TCR2`（SM8850 为 `0x38001`）与页表/表面物理地址上限，在 `BaldurDpDirect` 与拒绝日志中补充 `pa` / `idr2` / `tcr2` 诊断字段，并更新 `dp_direct_smmu_host.cpp` 实机 `IDR2 = 0x5211` 回归用例。
+
+### NativeMetal 渲染修复（#77 / #81）
+- **修复小型 slab 线性纹理遗漏记录实际硬件采样数（PR #77，`0022-record-slab-hardware-sample-count.patch`）**：移植 `UniXNU/NativeMetal#73`，解决 Adreno 840 降采样 MSAA 下 64 KiB 以内纹理与模板附件组合被误拒及原版 QQ 头像/列表异常。
+- **修复 BC1/BC3/BC7 末级 mip 整块 4×4 复制越界误判（PR #81，`0023-fix-bc-tail-mip-copy.patch`）**：对 2D 压缩纹理 `mip > 0` 单块（1×1/2×2 等）完整 4×4 块复制按逻辑尺寸校验，避免命令缓冲区失败引起背景与图像缺失。
+- 已使用两项补丁重编并 4 KiB 签名 `NMAdrenoMetal.bundle`（`sha256=00a37692...`，构建标记 `5f8612638cf6`，0 个残余 `x30` PAC 分支），同步更新 `baldur.trustcache`。
+
+### 触控锁屏与状态栏修复（#92 / #93）
+- **修复息屏唤醒时系统通知导致 PIN / 手势触控锁屏失效（PR #92，`tools/baldur-osk/`）**：系统发送 `screenIsLocked`/`screenIsUnlocked` 时不再误毁尚未通过验证的触控锁屏，唤醒后自动恢复原锁屏与焦点，再次息屏清零未完成输入并取消过期异步密码验证；已重编 `baldur-osk` 并更新 `baldur.trustcache`。
+- **修复 `BaldurStatus` HiDPI 下刷新率切换失效及菜单读数错误（PR #93，`tools/baldur-status/`）**：改用 `ObjC.castRefToObject($.kCGDisplayShowDuplicateLowResolutionModes)` 与 CoreGraphics getter 枚举模式，新增 `--check`、切换后回读校验与失败通知，移除假定 120 Hz 占位读数。
+
+### 驱动、打包与工具修复（#78 / #79 / #82 / #83 / #84 / #85 / #86 / #87）
+- **完整 ESP 沙盒视频解码插件与 TrustCache 打包修复（PR #79）**：构建完整 ESP 时自动编译 `utilities` 并将 `BaldurVideoService.bundle` 的 CDHash 写入 `baldur.trustcache`，修复 `xnu-kit/tools/build-support/darwin-ld` 可执行权限，`--xnu-output` 严格绑定本次构建产物。
+- **VideoVT 与 Wi-Fi 驱动修复（PR #84 / #85）**：
+  - `Sm8750VideoVTHost` 保证 copy fallback `Dbuf` 请求严格归属原帧并修复 `dfrm` 序号为 0 时的完成认领（#84）；
+  - `Sm8750Wifi` 仅在 WMI 提交成功后更新站点省电（PS）模式状态并正确重置 VDEV 省电状态（#85）。
+- **UEFI 重打包防混刷保护（PR #78）**：`tools/repack-baldur-boot.py` 拦截将默认 16 GB 文件名产物（`baldur-uefi-kernel.img` / `boot-baldur-uefi-v4.img`）误用于 `--ram-gb 12` 或 `24` 的重打包请求。
+- **诊断、基准与回归测试增强（PR #82 / #83 / #86 / #87）**：`baldur-doctor` 仅导出经类型校验的脱敏健康字段（#82）；`baldur-bench` 修正 Darwin 电池温度 10× 换算错误与 GPU 遥测采样校验（#83）；补充 VideoToolbox 真帧回调测试（#86）与 Thermal SCMI 突发降频相位扫描回归套件（#87）。
+
+## [v0.3.3] - 2027-01-01
+
+> `v0.3.3` 修复 **外接 DisplayPort `kPrepare` stage 1 失败（#80）**，补齐 **DP / USB-C Host / UCSI 重启与关机清理链路（关联 #91）**，同步 **PR #41 AirPlay 4:2:0 接收端默认设置**，默认开启除摄像头外全部已验证硬件与功耗特性（UFS 自动休眠、面板真休眠、DP 10-bit RGB / 音频、GPU MINBW、自动亮度、microSD 读写、音频空闲静默、双马达触觉与后置 RGB 灯环），并新增可选 **NT36536 双击亮屏（`--with touch-dt2w`）**。全量 52 项 ASan/UBSan 宿主机单元测试与 `check-repo.sh` 已通过；日常更新仅需通过 `baldur-arm-once.sh` 更新 `macos_esp`（启动异常重启即自动回退 Android）。
+
+### 外接 DisplayPort 与 USB-C 重启稳定性修复（#80 / #91）
+- **修复外接 DP `mode 0 format 0 failed at stage 1 (0xe00002d8, outcome 1)`（#80，`Sm8750Dp.cpp`、`BaldurDpEngine.h`、`BaldurDpMapping.h`、`dp_direct_smmu_host.cpp`）**：
+  - `BaldurKernelHal::readSmmuPte()` 对本驱动零拷贝 `directTable` 范围直接通过内核 VA 读取页表项（附 `dsb ld`），外部地址改用 `ml_phys_read_word_64()`，彻底解决 `IODeviceMemory::withRange()->map()` 在 XNU arm64 上映射托管 DRAM 页失败导致 Stage-1 SMMU 校验恒拒的问题；
+  - `prepareCandidate()` 尊重运行期 `machdep.baldur_dp_direct=0` 开关，并在 `setMode` 被拒时输出具体失败原因（`lastPrepareError()` / `proveDpMapping(..., &why)`），补充 `dp_direct_smmu_host.cpp` 回归测试。
+- **补齐关机与热重启 USB-C / DP / UCSI 清理路径（关联 #91，`Sm8750Dp.cpp`、`Sm8750UsbHost.cpp`、`BaldurPower.cpp`）**：
+  - `Sm8750Dp` 在 `kIOMessageSystemWillPowerOff` / `kIOMessageSystemWillRestart` 时执行 `forceDisconnect()`，关闭 DP/QMP PHY 并将底部口 FSA4480（`0x43`）SBU 开关恢复回 USB-only；
+  - `Sm8750UsbHost` 在关机/重启时静默释放 xHCI 并在 `kHaltRestartAction` 将 TLMM GPIO 30 HS mux 复位回底部口低电平；
+  - `BaldurPower` 新增关机/重启回调，停止轮询并下发 UCSI `SET_NOTIFICATION_ENABLE = 0`（`0x05`），对齐 Linux `ucsi_glink` shutdown 行为。
+
+### 默认启用已合入特性与 PR 链路补全（#8 / #17 / #41）
+- **同步 PR #41 AirPlay 4:2:0 默认配置（`tools/build-baldur-project.py`）**：在 `firstboot.sh` 幂等写入 `/Library/Preferences/com.apple.airplay receiverSupports444 = false`（不覆盖用户手动设置）。
+- **默认开启除摄像头外全部已验证特性（`tools/pack-baldur-esp.py`）**：
+  - 功耗与显示：`native-ufs-ahit=5`（#17 / PR #32，`--ufs-ahit 0` 可关）、`sm8750-dpu-panel=1`（#17 / PR #35，`--without panel-sleep` 可关）、`baldur-dp-rgb10=1`（#8 / PR #30，`--without dp-rgb10` 可关，自动回退 8-bit）、`baldur-dp-audio=1`（`--without dp-audio` 可关）、`gpu-minbw=1`（PR #37/#56，`--without gpu-minbw` 可关）；
+  - 外设与交互：`baldur-backlight-auto=1`（PR #48）、`baldur-sdhc-rw=1`（PR #49）、`baldur-audio-idle-quiesce=1`（PR #59）、`baldur-haptics=2`、`baldur-ring=2`（均支持 `--without <feature>` 单独关闭）；`baldur-camera=1` 仍保持默认关闭（`--with camera` 可选开启）。
+
+### 触控双击亮屏（可选）
+- **新增 NT36536 双击亮屏（DT2W）支持（`BaldurTouchDt2w.h`、`BaldurTouchWake.h`、`Nt36536.cpp`、`BaldurButtons.cpp`、`baldur-s2idle-touch-dt2w.patch`）**：支持息屏软静音双击及 S2idle 下经 SM8850 PDC pin 104（GIC INTID 647）与主机命令 `0x13` 手势包校验唤醒，附 32 次/休眠 IRQ 风暴保护及宿主单测（`dt2w_host.cpp`、`s2idle_pdc_host.cpp`），当前通过 `--with touch-dt2w` 可选开启。
+
+## [v0.3.2] - 2027-01-01
+
+> `v0.3.2` 修复 **触控解锁（PIN / 手势）电源键息屏唤醒双重锁屏** 问题，并新增 **SHNGDATA v2 零拷贝尾部扩容与 APFS 在线自动扩容**（支持大分区 `macos` 卷开箱自动用满容量）。全量 49 项 ASan/UBSan 宿主机单元测试与仓库静态检查已通过；日常更新仅需通过 `baldur-arm-once.sh` 更新 `macos_esp`（启动异常重启即自动回退 Android）。
+
+### 触控解锁与锁屏修复
+- **修复启用 PIN / 手势触控解锁后电源键息屏唤醒出现双重锁屏（`BaldurOskCore.h`、`BaldurLockScreen.h`、`baldur-osk.m`、`tools/build-baldur-project.py`）**：
+  - **自动联动关闭/恢复原生息屏锁屏**：当启用触控解锁且开启「亮屏 / 唤醒时自动锁屏」时，`baldur-osk` 检测 `sysadminctl -screenLock status` 并通过 `com.baldur.power-helper`（`baldur-osk --root-screenlock off`）经 PTY 喂给 `sysadminctl -screenLock off -password -`（不经 `argv` 暴露明文密码，校验 `/private/etc/kcpassword` 或默认凭据后立即清零缓冲区），彻底避免 `pmset displaysleepnow` / S2idle 触发 macOS 原生锁屏；关闭触控解锁时自动按原宽限期恢复（`screenlock-restore:<delay>`），并尊重用户原本手动设定的「从不」配置。
+  - **全路径单重锁屏仲裁与同步销毁**：为 `BaldurLockScreenController` 新增无动画同步销毁接口 `-dismissImmediately`；在原生锁屏接管（`com.apple.screenIsLocked`）或解锁（`com.apple.screenIsUnlocked`）时立即消解底层触控锁屏，并在 `screenTurnedOff` / `onSleepEvent` / `onWakeEvent` 引入单重锁屏仲裁，确保手动触发原生锁屏（`Ctrl+Cmd+Q`）或自定义密码未关闭原生锁屏场景下同样不出现二次锁屏。
+  - **自定义密码一键关闭入口**：若用户已修改系统密码且关闭自动登录，触控解锁设置面板会显示提示与「关闭系统锁屏」按钮，支持一次性验证系统密码直接关闭或跳转「系统设置 → 锁定屏幕」。
+  - 重编签名 `baldur-osk`（更新 `baldur.trustcache`）并新增 `baldur_osk_core_test.c` 解析/解码/仲裁单元测试。
+
+### 存储与自动扩容
+- **SHNGDATA v2 零拷贝尾部扩容与 APFS 在线自动扩容（`PersistOverlay.h`、`InnerGptGrow.h`、`NativeRamBlock.cpp`、`DirectDisk.h`、`DirectConcurrent.h`、`DirectUnmap.h`、`tools/build-baldur-project.py`）**：
+  - 新增 `SHNGDATA v2`（`SHNGEXT2`）分段位图布局，大容量的 `macos` 分区（如 200G / 512G / 700G，最高 1 TiB）可原地零拷贝自动扩容，同时默认 129 GiB 分区保持 v1 兼容；旧版 ESP 将安全拒绝 v2 防止误写。
+  - 新增崩溃安全的 `v1 -> v2` 升级与内层备份 GPT 尾部迁移（保留全部现有分区表与 APFS 边界），并支持跨边界 I/O 与 UNMAP 自动拆分（可通过 `baldur-auto-grow=0` 关闭）。
+  - 在 Project 叠加盘新增 `com.baldur.auto-expand` LaunchDaemon（`/opt/baldur/auto-expand.sh`），开机检测到 `>= 512 MiB` 尾部空闲空间时自动执行 `diskutil apfs resizeContainer` 在线扩容根 APFS 容器，并将诊断信息纳入 `baldur-diag.txt`。
+  - 补充 `persist_tail_grow.cpp` ASan/UBSan 宿主机单元测试并接入 `tools/run-baldur-host-tests.sh`。
+
+## [v0.3.1] - 2026-12-31
+
+> `v0.3.1` 针对 `v0.3.0` 实机反馈与离线诊断集中修复 **NativeMetal / QQ 渲染与稳定性**、**`BaldurPower` `BaldurPonLog` 读取竞态**、**USB-C UCSI 5 秒轮询 `dmesg` 刷屏** 及 **UFS / DPU 离线诊断可见性**，并包含已合入主线的 **24 GB（`24+1024`）UEFI / ESP / ADT 与 CI 支持**。日常更新仅需通过 `baldur-arm-once.sh` 更新 `macos_esp`（启动异常重启即自动回退 Android）。
+
+### NativeMetal / QQ 渲染与稳定性修复
+- **驱动内默认关闭 `NM_A840_D24S8`（`patches/nativemetal/0021-default-disable-a840-d24s8.patch`）**：
+  - 将 `NM_A840_D24S8` 改为默认关闭、仅显式设置 `NM_A840_D24S8=1` 时启用，对齐 Apple Silicon 行为，彻底避免 QQ / Electron / Chromium 沙盒 Helper 进程漏读 `launchctl setenv` 导致回退至不完整 D24S8 路径。
+- **撤回未验证或不兼容的编译器补丁并刷新补丁集**：
+  - 撤回未在 NativeMetal 实测验证的 TurnipMetal `ir3_spill.c` 溢出补丁（`patches/nativemetal/mesa/0026`）；
+  - 撤回与 `iceland >= 0212`（`W7 G28`）不兼容的 `patches/nativemetal/0009-no-binning-variant.patch` 与 `patches/nativemetal/mesa/0023-ir3-option-no-binning-variant.patch`；
+  - 刷新 `0006-windowserver-triple-buffering.patch` 与 `0015-wait-for-the-gpu-before-a-surface-is-read.patch` 确保全套补丁 `patch --fuzz=0` 零模糊应用，并更新 `patches/nativemetal/README.md`；
+  - 重编并签名 `NMAdrenoMetal.bundle`（构建标记 `5f8612638cf6`，更新 `baldur.trustcache`）。
+
+### 实机诊断 Bug 修复
+- **修复 `BaldurPower` `BaldurPonLog` 缺失与 SPMI 观测读竞态（`BaldurPower.cpp`、`BaldurPower.json`、`PonLog.h`）**：
+  - 修正只读 MMIO 映射 `RoWin::open()` 为 4 KiB 页对齐并加内存屏障；
+  - 接入共享 `sm8750_spmi_words` 总线锁与有界重试机制（声明依赖 `org.baldur.driver.Sm8750Gpu`），全程保持只读、零 PMIC 写入；
+  - 支持 1-bank / 2-bank PON 环形日志并补充各阶段失败诊断输出（`unavailable(...)` / `empty(...)`），补充 `pon_log.cpp` 单测覆盖。
+- **修复 `BaldurPower` / `Sm8750UsbHost` 5 秒轮询 UCSI `fresh 0 <-> 1` 瞬时抖动刷屏（`UsbcObservation.h`、`BaldurPower.cpp`、`Sm8750UsbHost.cpp`）**：
+  - 引入稳定观测接口 `sm8750_usbc_observe_settled()` / `sm8750_usbc_observe_other_settled()`，避免常规轮询 `notify_pending` 期间短暂清零快照触发无效唤醒；
+  - 在 `Sm8750UsbHost` 抑制无实质状态变化的瞬时日志抖动（解决每 5 秒 24–48 行刷屏冲毁开机 `dmesg` 的问题），保留真实拔插/链路/角色/超时事件实时上报并补充 `host_session.cpp` 单测。
+
+### UFS & 离线诊断可见性
+- **`NativeUfs` 持久化 IOReg 一致性属性（`xnu-kit/drivers/soc/ufs/NativeUfs.cpp`）**：
+  - 导出 `baldur-ufs-coherent`、`baldur-ufs-coherent-probe` 与 `baldur-ufs-smmu` 属性，并在 S2idle 唤醒恢复 SMMU 上下文后同步刷新，便于实机离线核查硬件一致性 DMA 状态。
+- **`firstboot.sh` 离线诊断转储补全（`tools/build-baldur-project.py`）**：
+  - 在 `dump_diag()` 新增 `NativeUfs` 与 `Sm8750Dpu` IOReg 转储，替换过时的 `BaldurMetalGL.bundle` 路径为 `NMAdrenoMetal.bundle` 并移除已废弃路径检查。
+
+### 硬件 SKU 适配
+- 包含主线新增的 **24 GB RAM（`24+1024`）TB-323FU** UEFI、ESP、ADT、1 TB 分区及 CI 校验支持。
+
+## [v0.3.0] - 2026-12-31
+
+> `v0.3.0` 为功能与架构全面跃迁版本：新增 **NativeMetal Linux 可复现构建与 4 项 Adreno 840 Mesa IR3 编译器优化**、**沙盒应用硬件视频解码（`baldur-video-plugin-view.patch` + `BaldurVideoService.bundle`）**、**UFS 4.1 Stage-1 硬件一致性 DMA（含 6 轮双向运行时探测与回退）**、**DisplayPort 零拷贝直扫 / 行计数 VBlank 节拍 / 可选 DP 音频**、**TB-323FU 特色外设驱动（可选 `BaldurRing` / `BaldurHaptics`、AW88461 7 段 EQ、只读 PMK8850 `PonLog`）**，并完成全栈驱动安全加固与 **46 项 ASan/UBSan 宿主机单元测试** + `arm64e` PAC/符号静态校验体系落地。日常更新仍仅需通过 `baldur-arm-once.sh` 更新 `macos_esp`（启动异常重启即自动回退 Android）。
+
+### 图形与 NativeMetal 编译器优化
+- **NativeMetal 可复现 Linux 构建与补丁整合（`tools/build-nativemetal-linux.py`、`.github/workflows/build-nativemetal.yml`）**：
+  - 建立可在 Linux 容器中稳定复现的 NativeMetal / Turnip 编译流水线，整合社区 ReadWait、CoreImage、OpenGL、HDR 与 AIR 着色器兼容性补丁。
+- **4 项 Adreno 840 Mesa IR3 编译器优化（`patches/nativemetal/mesa/0024`–`0027`）**：
+  - `0024`: 跨 fetch 追踪纹理坐标使用，减少不必要寄存器拷贝；
+  - `0025`: 优化 IR3 `(sy)` 同步屏障调度（对齐上游 MR #47680）；
+  - `0026`: 延迟已溢出 live-in 值的重载并跟踪已溢出状态，降低寄存器压力；
+  - `0027`: 为独立 shuffle 操作共享单一迭代掩码，缩减着色器指令数。
+
+### 沙盒应用硬件视频解码与 Iris VPU 4.0 稳定化
+- **沙盒应用 VideoToolbox 硬件解码（`baldur-video-plugin-view.patch` + `BaldurVideoService.bundle`）**：
+  - 新增内核只读视图补丁 `xnu-kit/kernel/patches/xnu-12377.121.6/local/baldur-video-plugin-view.patch`（受 `baldur-video-plugin` boot-arg 控制，默认开启 `1`，置 `0` 可安全跳过），在 `project-image` 与传统 addon 路径下将 `/System/Library/Video/Plug-Ins` 暴露给 `VTDecoderXPCService`；
+  - 新增原生 `arm64e` `BaldurVideoService.bundle`（`VTRating=300 < 400`，不阻断非沙盒进程直连内核 `Sm8750VideoVTParavirt`），将 `avc1`、`hvc1`、`vp09`、`av01` 路由至 `paravirtualized:org.baldur.sm8750video.decoder.{avc,hevc,vp9,av1}`，并接入 `utilities.py`、`desktop.py` 与 `tools/build-baldur-project.py`。
+- **视频卡死隔离、VPU 4.0 编码器与并发修复**：
+  - 保留并加固视频解码卡死隔离（`kErrStalled = -26`），对齐 SM8850 `AXI1->AXI0->MVS0C->MVS0` 400 us 复位与逆序释放；
+  - 新增 `VideoLoad.h`（SM8850 负载预算与时钟 OPP），修复 16 位会话 ID 回绕（`serial % 0xffffu + 1u`）、VPU 4.0 `numPipes > 2` BIN 缓冲区计算及 RAW/BITSTREAM 端口顺序；
+  - 加固 `Sm8750VideoVT*` 表面锁检查与 `kIOMapPrefault`，移除无锁全局诊断数组与 `secure()` 冗余休眠。
+
+### UFS 4.1 Stage-1 硬件一致性 DMA
+- **`NativeUfs` 硬件一致性 DMA 与双向运行时探测（`SmmuTakeover.h`、`RootCommands.h`、`RootPower.h`、`NativeUfs.cpp`）**：
+  - 结合 SM8850 `ufshc@1d84000` `dma-coherent`（SID `0x60`）启用 Stage-1 一致性映射（私有非零 ASID 分配、`nG|AF|SH=IS|AP=RW|WB` PTE、`CBAR=0x1f300`）；
+  - 启动时执行 6 轮零闪存写入的双向缓存一致性探测（3 轮验证 UFS 写穿透 CPU 脏缓存 + 3 轮验证 UFS 读命中 CPU 脏 UCD），全部通过且无 SMMU fault 后方免除每次 I/O 的软件缓存清理/失效并将 UTRL 升级为 Normal WB-IS；
+  - 增加 S2idle 唤醒 SMMU 上下文校验与自动恢复；探测失败、CBAR 被拒或传入 `native-ufs-coherent=0` 时自动无损回退至非一致性路径。
+
+### DisplayPort 零拷贝直扫、VBlank 节拍与可选 DP 音频
+- **零拷贝直扫与 S2idle 恢复（`BaldurDpSmmu.h`、`BaldurDpDirect.h`、`BaldurDpScanout.h`、`Sm8750Dp.cpp`）**：
+  - 为流 `0x800` 分配独立 SM8850 apps-SMMU bank（不动共享 bank 2，支持 4×64 MiB LRU 零拷贝窗口与黑色回退页），默认开启 `baldur-dp-direct=1`（`0` 回退 memcpy）；S2idle 唤醒及热插拔重连时自动重新校验/恢复 SMMU bank，故障即安全回退 memcpy。
+- **行计数 VBlank 节拍（`BaldurDpClock.h`）**：
+  - 基于硬件行计数器精确估算下一 VBlank 边界（`baldur-dp-clock=1`），消除外接显示器帧同步抖动。
+- **可选 DisplayPort 音频与共享 I2C 总线锁（`BaldurDpSound.h`、`BaldurAudioDp.{h,cpp}`、`BaldurAudio.cpp`、`BaldurSe5Bus.h`）**：
+  - 新增 CTA-861 EDID 音频能力解析、DP LINK 音频寄存器规划与独立 AudioReach 子图（Device `0x4010` / Stream `0x400B`、GPR 端口 `0x2003`、无 PRM 时钟争抢），默认关闭（`baldur-dp-audio=0`）确保零内存/零线程/零 DSP 开销，开启 `baldur-dp-audio=1` 后通过 `BaldurDpAudioOn/Off` 平台函数协同启停；
+  - 新增 `BaldurSe5Bus.h` 原子互斥锁，协调 `Sm8750Dp`（FSA4480）与 `BaldurRing`（AW22127）共享 QUP1 SE5 GPIO 52/53。
+
+### TB-323FU 特色外设与诊断增强
+- **可选后置环形灯驱动 `BaldurRing`（`xnu-kit/drivers/board/baldur/ring/`）**：
+  - 支持 Awinic AW22127（I2C `0x6a`），默认关闭，需 `baldur-ring=1..3` 显式启用；硬件电流上限严格钳制至 `<= 10 mA`，PMH0110 复位脚（PPID `0x392`）完整遵循 SPMI v8 `kMaxPeripherals=8192` 与 `owner==0` + 写通道 `TYPE/SUBTYPE` 只读回读校验门控。
+- **可选双线性马达驱动 `BaldurHaptics`（`xnu-kit/drivers/board/baldur/haptics/`）**：
+  - 支持双 AW86937（QUP1 SE6 `0x5a`/`0x5b`，复位 GPIO 216/215），默认关闭，需 `baldur-haptics=1..2` 显式启用；限定 `<= 8500 mV` 升压、`<= 0x80` 增益与 `<= 15 ms` 单次 RAM 波形，关机立即复位。
+- **AW88461 7 段双二阶扬声器 EQ 与只读上电日志**：
+  - 新增跨编译器 7 段双二阶滤波链（`SpeakerEffect.h`、`BaldurAudioFilter.h`）与零 GPL 依赖拟合脚本 `tools/fit-speaker-tuning.py`；
+  - 新增只读 PMK8850 SDAM `0x7400`/`0x7500` 上电/复位环形日志解码器（`PonLog.h`、`BaldurPower.cpp`），仅映射 observer 通道、零 PMIC 写入，并发布 `BaldurPonLog` 诊断属性。
+
+### 驱动与安全加固
+- **蓝牙与 Wi-Fi 安全修复**：
+  - `BaldurBtHciShim.h` 修复 MultiCore `04 39` `filter_dup` 参数位置、扫描出错时保持 `leScanActive` 状态、强制 `0x2001` 连接事件位并屏蔽 LE Connection Subrating（bit 37）；
+  - `sm8750-wifi-supplicant.c` 完成 WPA2/WPA3 KRACK 防护加固（已安装密钥跟踪、暂存 `pending_*` 握手状态、MIC 校验通过后才推进重放计数、组密钥先装后回、坏 MIC 静默丢弃与 IDLE 清零）。
+- **GPU / 显示 / 电源 / 策略 / 认证修复**：
+  - `BaldurGpuProbe.cpp` 对遥测与状态查询的 GX MMIO 读取增加 `IOLockTryLock(gSubmitLock)` 防 IFPC 并发访问；
+  - `DpuSlices.cpp` 恢复 5000 ms 默认冷投票超时并发布 `sm8750-dpu-power-down`；
+  - `BaldurPower.cpp` / `PowerSource.{h,cpp}` 修复 `!ready` 时释放 `keepAwake(false)` 及休眠/过期时重置低电储备状态；
+  - `Sm8750Policy.cpp` 在 `requestUserActive` 前先调用 `IOPMrootDomain::reportUserInput()`；
+  - `BaldurBacklight` 修正 `EDRPotentialHeadroom = 1 << 16`；
+  - `KeyStoreStandIn.cpp` 支持无密码解锁与 salt 缓存。
+
+### 工程规范化与 CI / ABI 验证加固
+- 新增 `Makefile` 与统一验证入口 `tools/check-repo.sh`（板级契约、UEFI 内存映射、Python AST 未使用导入检查、shell 语法/shellcheck、Markdown 相对链接、历史代号守卫、宿主 C 严格编译与全套单元测试）；
+- 新增 `tools/check-pac.py`（检查 `arm64e` Mach-O 中未带类型多样性的 PAC 函数指针）与 `tools/check-undef.py`（检查未定义与重复强符号）；
+- 修复 `baldur-status` 休眠跳过与 `eval` 风险并新增 `tools/tests/test_baldur_status.sh`，补齐 `.editorconfig`、`.gitattributes` 与 SPDX 头；
+- `tools/run-baldur-host-tests.sh` 扩展至 **46 项** ASan + UBSan + `-Werror` 宿主机单元测试并全部纳入 CI。
+
+## [v0.2.30] - 2026-12-31
+
+> 合入社区 PR #62–#73、#75、#76，新增 **12 GB / 16 GB 完整 ESP 默认内置中英双语启动菜单（`BaldurBootGui.efi`）**、**QQ 软件 ANGLE（SwiftShader）兼容启动器**、**预览（Preview.app）CoreImage Metal 垫片**、**触屏点按菜单修复**、**AppleSMC 只读温度桥接**与**全栈驱动安全/性能加固**，并修复 **KernelSU 旧版 HIDL `bootctl` 导致 Android 16 纯 AIDL 机型切槽拒写**的问题。**无需重刷 `boot_b` UEFI，仅需更新 `macos_esp`**；启动异常重启即自动回退 Android。
+
+### 重点更新
+- **12 GB / 16 GB 完整 ESP 默认内置中英双语图形启动菜单（PR #73 / #75，感谢 `@q980516-cmd`、`@peiban666`）**：
+  - 完整镜像默认内置 `BaldurButtonsDxe.efi` + `BaldurBootGui.efi`（支持 13-bit SPMI v8 PPID 与 Bus0 范围校验）+ `menu_assets.rgb` + `baldur_pref.cfg`（`TB323FU-SDAM2-v1`）与 `baldur-menu=1`，UniXNU 设为零等待单入口避免重复选择；首次进入菜单默认选中 Android，8 秒内按音量键选 macOS、短按电源键确认。
+- **macOS 应用兼容性与触屏体验增强（`tools/baldur-compat-fix.sh` / `tools/baldur-qq-compat.sh`）**：
+  - **QQ 渲染兼容启动器（`/opt/baldur/bin/baldur-qq`）**：以 Chromium/Electron 软件 ANGLE（SwiftShader）参数启动 `/Applications/QQ.app`，解决 QQ 聊天列表/文字/气泡花屏与局部残缺，不破坏 QQ 签名也不影响其余应用 Metal 加速；检测到已安装 QQ 时开机自动在 `~/Applications/` 生成 `QQ 兼容启动.app`（运行时复用本机 QQ 图标）。
+  - **预览（Preview.app）CoreImage Metal 垫片**：容器目录存在时自动在 `~/Library/Containers/com.apple.Preview/Data/` 建立 `CIKernelMetalLib.h` 软链与 `CIKernelMetalLibPrivate.h` 保护头文件。
+  - **触屏点按菜单修复**：默认配置 `NSMouseEmulationPostsMouseMoved = false`（并为连连控 `com.asklink.AskLink` 保留 `true`），改善手指点按弹出菜单响应；不覆盖用户已有自定义值，可通过 `/opt/baldur/bin/baldur-compat-fix --revert-touch` 一键回退。
+  - **`NMAdrenoMetal.cache/air-v3` 分片子目录权限**：启动时对已有分片子目录一并应用 `1777`，避免 `_windowserver` 与用户态应用缓存权限冲突。
+- **修复 KernelSU 旧版 `bootctl` 在 Android 16 纯 AIDL ROM 上拒写 ESP（PR #76，感谢 `@1997shp`）**：
+  - `baldur-arm-once.sh` 在 `bootctl get-active-boot-slot` 返回非零（如 KernelSU 注入的旧版 HIDL v1.0 `/data/adb/ksu/bin/bootctl`）时自动回退至严格 AIDL `IBootControl` 查询；返回非法输出时仍严格拒写。
+
+### 合入社区 PR（#62–#73、#75–#76）
+- **PR #62** (`@q980516-cmd`): `BaldurGpu` IRQ GICD 预映射、`gStatLock` 与 Stage 4.4 UAF 修复、遥测 `WaiterScope` 与 DCVS 重同步。
+- **PR #63** (`@q980516-cmd`): SPMI v8 13-bit PPID 与 `bus0+bus1<=8192` 边界、`PmicAdc` XPU 写通道回读校验、`sm8750-thermal-profile` 与 `BaldurButtons` 硬件参数补全。
+- **PR #64** (`@q980516-cmd`): SDHC 唤醒死锁、蓝牙未开时钟 MMIO/停止 UAF、USBHost S2idle 卡死及 VideoVT/Audio/WiFi/Power 可靠性修复。
+- **PR #65** (`@q980516-cmd`): Touch `vkbdCtrl` UAF/静音竞态/休眠应答、Keyboard `waitForever`、Backlight `BaldurBacklightStep`、DPU NightShift 与 Panel/DP 生命周期修复。
+- **PR #66** (`@q980516-cmd`): 修复 `sm8750-wifi-supplicant` 与 `baldur-osk` 栈溢出、`clip-bridge` FD 竞态、移除 `dscl` 命令行密码暴露与 `sm8750-rotated` 熄屏唤醒（已重编全部用户态二进制并更新 `baldur.trustcache`）。
+- **PR #67** (`@q980516-cmd`): 完善 `board.toml`、RPMh 补丁、doctor/identity/ICC/repack/set-hz 及 30 项宿主机单元测试。
+- **PR #68 / #69** (`@eya46`): Status Trio 逐键回退 `AppleSmartBattery` 功耗读取，新增只读 `AppleSMC` 温度桥接接口（`BaldurSmcBridge`）。
+- **PR #70 / #71 / #72** (`@q980516-cmd`): `GopCompose` RGB10/混合向量化、`WifiCe`/`WifiDp` 批处理、`BaldurMetalGL` 16 MiB GLIR 工作线程复用（已补充 `callMu` 并发锁加固）、`firstboot.sh` 改为事件驱动 `WatchPaths` 与 `baldur-airdrop-coexist.sh` 零空闲 fork 优化（已修正 `ioreg` 布尔值匹配）。
+- **PR #73 / #75 / #76** (`@q980516-cmd` / `@peiban666` / `@1997shp`): 双语启动菜单 SPMI v8/initrd 加固、完整 ESP 默认内置双语菜单、KernelSU 旧版 `bootctl` 回退 AIDL。
+
+### 刷机说明（12 GB / 16 GB 双内存版本）
+- **仅需通过 Android Root 更新 `macos_esp`（`boot_b` UEFI 无需重刷）**，同时建议更新 Android 端 `baldur-arm-once.sh`：
+  - 16 GB 机型：`baldur-macos-esp-16gb.img.gz`（SHA-256 `72329f66ca5ceefbee70c4967b57083616e4bb4a428965c23678a3cfc2994686`）
+  - 12 GB 机型：`baldur-macos-esp-12gb.img.gz`（SHA-256 `b60b32605fe674cab07fce945304b5420a29a27ff09ece877a8ba8581868cfde`）
+
+## [v0.2.29] - 2026-12-31
+
+> **紧急热修复（取代 `v0.2.28`）**：修复 `v0.2.28` 进 macOS 后全黑屏、`NativeGopBeam` 缺失、刷新率跌回 60 Hz 与 `WindowServer` `mSubmitManifestFlex` `kIOReturnBusy` 回归。保留 `v0.2.28` 全部 PR #53–#61 及 Issue #27 修复；无需重刷 `boot_b` UEFI，启动异常重启即自动回退 Android。
+
+### 关键修复
+- **修复 `Sm8750Gpu` 注册后抢占 `NativeGopDisplay` 围栏查询导致的黑屏回归（`BaldurAgxAccelerator.cpp` / `NativeGopDisplay.cpp`）**：
+  - `v0.2.28`（PR #56）为暴露 `sm8750-gpu-ceiling` 在 `Sm8750Gpu::start()` 新增了 `registerService()`，但 `Sm8750Gpu::callPlatformFunction()` 漏掉了 `native-adreno-fences` 与 `sm8750-gpu-fence-wait`；
+  - `NativeGopDisplay::ensureGpu()` 优先匹配 `Sm8750Gpu`，导致每次 swap 查围栏均返回 `kIOReturnUnsupported`，每帧都被判为 `Verdict::Unfinished` 而从未执行 `compose()` / `planPace()`，引发全黑屏与 `NativeGopBeam` 缺失；
+  - 现抽取共享分发 `baldur_gpu_platform_function()` 让 `Sm8750Gpu` 与 `AGXAccelerator` 统一支持 `sm8750-gpu-ceiling`、`native-adreno-fences` 与 `sm8750-gpu-fence-wait`；
+  - 在 `NativeGopDisplay::ensureGpu()` 增加纵深防御：锁定候选 GPU 服务前先探测其是否支持围栏接口，否则自动回退至 `AGXAccelerator`；
+  - 在 `tools/check-board-contract.py` 增加静态契约校验，并在 `baldur-diag-flush.sh` 补充 `frames-selected/shown/copied/flipped/unfinished` 诊断输出。
+
+### 刷机说明（12 GB / 16 GB 双内存版本）
+- 仅需通过 Android Root 更新 `macos_esp`（`boot_b` UEFI 无需重刷）：
+  - 16 GB 机型：`baldur-macos-esp-16gb.img.gz`（SHA-256 `ca111cc9b9f20a91f0cec82ff55ea07bd172a79aa03833dd29d5a4699b00c61c`）
+  - 12 GB 机型：`baldur-macos-esp-12gb.img.gz`（SHA-256 `9e38a077e48a4fcd30bde9db77f254e90e9ddf0d3c2db509de286111d01f9c19`）
+
+## [v0.2.28] - 2026-12-31 (已由 v0.2.29 取代)
+
+> 合入社区 PR #53–#61，并针对实机反馈集中修复 **Issue #27 GPU 挂起恢复 `-6` 毒化导致 `WindowServer` 卡死/崩溃**、**QQ/抖音/Chromium 渲染异常（`NM_A840_D24S8=0`）**、**外接 DP/USB-C 休眠唤醒后 250 Hz 死循环过热** 与 **Codex Computer Use 无弹窗 TCC 授权工具**。无需重刷 `boot_b` UEFI；启动异常时重启即自动回退 Android。
+
+### 重点修复
+- **GPU 无缝挂起恢复，根治 `WindowServer` 永久 `-6` 卡死与 `QuartzCore` 空指针崩溃（Issue #27，`BaldurRecoveryGuard.h` / `BaldurGpuProbe.cpp` / `BaldurAgxAccelerator.cpp`）**：
+  - 恢复窗口期（~60 ms）内不再把共享状态页 `SharedStatLine` / `BaldurFencePage` 置为 `poisoned/lost` 或将 `global_retired` 清零；
+  - `opd2515_gpu_wait()`、`mBoAlloc`/`gpuAgxMapAttr`、`mSubmit`、`opd2515_gpu_space_create`、`mGetTimestamp` 在瞬态恢复期间统一在 `gRecoveryDoneEvent` 上短暂排队等待重置完成（`opd2515_gpu_wait` 会先退出 `WaiterScope` 保证零死锁），恢复成功后直接返回成功，不再向 `NMAdrenoMetal` 吐出 `kIOReturnNotReady` (`-6`) 毒化整个图形上下文或令 `newBuffer` 返回 `nil`；同时区分超时（`-2`）与真正掉线（`-1`），并将单次开机挂起恢复上限提升至 32 次。
+- **修复 QQ / 抖音 / Chromium / Electron 渲染异常与着色器缓存权限（`tools/build-baldur-project.py`）**：
+  - 内置 Aqua `LaunchAgent` (`org.baldur.nativemetal-env.plist`) 自动设置 `NM_A840_D24S8=0`，使 `NMAdrenoMetal` 对齐 Apple Silicon 关闭未完整实现的 `Depth24Stencil8` 路径，统一走 `Depth32Float_Stencil8`；
+  - 开机预建 `/private/var/tmp/NMAdrenoMetal.cache/air-v3`（`1777`），避免 `_windowserver` 与普通用户共享着色器缓存冲突。
+- **修复 `Sm8750UsbHost` 休眠唤醒后 250 Hz 死循环刷屏与 96.5°C 过热（`Sm8750UsbHost.cpp`）**：
+  - S2idle 休眠成功归还控制器后清除 `gLoan.latched` 锁定，并在 `gLoan.begin()` 拒绝时强制 `activeRs.defer(nowMs() + 2000)`，彻底消除插着 DP/USB-C 扩展坞唤醒后每 4 ms 刷屏 `usb-a2b domain fault` 拖垮 CPU 与外接 DP 的问题；同时为 `Sm8750Dp` 的 `BaldurDpDetail` 补全 `s6=0x%x q=%u` 细分诊断位。
+- **增强无弹窗 TCC 授权脚本支持 Codex Computer Use（`tools/baldur-tcc-statustrio/grant_tcc_no_reboot.sh`）**：
+  - 新增 `grant-computer-use` / `grant-screen` / `grant-service` 子命令，可绕过 `acm_fastsim=1` GUI 密码弹窗一次性直写 `kTCCServiceAccessibility`、`kTCCServiceScreenCapture`、`kTCCServiceListenEvent`、`kTCCServicePostEvent` 并刷新 `tccd`（例：`sudo ./grant_tcc_no_reboot.sh grant-computer-use com.openai.codex`）。
+
+### 合入社区 PR（#53–#61）
+- **PR #53** (`@eya46`): 修复 `WifiPhySeq.h` GCC `-Werror=sign-compare` 严格编译。
+- **PR #54** (`@eya46`): 修复 `baldur-osk` 控制中心展开时随 HiDPI/屏幕参数变化自动重新定位并调整高度（已重编 `baldur-osk` 并更新 `baldur.trustcache`）。
+- **PR #55** (`@eya46`): 切 B 槽前校验 B 槽早期固件、写 ESP 前确认回退 A 槽，并保护 KernelSU 菜单升级。
+- **PR #56** (`@fxxx23333`): 修复 `BaldurGpu` 空闲 `MINBW` HFI 乒乓、打通热控/LPM `sm8750-gpu-ceiling`、收紧低负载 CPU/GPU 输入提频并优化 `baldur-power-policy` AC 负载感知策略。
+- **PR #57** (`@fxxx23333`): `Sm8750Wifi` TX 池与输出队列翻倍（2048）、流量感知 `bgscan` 退避及 AWDL/PS 共存。
+- **PR #58** (`@fxxx23333`): `DiagnosticDataReadOnly` 动态修正 `hw.memsize` 与物理 DRAM 一致（12GB / 16GB / 24GB 通用）。
+- **PR #59** (`@fxxx23333`): `BaldurAudio` 可选空闲休眠（`baldur-audio-idle-quiesce=1`）与随屏幕旋转交换左右声道。
+- **PR #60** (`@fxxx23333`): USB 断线低唤醒退避 + 双 USB-C 兄弟口 UCSI / 侧口 GPIO 30 mux 策略。
+- **PR #61** (`@fxxx23333`): 可选 DPU SMMU 瞬态 fault 恢复、Panel 健康监测框架、方向/镜像规划器及 `shared-auth` 补丁。
+
+### 刷机说明（12 GB / 16 GB 双内存版本）
+- 仅需通过 Android Root 更新 `macos_esp`（`boot_b` UEFI 无需重刷）：16 GB 机型刷入 `baldur-macos-esp-16gb.img.gz`，12 GB 机型刷入 `baldur-macos-esp-12gb.img.gz`，严禁混刷。
+
 ## [v0.2.20] - 2026-12-29
 
 > 合入社区 PR #18（发布标准 `PerformanceStatistics` 恢复 GPU 占用率显示）、PR #15（修复 SM8850 Iris4 视频硬解断电复位导致黑屏死锁）与 PR #16（修复多进程并发硬解串帧与数组越界竞态）。已完成 arm64e 内核集合链接校验，无需重刷 `boot_b` UEFI；启动异常时重启即自动回退 Android。

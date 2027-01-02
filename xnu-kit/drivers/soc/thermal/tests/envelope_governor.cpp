@@ -47,6 +47,27 @@ scmi::Domain makeDomain(const uint32_t (&table)[16])
     return d;
 }
 
+scmi::Domain makeSm8850PerfDomain()
+{
+    scmi::Domain perf{};
+    perf.count = 28;
+    perf.canSet = true;
+    for (unsigned i = 0; i < perf.count; ++i) {
+        perf.levels[i].khz = (i == 27u) ? 3628800u : (384000u + i * 120000u);
+        perf.levels[i].key = i;
+    }
+    return perf;
+}
+
+constexpr uint64_t kIdleWindowUs = uint64_t(poll_policy::kBasePeriodMs) * 1000;
+
+void initScmiTiming(governor::SchedutilDomain &policy, const scmi::Domain &domain,
+                    const scmi::FastChannel &channel)
+{
+    policy.upRateLimitAbs = governor::upRateLimitUs(domain, channel.rateLimitUs);
+    policy.downRateLimitAbs = governor::downRateLimitUs(domain, channel.rateLimitUs);
+}
+
 // What baldur_gpu_levels_khz returns for this board's bin 2, and with the top at 342 MHz (no ACD).
 constexpr uint32_t kBin2[14] = {160000, 222000, 342000, 389000, 443000, 525000, 607000,
                                 660000, 734000, 832000, 900000, 967000, 1050000, 1100000};
@@ -477,19 +498,123 @@ void testUninterruptedQuantumRise()
     // The preceding candidate is stale by the time this writer owns the shared domain.
     ++now;
     CHECK(policy.commitFast(channel, domain, 3, clock) == 3);
-    now += policy.upRateLimitAbs;
+    const uint64_t completed = now;
+    now = completed + policy.upRateLimitAbs;
     CHECK(rise(requested) < 0);
     policy.maxLevel = 2;
     CHECK(rise(4) < 0);
 
     // Asymmetric down rate limit: lowering blocks until downRateLimitAbs elapses, while Clamp is immediate.
     CHECK(policy.commitFast(channel, domain, 2, clock) < 0);
-    now += policy.downRateLimitAbs - policy.upRateLimitAbs - 1;
+    now = completed + policy.downRateLimitAbs - 1;
     CHECK(policy.commitFast(channel, domain, 2, clock) < 0);
     ++now;
     CHECK(policy.commitFast(channel, domain, 2, clock) == 2 && reg == domain.levels[2].key);
     policy.maxLevel = 1;
     CHECK(policy.commitFast(channel, domain, 1, clock, governor::FastRequest::Clamp) == 1 && reg == domain.levels[1].key);
+}
+
+void testSm8850ScmiTiming()
+{
+    using governor::FastRequest;
+    struct TimingCase {
+        uint32_t fastChannelUs, domainUs, topOppUs;
+        uint32_t hardwareUs, upUs, downUs;
+    };
+    constexpr TimingCase cases[] = {
+        {0,    0,    0,  1500, 1500, 5000}, // absent timing data
+        {0,    1500, 0,  1500, 1500, 5000}, // same value, explicitly reported
+        {45,   6500, 30, 45,   500,  5000}, // SET FastChannel overrides a slower domain
+        {500,  1500, 30, 500,  500,  5000},
+        {0,    600,  30, 600,  600,  5000}, // domain overrides transition latency
+        {0,    0,    30, 45,   500,  5000}, // 1.5 times the top OPP latency
+        {0,    6500, 30, 6500, 6500, 6500},
+        {6500, 500,  30, 6500, 6500, 6500},
+    };
+    for (const auto &c : cases) {
+        auto domain = makeSm8850PerfDomain();
+        domain.rateLimitUs = c.domainUs;
+        domain.levels[domain.count - 1].latencyUs = c.topOppUs;
+        CHECK(governor::rateLimitUs(domain, c.fastChannelUs) == c.hardwareUs);
+        uint32_t reg = 0, doorbell = 0;
+        const scmi::FastChannel channel{&reg, &doorbell, 4, 1, 0, c.fastChannelUs};
+        auto unmapped = channel;
+        unmapped.chan = nullptr;
+        governor::SchedutilDomain policy;
+        policy.maxLevel = domain.count - 1;
+        initScmiTiming(policy, domain, channel);
+        CHECK(policy.upRateLimitAbs == c.upUs && policy.downRateLimitAbs == c.downUs);
+
+        // Measure residency from the completed register and doorbell write.
+        constexpr uint64_t writeUs = 10;
+        uint64_t start = 10000;
+        const auto clock = [&] { return start + (doorbell ? writeUs : 0); };
+        const auto checkCommit = [&](unsigned target, int expected, FastRequest request = FastRequest::Demand,
+                                     bool mapped = true) {
+            doorbell = 0;
+            const uint64_t lastUpdate = policy.lastUpdate;
+            const unsigned oldLevel = policy.nextLevel;
+            CHECK(policy.commitFast(mapped ? channel : unmapped, domain, target, clock, request) == expected);
+            CHECK(doorbell == (expected >= 0 ? 1u : 0u));
+            CHECK(policy.lastUpdate == (expected >= 0 ? start + writeUs : lastUpdate));
+            CHECK(policy.nextLevel == (expected >= 0 ? unsigned(expected) : oldLevel));
+            CHECK(reg == domain.levels[policy.nextLevel].key);
+        };
+        checkCommit(3, 3);
+        const uint64_t riseCompleted = start + writeUs;
+        start = riseCompleted + c.downUs - 1;
+        checkCommit(0, -1);
+        checkCommit(1, -1);
+        checkCommit(3, -1, FastRequest::SetUnknown);
+        checkCommit(0, -1, FastRequest::SetUnknown);
+        ++start;
+        checkCommit(1, -1, FastRequest::RiseOnly);
+        checkCommit(1, -1, FastRequest::Demand, false);
+        checkCommit(1, 1);
+
+        const uint64_t downCompleted = start + writeUs;
+        start = downCompleted + c.upUs - 1;
+        checkCommit(4, -1);
+        ++start;
+        checkCommit(4, 4);
+        const uint64_t nextRiseCompleted = start + writeUs;
+        start = nextRiseCompleted + 1;
+        policy.maxLevel = 2;
+        checkCommit(4, -1);
+        checkCommit(4, 2, FastRequest::Clamp);
+    }
+}
+
+void testSm8850StockIdleReturnTiming()
+{
+    using governor::FastRequest;
+    const auto domain = makeSm8850PerfDomain();
+    for (uint64_t idleUs : {uint64_t(500), kIdleWindowUs - 1, kIdleWindowUs}) {
+        for (FastRequest rise : {FastRequest::Demand, FastRequest::RiseOnly, FastRequest::SetUnknown, FastRequest::Clamp}) {
+            uint32_t reg = 0, doorbell = 0;
+            const scmi::FastChannel channel{&reg, &doorbell, 4, 1, 0, 500};
+            governor::SchedutilDomain policy;
+            policy.maxLevel = domain.count - 1;
+            initScmiTiming(policy, domain, channel);
+            uint64_t now = 10000;
+            const auto clock = [&] { return now; };
+            CHECK(policy.commitFast(channel, domain, 4, clock) == 4 && reg == 4 && doorbell == 1);
+            now += 5000;
+            CHECK(policy.commitFast(channel, domain, 0, clock) == 0 && reg == 0);
+            now += idleUs;
+            CHECK(policy.commitFast(channel, domain, 3, clock, rise) == 3 && reg == 3);
+            const uint64_t completed = now;
+            for (uint64_t elapsed : {500u, 2500u, 4999u}) {
+                doorbell = 0;
+                now = completed + elapsed;
+                CHECK(policy.commitFast(channel, domain, 0, clock) == -1);
+                CHECK(reg == 3 && doorbell == 0 && policy.nextLevel == 3 && policy.lastUpdate == completed);
+            }
+            now = completed + 5000;
+            CHECK(policy.commitFast(channel, domain, 0, clock) == 0);
+            CHECK(reg == 0 && doorbell == 1 && policy.nextLevel == 0 && policy.lastUpdate == now);
+        }
+    }
 }
 
 void testDelayedSecondDomainWrite()
@@ -583,9 +708,208 @@ void testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp()
         CHECK(tr.domainInteractiveFloorKhz(0x3FULL, t) == 0u);
         t += 3000ULL * kUs;
     }
+
+    // 3. Newly spawned thread (stamp == 0) starts at 25% util (kUtilOne / 4 -> ~31.25% max clock, not 62.5%).
+    governor::ThreadLoad fresh{};
+    tr.contextSwitch(2, t, nullptr, &fresh, minKhz, maxKhz, false);
+    CHECK(fresh.util == governor::kUtilOne / 4 && fresh.fiUtil == governor::kUtilOne / 4);
+    const uint32_t freshReq = tr.domainDemandKhz(1ULL << 2, t, minKhz, maxKhz);
+    CHECK(freshReq <= (maxKhz * 32u) / 100u);
 }
 
 #include "registered_callbacks.inc"
+
+void testSm8850RegisteredBurstRewake()
+{
+    using namespace registered_callbacks;
+    struct BurstCase {
+        uint32_t fastChannelUs, domainUs, burstUs, shortDownUs;
+        bool blockWrites, rewake;
+        bool intermediate = false;
+    };
+    constexpr BurstCase cases[] = {
+        {45, 0, 45, 45, false, false}, // the scheduler checks the 500 us up interval first
+        {45, 0, 500, 45, true, false},
+        {0, 0, 2500, 0, false, false}, // absent timing uses the stock down floor
+        {0, 1500, 2500, 0, false, false}, // a report at the fallback value keeps the stock down floor
+        {0, 1500, 2500, 1500, true, false}, // host fixture for explicitly reported short timing
+        {500, 0, 2500, 0, false, false, true},
+        {500, 0, 2500, 0, false, true},
+        {500, 0, 2500, 500, true, true},
+    };
+    for (const auto &c : cases) {
+        TestDomain hw;
+        auto &domain = schedState.domains[0];
+        domain = makeSm8850PerfDomain();
+        domain.rateLimitUs = c.domainUs;
+        const unsigned top = domain.count - 1;
+        const uint32_t minKhz = domain.levels[0].khz;
+        const uint32_t maxKhz = domain.levels[top].khz;
+        schedState.curKhz[0] = minKhz;
+        schedState.maxKhz[0] = maxKhz;
+        uint32_t doorbell = 0;
+        auto &channel = schedState.fcSet[0];
+        channel = {&hw.mmio, &doorbell, 4, 1, 0, c.fastChannelUs};
+        auto &policy = schedState.sched[0];
+        policy.maxLevel = top;
+        initScmiTiming(policy, domain, channel);
+
+        // Train UTIL_EST during a run at max OPP. The long idle lets instantaneous load decay.
+        constexpr uint64_t warm = 1000, warmBlock = warm + 8400, release = warmBlock + 501000;
+        governor::ThreadLoad load{};
+        tracker.contextSwitch(0, warm, nullptr, &load, maxKhz, maxKhz);
+        tracker.contextSwitch(0, warmBlock, &load, nullptr, maxKhz, maxKhz);
+        CHECK(load.fiEst > 0 && tracker.domainDemandKhz(1, release, minKhz, maxKhz) <= minKhz);
+        perfcontrol_thread_data worker{PERFCONTROL_CLASS_NONUI, &load};
+        clockNow = release;
+        installed.csw(CONTEXT_SWITCH, 0, release, 0, nullptr, &worker, nullptr, nullptr);
+        const auto checkState = [&](unsigned level, uint64_t completed, unsigned writes, unsigned cswWrites) {
+            CHECK(hw.mmio == domain.levels[level].key && policy.nextLevel == level);
+            CHECK(schedState.curKhz[0] == domain.levels[level].khz && policy.lastUpdate == completed);
+            CHECK(schedState.levelChanges[0] == writes && schedState.cswUpdates[0] == cswWrites);
+        };
+        constexpr unsigned active = 11;
+        CHECK(doorbell == 1 && tracker.cores[0].rqRunning);
+        checkState(active, release, 1, 1);
+
+        const uint64_t block = release + c.burstUs;
+        clockNow = block;
+        doorbell = 0;
+        // Change only this attempt in the host fixture. The registered callbacks are stock.
+        const uint64_t stockDownUs = policy.downRateLimitAbs;
+        if (c.shortDownUs) policy.downRateLimitAbs = c.shortDownUs;
+        governor::ThreadLoad replacementLoad{block, 0, 0, governor::kUtilOne / 8, 0};
+        perfcontrol_thread_data replacement{PERFCONTROL_CLASS_BACKGROUND, &replacementLoad};
+        installed.csw(CONTEXT_SWITCH, 0, block, 0, &worker, c.intermediate ? &replacement : nullptr, nullptr, nullptr);
+        CHECK(tracker.cores[0].rqRunning == c.intermediate && tracker.cores[0].rqStamp == block);
+        const unsigned blockTarget = scmi::slowestAtLeast(domain, tracker.domainDemandKhz(1, block, domain.levels[active].khz, maxKhz));
+        CHECK(c.intermediate ? blockTarget > 0 && blockTarget < active : blockTarget == 0);
+        CHECK(doorbell == unsigned(c.blockWrites));
+        if (c.blockWrites) checkState(0, block, 2, 2);
+        else checkState(active, release, 1, 1);
+
+        if (c.burstUs == 45) {
+            // The polling commit has no scheduler precheck and can use this interval.
+            FcGuard guard(schedState.fcLock[0]);
+            CHECK(policy.commitFast(channel, domain, 0, mach_absolute_time) == 0);
+            CHECK(doorbell == 1 && hw.mmio == domain.levels[0].key && policy.nextLevel == 0 && policy.lastUpdate == block);
+        }
+        policy.downRateLimitAbs = stockDownUs;
+
+        if (c.rewake) {
+            const uint64_t wake = block + 50;
+            clockNow = wake;
+            doorbell = 0;
+            installed.csw(CONTEXT_SWITCH, 0, wake, 0, nullptr, &worker, nullptr, nullptr);
+            CHECK(tracker.cores[0].rqRunning && tracker.cores[0].rqStamp == wake);
+            constexpr unsigned recovery = 8;
+            const unsigned target = scmi::slowestAtLeast(domain, tracker.domainDemandKhz(1, wake, schedState.curKhz[0], maxKhz));
+            CHECK(target == recovery && doorbell == 0);
+            if (!c.blockWrites) {
+                checkState(active, release, 1, 1);
+            } else {
+                checkState(0, block, 2, 2);
+                // The work is still running at its first quantum after staying at OPP 0.
+                clockNow = wake + 10000;
+                installed.state_update(QUANTUM_EXPIRY, 0, clockNow, 0, &worker, nullptr);
+                CHECK(doorbell == 1 && tracker.cores[0].rqStamp == wake);
+                checkState(recovery, clockNow, 3, 2);
+            }
+        }
+    }
+}
+
+void testSm8850RegisteredWakeAfterPollReturn()
+{
+    using namespace registered_callbacks;
+    struct WakeCase { bool returnToFloor; uint64_t delayUs; };
+    // Give each wake the same history, including the dormant worker's load estimate.
+    constexpr WakeCase cases[] = {{false, 50}, {true, 50}, {true, 499}, {true, 500}};
+    constexpr unsigned floor = 14, burst = 15, top = 27;
+    constexpr uint64_t release = 1000000, writeUs = 10;
+    for (const auto &c : cases) {
+        TestDomain hw;
+        auto &domain = schedState.domains[0];
+        domain = makeSm8850PerfDomain();
+        const uint32_t maxKhz = domain.levels[top].khz;
+        schedState.curKhz[0] = domain.levels[0].khz;
+        schedState.maxKhz[0] = maxKhz;
+        uint32_t doorbell = 0;
+        auto &channel = schedState.fcSet[0];
+        channel = {&hw.mmio, &doorbell, 4, 1, 0, 500};
+        const scmi::FastChannel readback{&hw.mmio};
+        auto &policy = schedState.sched[0];
+        policy.maxLevel = top;
+        initScmiTiming(policy, domain, channel);
+        CHECK(policy.upRateLimitAbs == 500 && policy.downRateLimitAbs == 5000);
+
+        governor::ThreadLoad burstLoad{}, highLoad{};
+        tracker.contextSwitch(0, 1000, nullptr, &burstLoad, maxKhz, maxKhz);
+        tracker.contextSwitch(0, 16000, &burstLoad, &highLoad, maxKhz, maxKhz);
+        tracker.contextSwitch(0, 144000, &highLoad, nullptr, maxKhz, maxKhz);
+        perfcontrol_thread_data burstWorker{PERFCONTROL_CLASS_NONUI, &burstLoad};
+        perfcontrol_thread_data highWorker{PERFCONTROL_CLASS_NONUI, &highLoad};
+        CHECK(highLoad.fiEst > burstLoad.fiEst && burstLoad.fiEst > 0);
+
+        const auto demand = [&](uint64_t now) {
+            return scmi::slowestAtLeast(domain, tracker.domainDemandKhz(
+                schedState.domainMask[0], now, schedState.curKhz[0], maxKhz));
+        };
+        const auto pollCommit = [&](unsigned level, uint64_t request) {
+            doorbell = 0;
+            const auto clock = [&] { return request + (doorbell ? writeUs : 0); };
+            FcGuard guard(schedState.fcLock[0]);
+            CHECK(policy.commitFast(channel, domain, level, clock) == int(level));
+            CHECK(doorbell == 1 && policy.lastUpdate == request + writeUs);
+            schedState.curKhz[0] = domain.levels[level].khz;
+            ++schedState.levelChanges[0];
+        };
+        const auto checkState = [&](unsigned level, uint64_t completed, unsigned writes, unsigned cswWrites) {
+            int applied = -1;
+            CHECK(scmi::fastLevelGet(readback, domain, applied) && applied == int(level));
+            CHECK(policy.nextLevel == level && policy.lastUpdate == completed);
+            CHECK(schedState.curKhz[0] == domain.levels[level].khz);
+            CHECK(schedState.levelChanges[0] == writes && schedState.cswUpdates[0] == cswWrites);
+        };
+
+        clockNow = release - 1000;
+        boostInputNow();
+        const uint64_t hidUntil = tracker.inputBoostUntilAbs;
+        CHECK(schedState.inputBoosts == 1 && demand(clockNow) == floor);
+        checkState(floor, clockNow, 1, 0);
+        tracker.contextSwitch(0, release, nullptr, &burstLoad, schedState.curKhz[0], maxKhz);
+        CHECK(demand(release) == burst);
+        pollCommit(burst, release);
+        constexpr uint64_t burstCompleted = release + writeUs;
+        clockNow = release + 2500;
+        doorbell = 0;
+        installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &burstWorker, nullptr, nullptr, nullptr);
+        CHECK(!tracker.cores[0].rqRunning && demand(clockNow) == floor && doorbell == 0);
+        checkState(burst, burstCompleted, 2, 0);
+
+        const uint64_t pollRequest = burstCompleted + policy.downRateLimitAbs;
+        CHECK(!policy.shouldUpdate(pollRequest - 1, false) && policy.shouldUpdate(pollRequest, false));
+        CHECK(demand(pollRequest) == floor);
+        if (c.returnToFloor) {
+            pollCommit(floor, pollRequest);
+            checkState(floor, pollRequest + writeUs, 3, 0);
+        }
+
+        const uint64_t pollCompleted = pollRequest + writeUs;
+        clockNow = pollCompleted + c.delayUs;
+        const bool rises = !c.returnToFloor || c.delayUs == 500;
+        CHECK(policy.shouldUpdate(clockNow, true) == rises);
+        doorbell = 0;
+        installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, nullptr, &highWorker, nullptr, nullptr);
+        CHECK(tracker.cores[0].rqRunning && tracker.cores[0].rqStamp == clockNow && demand(clockNow) == top);
+        CHECK(tracker.inputBoostFloorKhz(0, clockNow) == governor::kInputBoostFloorPerfKhz);
+        CHECK(tracker.inputBoostUntilAbs == hidUntil && schedState.inputBoosts == 1);
+        const unsigned writes = c.returnToFloor ? 3 : 2;
+        CHECK(doorbell == unsigned(rises));
+        if (rises) checkState(top, clockNow, writes + 1, 1);
+        else checkState(floor, pollCompleted, writes, 0);
+    }
+}
 
 void testSm8850TsensTableAndDecoder()
 {
@@ -637,7 +961,8 @@ void testSm8850ScmiSmallShmemAndFastChannelGuard()
     struct MockPdp {
         uint32_t shmem[scmi::sm8850::kShmemBytes / 4]{};
         uint64_t us = 0;
-        unsigned rings = 0;
+        unsigned rings = 0, levelSets = 0;
+        uint32_t lastSetDomain = 0, lastSetKey = 0;
         bool msgAttrFails = true;
         enum : unsigned { kLevels = 29 };
         MockPdp() { shmem[scmi::kChanStatus / 4] = scmi::kStatusFree; }
@@ -684,8 +1009,14 @@ void testSm8850ScmiSmallShmemAndFastChannelGuard()
                     e[2] = 30;
                     e[3] = (idx == kLevels - 1u) ? 4608000u : khz;
                     e[4] = idx;
+                    if (idx == 3u || idx == 4u) e[4] = 7u - idx;  // key differs from sorted OPP position
                 }
                 words = 2u + batch * 5u;
+            } else if (h.message == scmi::kLevelSet) {
+                CHECK(h.protocol == scmi::kProtocolPerf && m->shmem[scmi::kLength / 4] == 12u);
+                ++m->levelSets;
+                m->lastSetDomain = p0;
+                m->lastSetKey = p1;
             } else if (h.message == scmi::kMessageAttributes) {
                 out[0] = m->msgAttrFails ? uint32_t(-1) : 0u;
                 words = 1;
@@ -718,6 +1049,7 @@ void testSm8850ScmiSmallShmemAndFastChannelGuard()
     CHECK(scmi::describeDomain(ch, 0x40000u, 1u, dom) == 0);
     CHECK(dom.count == 29u && dom.canSet && dom.indexing);
     CHECK(dom.levels[0].khz == 883200u && dom.levels[28].khz == 4608000u);
+    CHECK(dom.rateLimitUs == 500u && dom.levels[28].latencyUs == 30u);
     CHECK(dom.levels[28].key == 28u && std::strcmp(dom.name, "prime-cluster") == 0);
 
     // Non-forced fastchannel fails when PROTOCOL_MESSAGE_ATTRIBUTES returns -1; forced SM8850 probe succeeds.
@@ -725,20 +1057,70 @@ void testSm8850ScmiSmallShmemAndFastChannelGuard()
     CHECK(scmi::describeFastChannel(ch, 1u, scmi::kLevelSet, 4u, true, false, fc) == -1);
     CHECK(scmi::describeFastChannel(ch, 1u, scmi::kLevelSet, 4u, true, true, fc) == 0);
     CHECK(fc.valid && fc.chanAddr == 0x1a980118ULL && fc.hasDoorbell && fc.dbAddr == 0x1a98011cULL && fc.dbWidth == 4u);
+    CHECK(fc.rateLimitUs == 500u);
     CHECK(!scmi::isForbiddenFastChannelWriteAddr(fc.chanAddr, fc.chanSize));
     CHECK(!scmi::isForbiddenFastChannelWriteAddr(fc.dbAddr, fc.dbWidth));
+
+    // A mixed setup disables scheduler writes. Polling can still use Perf's SET channel and Prime's mailbox.
+    using namespace registered_callbacks;
+    TestDomain hw;
+    schedState.fastSwitchReady = 0;
+    schedState.fcSet[1] = {};
+    schedState.domains[1] = dom;
+    schedState.coreDomain[6] = 1;
+    schedState.curKhz[1] = dom.levels[0].khz;
+    schedState.maxKhz[1] = dom.levels[dom.count - 1].khz;
+    auto &perf = schedState.domains[0];
+    perf = makeSm8850PerfDomain();
+    uint32_t doorbell = 0;
+    auto &channel = schedState.fcSet[0];
+    channel = {&hw.mmio, &doorbell, 4, 1, 0, 500};
+    auto &policy = schedState.sched[0];
+    initScmiTiming(policy, perf, channel);
+    policy.maxLevel = perf.count - 1;
+    const auto clock = [&] { return pdp.us; };
+    pdp.us = 10000;
+    CHECK(policy.commitFast(channel, perf, 27, clock) == 27 && doorbell == 1);
+    schedState.curKhz[0] = perf.levels[27].khz;
+    schedState.maxKhz[0] = perf.levels[27].khz;
+    const uint64_t completed = pdp.us;
+    pdp.us = completed + 499;
+    doorbell = 0;
+    CHECK(policy.commitFast(channel, perf, 3, clock) < 0);
+    governor::ThreadLoad load{};
+    perfcontrol_thread_data worker{PERFCONTROL_CLASS_NONUI, &load};
+    clockNow = pdp.us;
+    installed.csw(CONTEXT_SWITCH, 6, clockNow, 0, nullptr, &worker, nullptr, nullptr);
+    CHECK(tracker.cores[6].rqRunning && tracker.cores[6].rqStamp == clockNow);
+    CHECK(!schedState.fcSet[1].ready() && hw.mmio1 == 0 && !schedState.sched[1].lastUpdate);
+    const unsigned rings = pdp.rings;
+    CHECK(dom.levels[3].key == 4u && dom.levels[4].key == 3u);
+    CHECK(scmi::levelSet(ch, dom, 1, 3) == 0 && pdp.lastSetDomain == 1u && pdp.lastSetKey == 4u);
+    CHECK(scmi::levelSet(ch, dom, 1, 4) == 0 && pdp.lastSetDomain == 1u && pdp.lastSetKey == 3u);
+    CHECK(scmi::levelSet(ch, dom, 1, dom.count) == -2);
+    CHECK(pdp.rings == rings + 2 && pdp.levelSets == 2 && pdp.us == completed + 499);
+    CHECK(hw.mmio == perf.levels[27].key && doorbell == 0 && policy.lastUpdate == completed && policy.nextLevel == 27u);
+
+    // Global scheduler readiness stays off even after Perf becomes eligible to downshift.
+    pdp.us = completed + 5000;
+    clockNow = pdp.us;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, nullptr, nullptr, nullptr, nullptr);
+    const uint32_t demand = tracker.domainDemandKhz(1, clockNow, perf.levels[27].khz, perf.levels[27].khz);
+    CHECK(tracker.cores[0].rqStamp == clockNow && demand <= perf.levels[0].khz);
+    CHECK(hw.mmio == perf.levels[27].key && doorbell == 0 && policy.lastUpdate == completed && policy.nextLevel == 27u);
+    CHECK(schedState.cswUpdates[0] == 0 && schedState.levelChanges[0] == 0);
+    {
+        FcGuard guard(schedState.fcLock[0]);
+        CHECK(policy.commitFast(channel, perf, scmi::slowestAtLeast(perf, demand), clock) == 0);
+    }
+    CHECK(hw.mmio == perf.levels[0].key && doorbell == 1 && policy.lastUpdate == clockNow && policy.nextLevel == 0);
+    CHECK(pdp.rings == rings + 2 && pdp.levelSets == 2);
 }
 
 void testSm8850JunctionAndSkinEnvelope()
 {
-    // Construct realistic SM8850 28-OPP Perf (384..3628.8 MHz) and 29-OPP Prime (883.2..4608 MHz) domains.
-    scmi::Domain perf{}, prime{};
-    perf.count = 28;
-    perf.canSet = true;
-    for (unsigned i = 0; i < perf.count; ++i) {
-        perf.levels[i].khz = (i == 27u) ? 3628800u : (384000u + i * 120000u);
-        perf.levels[i].key = i;
-    }
+    // Construct a realistic SM8850 29-OPP Prime (883.2..4608 MHz) domain.
+    scmi::Domain prime{};
     prime.count = 29;
     prime.canSet = true;
     for (unsigned i = 0; i < prime.count; ++i) {
@@ -945,7 +1327,11 @@ int main()
     testGpuVoteFailures();
     testMultiThreadContinuityAndSubordinateInteractiveFloor();
     testUninterruptedQuantumRise();
+    testSm8850ScmiTiming();
+    testSm8850StockIdleReturnTiming();
     registered_callbacks::testRegisteredQuantum();
+    testSm8850RegisteredBurstRewake();
+    testSm8850RegisteredWakeAfterPollReturn();
     registered_callbacks::testUnregister(false);
     registered_callbacks::testUnregister(true);
     registered_callbacks::testUnregister(true, true);   // Secondary CPU with IPIs disabled

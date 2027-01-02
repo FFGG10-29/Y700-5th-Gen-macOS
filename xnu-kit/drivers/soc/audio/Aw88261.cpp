@@ -412,8 +412,24 @@ failed:
     finishBurst();
     restore(gBus.sda);
     restore(gBus.scl);
+    for (unsigned n = 0; n < BALDUR_AUDIO_AMP_COUNT; ++n) {
+        restore(gReset[n]);
+    }
     gIdentified = 0;
     return false;
+}
+
+void ampsQuiesce() {
+    if (gIdentified && gBus.sda.reg.map) {
+        ampsOff(nullptr);
+    }
+    finishBurst();
+    restore(gBus.sda);
+    restore(gBus.scl);
+    for (unsigned n = 0; n < BALDUR_AUDIO_AMP_COUNT; ++n) {
+        restore(gReset[n]);
+    }
+    gIdentified = 0;
 }
 
 int ampsOff(void *) {

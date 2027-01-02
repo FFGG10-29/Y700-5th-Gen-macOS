@@ -23,12 +23,10 @@ per tablet across ESP upgrades.
 from __future__ import annotations
 
 import argparse
-import os
 import secrets
 import struct
 import subprocess
 import sys
-import tempfile
 import zlib
 from pathlib import Path
 
@@ -158,7 +156,12 @@ fi
 ls -la "$MNT/EFI/DARWIN/IDENTITY.BIN"
 rm -f /data/local/tmp/IDENTITY.BIN
 """
-    subprocess.check_call(["adb", "shell", "su", "-c", remote_script])
+    subprocess.run(
+        ["adb", "shell", "-T", "su -c 'sh -s'"],
+        input=remote_script,
+        text=True,
+        check=True,
+    )
 
 
 def main() -> int:

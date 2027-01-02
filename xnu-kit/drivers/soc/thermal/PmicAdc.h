@@ -120,9 +120,10 @@ inline Arbiter readArbiter(const Io &io)
   a.version = io.rd(io.ctx, Win::core, 0);
   const uint32_t feat = io.rd(io.ctx, Win::core, 4);
   const uint32_t major = (a.version >> 28) & 0xfu;
-  if (major >= 8u) {
+  if (major == 8u) {
     a.count = feat & 0x1fffu;
-    a.v8 = a.count && a.count <= sm8850::kMaxApids;
+    const uint32_t bus1 = io.rd(io.ctx, Win::core, 8) & 0x1fffu;
+    a.v8 = a.count && (a.count + bus1 <= sm8850::kMaxApids);
   } else {
     a.count = feat & 0x7ffu;
     a.v7 = major == 7u && a.count && a.count <= kMaxApids;
@@ -137,7 +138,7 @@ struct Apid {
 };
 // The APID of a PPID; an entry owned by EE 0 wins (Linux's choice for its writes).
 // Supports both SPMI arbiter v7 (APID map in core+0x2000, ppid = map>>8) and
-// SPMI arbiter v8 (separate chnl_map window Win::map, ppid = map&0xfff).
+// SPMI arbiter v8 (separate chnl_map window Win::map, 13-bit ppid = map&0x1fff).
 inline Apid findApid(const Io &io, const Arbiter &a, uint16_t ppid)
 {
   Apid f;
@@ -145,7 +146,7 @@ inline Apid findApid(const Io &io, const Arbiter &a, uint16_t ppid)
   for (uint32_t i = 0; i < a.count; ++i) {
     const uint32_t map = a.v8 ? io.rd(io.ctx, Win::map, 4 * i) : io.rd(io.ctx, Win::core, kApidMap + 4 * i);
     if (!map || map == 0xffffffffu) continue;
-    const uint32_t entryPpid = a.v8 ? (map & 0xfffu) : ((map >> 8) & 0xfffu);
+    const uint32_t entryPpid = a.v8 ? (map & 0x1fffu) : ((map >> 8) & 0xfffu);
     if (entryPpid != ppid) continue;
     ++f.entries;
     const uint32_t owner = io.rd(io.ctx, Win::cnfg, 4 * i) & 7u;
@@ -163,6 +164,7 @@ struct Bus {
   Io io{};
   int apid = -1;
   bool writes = false;
+  bool writeChannelVerified = false;
   bool directObsv = false;   // true on SPMI v8 when Win::obsv is mapped directly to apid's observer channel
   uint32_t lastStatus = 0;
   uint32_t reads = 0, writeCount = 0;
@@ -191,6 +193,20 @@ struct Bus {
     return e;
   }
   Err read(unsigned reg, uint8_t *buf, unsigned bytes) { return readApid(apid, reg, buf, bytes); }
+  // Read-only ExtReadL on the owner's read/write channel (Win::chnl) used for XPU TYPE/SUBTYPE verification.
+  Err readChannel(unsigned reg, uint8_t *buf, unsigned bytes)
+  {
+    const uint32_t apidLimit = directObsv ? sm8850::kMaxApids : kMaxApids;
+    if (apid < 0 || uint32_t(apid) >= apidLimit || !bytes || bytes > 8 || reg + bytes > 0x100) return Err::refused;
+    uint32_t st = 0;
+    const sm8750spmi::Result r = sm8750spmi::read([&](uint32_t off) { return io.rd(io.ctx, Win::chnl, off); },
+                                                [&](uint32_t off, uint32_t v) { io.wr(io.ctx, Win::chnl, off, v); },
+                                                [&](unsigned us) { io.delayUs(io.ctx, us); }, uint8_t(reg), buf, bytes, &st);
+    lastStatus = st;
+    const Err e = errOf(r, st);
+    if (e == Err::none) ++reads;
+    return e;
+  }
   // One write through the ADC APID's own channel (the data, the command, the poll in one hold). Not retried.
   Err write(unsigned reg, const uint8_t *buf, unsigned bytes)
   {
@@ -272,10 +288,30 @@ class Adc {
     if (where.apid < 0) return stop(Err::noApid);
     bus.apid = where.apid;
     bus.directObsv = arbiter.v8;
+    bus.writeChannelVerified = false;
     if (where.owner != 0) return stop(Err::notOwned);
     return Err::none;
   }
-  void enableWrites() { bus.writes = stopped == Err::none && where.apid >= 0 && where.owner == 0; }
+  // XPU safety gate (AGENTS.md Rule #3 / Sm8850Spmi.h allowWrites): read TYPE/SUBTYPE (0x04..0x05)
+  // via read-only ExtReadL on Win::chnl and require an exact non-zero match with Win::obsv before enabling writes.
+  Err verifyWriteChannel(uint8_t expectedType, uint8_t expectedSubtype)
+  {
+    bus.writeChannelVerified = false;
+    if (stopped != Err::none || where.apid < 0 || where.owner != 0 || expectedType == 0) {
+      return stop(Err::refused);
+    }
+    uint8_t id[2] = {};
+    const Err e = bus.readChannel(kRegType, id, 2);
+    if (e != Err::none) return stop(e);
+    if (id[0] != expectedType || id[1] != expectedSubtype) return stop(Err::configMismatch);
+    bus.writeChannelVerified = true;
+    return Err::none;
+  }
+  void enableWrites()
+  {
+    bus.writes = stopped == Err::none && where.apid >= 0 && where.owner == 0 &&
+                 (!arbiter.v8 || bus.writeChannelVerified);
+  }
 
   Err survey(Survey &s)
   {

@@ -98,10 +98,54 @@ def main() -> None:
         subprocess.run([sys.executable, str(SCRIPT), "--ram-gb", "16", str(p_stock), str(p_uefi), str(p_out)], check=True)
         assert p_out.read_bytes() == out
 
+        # build-baldur-uefi.sh omits the RAM suffix only on its 16 GB outputs.
+        for name, payload in (("baldur-uefi-kernel.img", uefi_kernel), ("boot-baldur-uefi-v4.img", uefi_img)):
+            default_image = td_p / name
+            default_image.write_bytes(payload)
+            for ram in ("12", "24"):
+                rejected = td_p / f"rejected-{ram}.img"
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPT), "--ram-gb", ram, str(p_stock), str(default_image), str(rejected)],
+                    capture_output=True, text=True,
+                )
+                assert result.returncode != 0 and "RAM SKU MISMATCH" in result.stderr
+                assert not rejected.exists()
+            mod.check_ram_sku_filename(default_image, 16)
+
         # Mismatched RAM SKU must fail non-zero.
         r = subprocess.run([sys.executable, str(SCRIPT), "--ram-gb", "12", str(p_stock), str(p_uefi), str(p_out)],
                            capture_output=True, text=True)
         assert r.returncode != 0 and "RAM SKU MISMATCH" in r.stderr
+
+        r24 = subprocess.run([sys.executable, str(SCRIPT), "--ram-gb", "24", str(p_stock), str(p_uefi), str(p_out)],
+                             capture_output=True, text=True)
+        assert r24.returncode != 0 and "RAM SKU MISMATCH" in r24.stderr
+
+        p_uefi24 = td_p / "boot-baldur-uefi-v4-24gb.img"
+        p_out24 = td_p / "boot-baldur-uefi-v4-24gb-custom.img"
+        p_uefi24.write_bytes(uefi_img)
+        subprocess.run([sys.executable, str(SCRIPT), "--ram-gb", "24", str(p_stock), str(p_uefi24), str(p_out24)], check=True)
+        assert p_out24.read_bytes() == out
+
+        r16_on_24 = subprocess.run([sys.executable, str(SCRIPT), "--ram-gb", "16", str(p_stock), str(p_uefi24), str(p_out24)],
+                                   capture_output=True, text=True)
+        assert r16_on_24.returncode != 0 and "RAM SKU MISMATCH" in r16_on_24.stderr
+
+        r12_on_24 = subprocess.run([sys.executable, str(SCRIPT), "--ram-gb", "12", str(p_stock), str(p_uefi24), str(p_out24)],
+                                   capture_output=True, text=True)
+        assert r12_on_24.returncode != 0 and "RAM SKU MISMATCH" in r12_on_24.stderr
+
+    # Edge case: AVB footer present with vbmeta_offset == 0 must still protect trailing 64-byte footer.
+    no_vbmeta_stock = bytearray(make_android_v4_boot(b"\x11" * 4096, b"\x22" * 4096, total_size=4096 * 12, with_avb=True))
+    struct.pack_into(">Q", no_vbmeta_stock, len(no_vbmeta_stock) - 64 + 16, 0)
+    repacked_nv = mod.repack_boot_image(bytes(no_vbmeta_stock), b"\x55" * 4096)
+    assert repacked_nv[-64:] == bytes(no_vbmeta_stock[-64:])
+
+    # Edge case: v4 image with signature_size > 0 clears stale signature_size when payload shrinks.
+    sig_stock = bytearray(make_android_v4_boot(b"\x11" * 8192, b"\x22" * 4096, total_size=4096 * 16, with_avb=True))
+    struct.pack_into("<I", sig_stock, 1580, 4096)
+    repacked_sig = mod.repack_boot_image(bytes(sig_stock), b"\x77" * 4096)
+    assert struct.unpack_from("<I", repacked_sig, 1580)[0] == 0
 
     print("test_repack_baldur_boot: ALL PASS")
 

@@ -83,12 +83,21 @@ void ensureMapLock() {
 }
 
 void ensureGicd() {
-    if (gGicd) return;
-    IODeviceMemory *m = IODeviceMemory::withRange(kGicdPhys, kGicdSize);
-    if (!m) return;
-    gGicdMap = m->map(kIOMapAnywhere | kIOMapInhibitCache);
-    m->release();
-    if (gGicdMap) gGicd = reinterpret_cast<volatile uint32_t *>(gGicdMap->getVirtualAddress());
+    if (__atomic_load_n(&gGicd, __ATOMIC_ACQUIRE)) return;
+    ensureMapLock();
+    if (gMapLock) IOLockLock(gMapLock);
+    if (!__atomic_load_n(&gGicd, __ATOMIC_ACQUIRE)) {
+        IODeviceMemory *m = IODeviceMemory::withRange(kGicdPhys, kGicdSize);
+        if (m) {
+            IOMemoryMap *map = m->map(kIOMapAnywhere | kIOMapInhibitCache);
+            m->release();
+            if (map) {
+                gGicdMap = map;
+                __atomic_store_n(&gGicd, reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()), __ATOMIC_RELEASE);
+            }
+        }
+    }
+    if (gMapLock) IOLockUnlock(gMapLock);
 }
 
 bool qmpWaitWord(uint32_t off, uint32_t want) {
@@ -206,13 +215,18 @@ void baldur_io_unmap(vm_offset_t addr, vm_size_t sz) {
     if (found) found->release();
 }
 
+void baldur_gicd_prepare(void) {
+    ensureGicd();
+}
+
 IOReturn armcpu_spi_mask(uint32_t intid, bool masked) {
     if (intid < 32u || intid >= 1020u) return kIOReturnBadArgument;
-    ensureGicd();
-    if (!gGicd) return kIOReturnNoResources;
+    // Must stay strictly IRQ-safe: never allocate IODeviceMemory or acquire VM map locks here.
+    volatile uint32_t *gicd = __atomic_load_n(&gGicd, __ATOMIC_ACQUIRE);
+    if (!gicd) return kIOReturnNotReady;
     const uint32_t regOff = (masked ? 0x180u : 0x100u) + 4u * (intid / 32u);
     const uint32_t bit = 1u << (intid % 32u);
-    gGicd[regOff / 4u] = bit;
+    gicd[regOff / 4u] = bit;
     __asm__ volatile("dsb sy" ::: "memory");
     return kIOReturnSuccess;
 }
@@ -309,8 +323,13 @@ void opd2515_thermal_get_gpu_policy(uint8_t *outPressure, int32_t *outPassiveDec
     if (outCapTable)     *outCapTable     = kBaldurGpuPressureCapsMhz;
 }
 
-uint32_t opd2515_thermal_get_profile_gen(void) { return 0; }
-int opd2515_buttons_is_screen_off(void) { return 0; }
+int baldur_displays_all_off(void);
+uint32_t opd2515_thermal_get_profile_gen(void) {
+    // Sm8750Gpu cannot link Sm8750Thermal symbols directly; skin/LPM GPU ceilings
+    // arrive via callPlatformFunction("sm8750-gpu-ceiling") and GpuDcvsState::externalCapOpp.
+    return 0;
+}
+int opd2515_buttons_is_screen_off(void) { return baldur_displays_all_off(); }
 int opd2515_dump_ws_crash(int force) { (void)force; return 0; }
 void sm8750_gpu_input_boost(void);
 
@@ -321,7 +340,6 @@ volatile uint32_t sm8750_wcn_pmu_owner = 0;
 volatile uint32_t sm8750_mm_votes_owner = 0;
 volatile uint32_t sm8750_mm_votes[32] = {};
 Sm8750SpmiWords sm8750_spmi_words = {};
-Sm8750SpmiWords sm8750_spmi_bus1_words = {};
 volatile uint32_t sm8750_gcc_vote_owner = 0;
 volatile uint32_t sm8750_rpmh_drv2_owner = 0;
 

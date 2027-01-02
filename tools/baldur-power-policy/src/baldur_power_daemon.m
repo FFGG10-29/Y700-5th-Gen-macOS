@@ -9,6 +9,7 @@
 #import <IOKit/ps/IOPSKeys.h>
 #import <IOKit/ps/IOPowerSources.h>
 #include <ctype.h>
+#include <mach/mach.h>
 #include <net/if.h>
 #include <signal.h>
 #include <spawn.h>
@@ -65,22 +66,81 @@ static bool queryLowPowerMode(void) {
     return false;
 }
 
-static int querySkinMilliC(void) {
-    io_service_t therm = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750Thermal"));
-    if (!therm) return 0;
-    int skin = 0;
-    CFTypeRef ref = IORegistryEntryCreateCFProperty(therm, CFSTR("skin-mC"), kCFAllocatorDefault, 0);
+static int readThermalMilliCProp(io_service_t therm, CFStringRef key) {
+    int val = 0;
+    CFTypeRef ref = IORegistryEntryCreateCFProperty(therm, key, kCFAllocatorDefault, 0);
     if (ref) {
         if (CFGetTypeID(ref) == CFNumberGetTypeID()) {
             int32_t v = 0;
             if (CFNumberGetValue((CFNumberRef)ref, kCFNumberSInt32Type, &v) && v > 0) {
-                skin = (int)v;
+                val = (int)v;
             }
         }
         CFRelease(ref);
     }
+    return val;
+}
+
+static int querySkinMilliC(void) {
+    io_service_t therm = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750Thermal"));
+    if (!therm) return 0;
+    int skin = readThermalMilliCProp(therm, CFSTR("quiet-mC"));
+    if (skin <= 0) {
+        skin = readThermalMilliCProp(therm, CFSTR("skin-mC"));
+    }
     IOObjectRelease(therm);
     return skin;
+}
+
+typedef struct BaldurCpuTicksState {
+    bool valid;
+    natural_t ticks[CPU_STATE_MAX];
+} BaldurCpuTicksState;
+
+static int sampleCpuBusyPct(BaldurCpuTicksState *st) {
+    if (!st) return 0;
+    host_cpu_load_info_data_t info;
+    mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
+    if (host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&info, &count) != KERN_SUCCESS) {
+        return 0;
+    }
+    int pct = 0;
+    if (st->valid) {
+        const uint32_t dUser = (uint32_t)(info.cpu_ticks[CPU_STATE_USER] - st->ticks[CPU_STATE_USER]);
+        const uint32_t dSys  = (uint32_t)(info.cpu_ticks[CPU_STATE_SYSTEM] - st->ticks[CPU_STATE_SYSTEM]);
+        const uint32_t dNice = (uint32_t)(info.cpu_ticks[CPU_STATE_NICE] - st->ticks[CPU_STATE_NICE]);
+        const uint32_t dIdle = (uint32_t)(info.cpu_ticks[CPU_STATE_IDLE] - st->ticks[CPU_STATE_IDLE]);
+        const uint64_t busy  = (uint64_t)dUser + (uint64_t)dSys + (uint64_t)dNice;
+        const uint64_t total = busy + (uint64_t)dIdle;
+        if (total > 0ULL) {
+            pct = (int)((busy * 100ULL) / total);
+            if (pct > 100) pct = 100;
+        }
+    }
+    for (unsigned i = 0; i < CPU_STATE_MAX; ++i) st->ticks[i] = info.cpu_ticks[i];
+    st->valid = true;
+    return pct;
+}
+
+static int queryGpuBusyPct(void) {
+    io_service_t accel = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"));
+    if (!accel) return 0;
+    int pct = 0;
+    CFTypeRef stats = IORegistryEntryCreateCFProperty(accel, CFSTR("PerformanceStatistics"), kCFAllocatorDefault, 0);
+    if (stats) {
+        if (CFGetTypeID(stats) == CFDictionaryGetTypeID()) {
+            CFTypeRef util = CFDictionaryGetValue((CFDictionaryRef)stats, CFSTR("Device Utilization %"));
+            if (util && CFGetTypeID(util) == CFNumberGetTypeID()) {
+                int32_t v = 0;
+                if (CFNumberGetValue((CFNumberRef)util, kCFNumberSInt32Type, &v)) {
+                    pct = baldurPwrClampInt((int)v, 0, 100);
+                }
+            }
+        }
+        CFRelease(stats);
+    }
+    IOObjectRelease(accel);
+    return pct;
 }
 
 static bool readSysctlInt(const char *name, int *outVal) {
@@ -216,15 +276,51 @@ static int runDaemon(const char *configPath) {
     int lastDisplaySleepMin = -1;
     int appliedChargeLimit = -1;
     bool hotInputSuspended = false;
-    time_t lastWifiCheck = 0;
+    uint64_t lastWifiCheckNs = 0;
+    BaldurCpuTicksState cpuTicks = {false, {0}};
+
+    bool (^queryDisplayAsleep)(void) = ^bool(void) {
+        io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NativeGopDisplay"));
+        if (!svc) return false;
+        CFTypeRef val = IORegistryEntryCreateCFProperty(svc, CFSTR("sm8750-display-power"), kCFAllocatorDefault, 0);
+        IOObjectRelease(svc);
+        bool asleep = false;
+        if (val) {
+            if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
+                asleep = !CFBooleanGetValue((CFBooleanRef)val);
+            }
+            CFRelease(val);
+        }
+        return asleep;
+    };
 
     while (!gStop) {
         @autoreleasepool {
             loadConfigFile(configPath, &cfg, &lastMtime);
-            const time_t nowSec = time(NULL);
-            if (lastWifiCheck == 0 || (nowSec - lastWifiCheck) >= (time_t)cfg.wifiFixSec) {
+            if (queryDisplayAsleep()) {
+                cpuTicks.valid = false;
+                if (hotInputSuspended) {
+                    const bool extAsleep = queryExternalPower();
+                    const int skinAsleepMc = extAsleep ? querySkinMilliC() : 0;
+                    if (baldurPowerShouldReleaseHotInputSuspendOnSleep(&cfg, extAsleep, skinAsleepMc, hotInputSuspended)) {
+                        if (setBaldurPowerProperty(CFSTR("baldur-input-suspend"), 0)) {
+                            char ts[32];
+                            formatNow(ts, sizeof(ts));
+                            printf("%s hot-ac-input-suspend: 1 -> 0 (display-asleep skin=%dmC)\n",
+                                   ts, skinAsleepMc);
+                            hotInputSuspended = false;
+                        }
+                    }
+                }
+                sleepInterruptibleSec(30);
+                continue;
+            }
+
+            const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+            const uint64_t wifiIntervalNs = (uint64_t)cfg.wifiFixSec * 1000000000ULL;
+            if (lastWifiCheckNs == 0 || (nowNs - lastWifiCheckNs) >= wifiIntervalNs) {
                 maintainWifiPowerSaveAndAwdl();
-                lastWifiCheck = nowSec;
+                lastWifiCheckNs = nowNs;
             }
 
             const bool manualPaused = (access("/tmp/baldur_power_manual", F_OK) == 0);
@@ -240,6 +336,10 @@ static int runDaemon(const char *configPath) {
 
                 const bool lpm = queryLowPowerMode();
                 const int skinMc = baldurPowerNeedsSkinSample(&cfg, ext, lpm) ? querySkinMilliC() : 0;
+                const bool needWorkload = (ext && !lpm && cfg.acThermalAdaptive);
+                const int cpuBusyPct = needWorkload ? sampleCpuBusyPct(&cpuTicks) : 0;
+                const int gpuBusyPct = needWorkload ? queryGpuBusyPct() : 0;
+                if (!needWorkload) cpuTicks.valid = false;
 
                 BaldurPowerInput in;
                 in.externalPower = ext;
@@ -248,6 +348,8 @@ static int runDaemon(const char *configPath) {
                 in.skinMc = skinMc;
                 in.prevMode = lastMode;
                 in.prevHotInputSuspended = hotInputSuspended;
+                in.cpuBusyPct = cpuBusyPct;
+                in.gpuBusyPct = gpuBusyPct;
 
                 const BaldurPowerDecision dec = baldurPowerPolicyDecide(&cfg, &in);
                 char ts[32];
@@ -292,6 +394,9 @@ static int runDaemon(const char *configPath) {
 
                 sleepInterruptibleSec(dec.nextSleepSec);
             } else {
+                // Invalidate cached mode so removing /tmp/baldur_power_manual cleanly restores auto policy.
+                lastMode = BALDUR_MODE_UNKNOWN;
+                cpuTicks.valid = false;
                 sleepInterruptibleSec(ext ? cfg.acPollSec : cfg.batPollSec);
             }
         }

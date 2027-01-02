@@ -20,27 +20,48 @@ backup_tcc() {
   echo "==> 已备份 TCC 数据库至: $bak"
 }
 
-grant_accessibility() {
-  local client="$1"
-  if [[ "$client" == *$'\n'* || "$client" == *$'\r'* ]]; then
-    echo "错误：client 参数不能包含换行符。" >&2
+grant_tcc_service() {
+  local service="$1"
+  local client="$2"
+  local do_backup="${3:-1}"
+  if [[ "$service" == *$'\n'* || "$service" == *$'\r'* || "$client" == *$'\n'* || "$client" == *$'\r'* ]]; then
+    echo "错误：service/client 参数不能包含换行符。" >&2
     exit 1
   fi
+  local sql_service="${service//\'/\'\'}"
   local sql_client="${client//\'/\'\'}"
   local client_type="0"
   if [[ "$client" == /* ]]; then
     client_type="1"
   fi
-  backup_tcc
-  local exists
-  exists=$(sqlite3 "$TCC_DB" "SELECT COUNT(*) FROM access WHERE service='kTCCServiceAccessibility' AND client='${sql_client}';")
-  if [ "$exists" -gt 0 ]; then
-    sqlite3 "$TCC_DB" "UPDATE access SET auth_value=2, auth_reason=4, csreq=NULL, last_modified=CAST(strftime('%s','now') AS INTEGER) WHERE service='kTCCServiceAccessibility' AND client='${sql_client}';"
-  else
-    sqlite3 "$TCC_DB" "INSERT INTO access(service,client,client_type,auth_value,auth_reason,auth_version,csreq,policy_id,indirect_object_identifier_type,indirect_object_identifier,indirect_object_code_identity,flags,last_modified) VALUES('kTCCServiceAccessibility','${sql_client}',${client_type},2,4,1,NULL,NULL,NULL,'UNUSED',NULL,0,CAST(strftime('%s','now') AS INTEGER));"
+  if [ "$do_backup" = "1" ]; then
+    backup_tcc
   fi
-  echo "==> 已无弹窗授予辅助功能权限 (kTCCServiceAccessibility):"
-  sqlite3 "$TCC_DB" "SELECT service,client,client_type,auth_value,auth_reason,datetime(last_modified,'unixepoch','localtime') FROM access WHERE service='kTCCServiceAccessibility' AND client='${sql_client}';"
+  local exists
+  exists=$(sqlite3 "$TCC_DB" "SELECT COUNT(*) FROM access WHERE service='${sql_service}' AND client='${sql_client}';")
+  if [ "$exists" -gt 0 ]; then
+    sqlite3 "$TCC_DB" "UPDATE access SET auth_value=2, auth_reason=4, csreq=NULL, last_modified=CAST(strftime('%s','now') AS INTEGER) WHERE service='${sql_service}' AND client='${sql_client}';"
+  else
+    sqlite3 "$TCC_DB" "INSERT INTO access(service,client,client_type,auth_value,auth_reason,auth_version,csreq,policy_id,indirect_object_identifier_type,indirect_object_identifier,indirect_object_code_identity,flags,last_modified) VALUES('${sql_service}','${sql_client}',${client_type},2,4,1,NULL,NULL,NULL,'UNUSED',NULL,0,CAST(strftime('%s','now') AS INTEGER));"
+  fi
+  echo "==> 已无弹窗授予权限 (${service}):"
+  sqlite3 "$TCC_DB" "SELECT service,client,client_type,auth_value,auth_reason,datetime(last_modified,'unixepoch','localtime') FROM access WHERE service='${sql_service}' AND client='${sql_client}';"
+}
+
+grant_accessibility() {
+  grant_tcc_service "kTCCServiceAccessibility" "$1" 1
+  killall tccd 2>/dev/null || true
+}
+
+grant_computer_use() {
+  local client="$1"
+  backup_tcc
+  grant_tcc_service "kTCCServiceAccessibility" "$client" 0
+  grant_tcc_service "kTCCServiceScreenCapture" "$client" 0
+  grant_tcc_service "kTCCServiceListenEvent" "$client" 0
+  grant_tcc_service "kTCCServicePostEvent" "$client" 0
+  killall tccd 2>/dev/null || true
+  echo "==> 已刷新 tccd，请完全退出并重新打开目标应用（如 Codex）使权限生效。"
 }
 
 register_status_trio_power_helper() {
@@ -99,6 +120,32 @@ case "${1:-fix-status-trio}" in
     fi
     grant_accessibility "$2"
     ;;
+  grant-screen)
+    require_root grant-screen
+    if [ -z "${2:-}" ]; then
+      echo "用法: sudo $0 grant-screen <BundleID或绝对路径>" >&2
+      exit 1
+    fi
+    grant_tcc_service "kTCCServiceScreenCapture" "$2" 1
+    killall tccd 2>/dev/null || true
+    ;;
+  grant-computer-use)
+    require_root grant-computer-use
+    if [ -z "${2:-}" ]; then
+      echo "用法: sudo $0 grant-computer-use <BundleID或绝对路径，如 com.openai.codex>" >&2
+      exit 1
+    fi
+    grant_computer_use "$2"
+    ;;
+  grant-service)
+    require_root grant-service
+    if [ -z "${2:-}" ] || [ -z "${3:-}" ]; then
+      echo "用法: sudo $0 grant-service <kTCCService...> <BundleID或绝对路径>" >&2
+      exit 1
+    fi
+    grant_tcc_service "$2" "$3" 1
+    killall tccd 2>/dev/null || true
+    ;;
   fix-status-trio)
     cmd_fix_status_trio
     ;;
@@ -106,6 +153,9 @@ case "${1:-fix-status-trio}" in
     echo "用法:" >&2
     echo "  sudo $0 fix-status-trio" >&2
     echo "  sudo $0 grant-ax <BundleID或绝对路径>" >&2
+    echo "  sudo $0 grant-screen <BundleID或绝对路径>" >&2
+    echo "  sudo $0 grant-computer-use <BundleID或绝对路径，如 com.openai.codex>" >&2
+    echo "  sudo $0 grant-service <kTCCService...> <BundleID或绝对路径>" >&2
     exit 1
     ;;
 esac

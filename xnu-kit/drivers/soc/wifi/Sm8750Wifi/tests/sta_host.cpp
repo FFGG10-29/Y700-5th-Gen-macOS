@@ -5,6 +5,7 @@
 // an access point — the order of the commands, every field the firmware reads, the waits, the retries, the refusals, a
 // disconnect, a stop, and the teardown each time.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. sta_host.cpp -o /tmp/sta_host && /tmp/sta_host
+#include "Sm8750WifiNet.h"
 #include "WifiProfile.h"
 #include "WifiApple80211.h"
 #include "WifiNameScan.h"
@@ -442,6 +443,7 @@ static void testChoice()
 // gives — events of the message interface, the data interface's peer map, management frames from the access point.
 struct Model {
   Sta sta;
+  StaPsState ps;
   ScanListWith<> list;
   RegDomain reg;
   ChanList chanList;
@@ -527,7 +529,7 @@ struct Model {
     sta.note = &Model::note;
     sta.report = &Model::report;
     sta.ctx = this;
-    staBegin(sta, o, env, now);
+    staBegin(sta, o, env, now, &ps);
     if (withProfile) staSetProfile(sta, kName, sizeof kName, security, nullptr);
   }
 
@@ -579,13 +581,13 @@ struct Model {
     }
     case kWmiCmdStaPowersaveParam: {
       const uint8_t *c = wmiFind(tlvs, left, kWmiTagStaPowersaveParamCmd, &size);
-      CHECK(c && size == 12);
+      CHECK(c && size == 12 && wmiGet(c, 0) == sta.options.vdevId);
       if (c) psParams.push_back({wmiGet(c, 1), wmiGet(c, 2)});
       return;
     }
     case kWmiCmdStaPowersaveMode: {
       const uint8_t *c = wmiFind(tlvs, left, kWmiTagStaPowersaveModeCmd, &size);
-      CHECK(c && size == 8);
+      CHECK(c && size == 8 && wmiGet(c, 0) == sta.options.vdevId);
       if (c) psMode = wmiGet(c, 1);
       return;
     }
@@ -798,7 +800,7 @@ struct Model {
         return;
       }
       onCommand(sta.out, sta.outLength);
-      staSent(sta, now);
+      staSent(sta, now, &ps);
       notSendLeft = notSendTurns;
     }
   }
@@ -824,6 +826,164 @@ struct Model {
   }
 };
 
+struct PsTransport {
+  explicit PsTransport(Model &firmware) : firmware(firmware), ps(firmware.ps) {}
+
+  StaPsResult turn(bool requested, bool awdl = false, int rc = 1, uint32_t capacity = kBufferBytes)
+  {
+    uint8_t out[kBufferBytes] = {};
+    const uint32_t before = attempts;
+    const StaPsResult result = ps.turn(currentGeneration, requested, awdl, firmware.sta.options.vdevId, kIdleMs, out, capacity,
+        [&](const uint8_t *message, uint32_t length) {
+          CHECK(length >= kWmiCmdHeaderBytes && length <= capacity);
+          if (length < kWmiCmdHeaderBytes || length > capacity) return -1;
+          ++attempts;
+          lastAttempt = get32(message) & kWmiCmdIdMask;
+          if (rc == 1) firmware.onCommand(message, length);
+          return rc;
+        });
+    CHECK(attempts <= before + 1);
+    if (result == StaPsResult::Rejected) ++rejections;
+    if (result == StaPsResult::Submitted) ++submissions;
+    return result;
+  }
+
+  static constexpr uint32_t kIdleMs = 320;
+  static constexpr uint32_t kBufferBytes = 64;
+  Model &firmware;
+  StaPsState &ps;
+  uint32_t currentGeneration = 1;
+  uint32_t attempts = 0, lastAttempt = 0, rejections = 0, submissions = 0;
+};
+
+static void submitSetupPowerSaveOff(Model &m)
+{
+  Sta setup;
+  setup.step = kStaParams;
+  CHECK(stadetail::post(setup, [&](WmiWriter &w, uint8_t *out, uint32_t capacity) {
+    return assocBuildPowersaveOff(w, out, capacity, m.sta.options.vdevId);
+  }));
+  if (!setup.outLength) return;
+  m.onCommand(setup.out, setup.outLength);
+  staSent(setup, m.now, &m.ps);
+}
+
+static void testPowerSaveTransitions()
+{
+  constexpr uint32_t kReplayTurns = 10000;
+  Model m;
+  PsTransport tx(m);
+  submitSetupPowerSaveOff(m);
+  m.commands.clear();
+  CHECK(tx.turn(true, false, 0) == StaPsResult::Quiet && !tx.ps.modePending && m.commands.empty());
+  CHECK(tx.attempts == 1 && tx.lastAttempt == kWmiCmdStaPowersaveParam);
+  CHECK(tx.turn(true) == StaPsResult::Quiet && tx.ps.modePending && tx.ps.submitted == StaPsMode::Off);
+  CHECK(m.psParams.size() == 1 && m.psParams[0] == std::make_pair(kWmiStaPsParamInactivityTime, tx.kIdleMs));
+  bool busyQuiet = true;
+  for (uint32_t i = 0; i < kReplayTurns; ++i) {
+    if (tx.turn(true, false, 0) != StaPsResult::Quiet || !tx.ps.modePending || tx.lastAttempt != kWmiCmdStaPowersaveMode)
+      busyQuiet = false;
+  }
+  CHECK(busyQuiet && tx.attempts == kReplayTurns + 2 && m.commands.size() == 1);
+  CHECK(tx.ps.submitted == StaPsMode::Off && tx.ps.changes == 0 && tx.rejections == 0 && tx.submissions == 0);
+  CHECK(tx.turn(true) == StaPsResult::Submitted && !tx.ps.modePending && tx.ps.submitted == StaPsMode::On);
+  CHECK(m.psMode == kWmiStaPsOn && tx.ps.changes == 1 && tx.submissions == 1 && tx.rejections == 0);
+  CHECK(tx.attempts == kReplayTurns + 3 && m.commands.size() == 2);
+
+  // AWDL asks for off. A rejected send leaves the submitted mode on, even as the user toggles PS under the override.
+  CHECK(tx.turn(true, true, -1) == StaPsResult::Rejected && tx.ps.failed && tx.ps.submitted == StaPsMode::On);
+  const uint32_t attemptsAfterRejection = kReplayTurns + 4;
+  CHECK(tx.attempts == attemptsAfterRejection && tx.lastAttempt == kWmiCmdStaPowersaveMode);
+  bool rejectedQuiet = true;
+  for (uint32_t i = 0; i < kReplayTurns; ++i)
+    if (tx.turn((i & 1u) != 0, true, -1) != StaPsResult::Quiet) rejectedQuiet = false;
+  CHECK(rejectedQuiet && tx.attempts == attemptsAfterRejection && tx.rejections == 1 && tx.submissions == 1);
+  CHECK(tx.ps.submitted == StaPsMode::On && m.psMode == kWmiStaPsOn && tx.ps.changes == 1);
+  CHECK(tx.turn(true) == StaPsResult::Quiet && tx.attempts == attemptsAfterRejection && !tx.ps.failed);
+  CHECK(tx.turn(true, true) == StaPsResult::Submitted && tx.attempts == attemptsAfterRejection + 1);
+  CHECK(tx.ps.submitted == StaPsMode::Off);
+  CHECK(m.psMode == kWmiStaPsOff && tx.ps.changes == 2 && tx.submissions == 2 && tx.rejections == 1);
+}
+
+static void testPowerSaveAssociationBoundaries()
+{
+  Model m;
+  PsTransport tx(m);
+  submitSetupPowerSaveOff(m);
+  CHECK(tx.turn(true) == StaPsResult::Quiet && tx.ps.modePending);
+  // Matching the submitted mode cancels the incomplete enable without sending an OFF command.
+  CHECK(tx.turn(true, true) == StaPsResult::Quiet && !tx.ps.modePending && tx.attempts == 1);
+  CHECK(tx.ps.submitted == StaPsMode::Off && tx.ps.changes == 0);
+  CHECK(tx.turn(true) == StaPsResult::Quiet && tx.ps.modePending && m.psParams.size() == 2);
+  CHECK(tx.turn(true, false, 0) == StaPsResult::Quiet && tx.ps.modePending);
+  CHECK(tx.attempts == 3 && tx.lastAttempt == kWmiCmdStaPowersaveMode && tx.ps.generation == 1);
+
+  // SAE can advance the public generation without a live edge. The replacement starts with a fresh PARAM.
+  tx.currentGeneration = 2;
+  CHECK(tx.turn(true, false, 0) == StaPsResult::Quiet && !tx.ps.modePending && !tx.ps.failed);
+  CHECK(tx.ps.generation == 2 && tx.ps.submitted == StaPsMode::Off);
+  CHECK(tx.attempts == 4 && tx.lastAttempt == kWmiCmdStaPowersaveParam && m.psParams.size() == 2);
+  CHECK(tx.turn(true, false, -1) == StaPsResult::Rejected && tx.ps.failed && !tx.ps.modePending);
+  CHECK(tx.attempts == 5 && tx.lastAttempt == kWmiCmdStaPowersaveParam && m.psParams.size() == 2);
+  CHECK(tx.turn(true) == StaPsResult::Quiet && tx.attempts == 5 && tx.rejections == 1 && tx.ps.failed);
+
+  tx.currentGeneration = 3;
+  CHECK(tx.turn(true) == StaPsResult::Quiet && tx.ps.modePending && !tx.ps.failed);
+  CHECK(tx.ps.generation == 3 && tx.ps.submitted == StaPsMode::Off && tx.ps.changes == 0);
+  CHECK(tx.attempts == 6 && tx.lastAttempt == kWmiCmdStaPowersaveParam);
+  CHECK(m.psParams.size() == 3 && m.psParams.back() == std::make_pair(kWmiStaPsParamInactivityTime, tx.kIdleMs));
+  CHECK(tx.turn(true) == StaPsResult::Submitted && tx.ps.submitted == StaPsMode::On && m.psMode == kWmiStaPsOn);
+  CHECK(tx.attempts == 7 && tx.lastAttempt == kWmiCmdStaPowersaveMode && tx.ps.changes == 1);
+  submitSetupPowerSaveOff(m);
+  tx.currentGeneration = 4;
+  CHECK(tx.turn(false) == StaPsResult::Quiet && tx.ps.generation == 4 && tx.attempts == 7);
+  CHECK(tx.ps.submitted == StaPsMode::Off && tx.ps.changes == 1 && tx.submissions == 1);
+}
+
+static void testPowerSaveRetainedMode()
+{
+  Model m;
+  PsTransport tx(m);
+  CHECK(tx.turn(true) == StaPsResult::Quiet && tx.ps.modePending);
+  CHECK(tx.turn(true) == StaPsResult::Submitted && m.psMode == kWmiStaPsOn);
+
+  tx.currentGeneration = 2;
+  CHECK(tx.turn(true) == StaPsResult::Quiet && tx.attempts == 2 && m.commands.size() == 2);
+  CHECK(tx.ps.generation == 2 && tx.ps.submitted == StaPsMode::On && tx.ps.changes == 1);
+
+  CHECK(tx.turn(false, false, 0) == StaPsResult::Quiet && tx.attempts == 3 && tx.lastAttempt == kWmiCmdStaPowersaveMode);
+  tx.currentGeneration = 3;
+  CHECK(tx.turn(true) == StaPsResult::Quiet && tx.attempts == 3 && m.psMode == kWmiStaPsOn && tx.ps.generation == 3);
+
+  CHECK(tx.turn(true, true, -1) == StaPsResult::Rejected && tx.attempts == 4 && tx.ps.failed);
+  CHECK(tx.turn(true, true) == StaPsResult::Quiet && tx.attempts == 4 && m.psMode == kWmiStaPsOn && tx.ps.failed);
+
+  tx.currentGeneration = 4;
+  CHECK(tx.turn(true, true) == StaPsResult::Submitted && tx.attempts == 5 && m.psMode == kWmiStaPsOff);
+  CHECK(tx.lastAttempt == kWmiCmdStaPowersaveMode && tx.ps.generation == 4 && !tx.ps.failed);
+  CHECK(tx.ps.submitted == StaPsMode::Off && tx.ps.changes == 2 && tx.rejections == 1);
+  tx.currentGeneration = 5;
+  CHECK(tx.turn(true, true) == StaPsResult::Quiet && tx.ps.submitted == StaPsMode::Off && tx.ps.generation == 5);
+  CHECK(tx.attempts == 5 && m.psParams.size() == 1 && m.commands.size() == 3);
+}
+
+static void testPowerSaveNewVdev()
+{
+  Model m;
+  PsTransport tx(m);
+  CHECK(tx.turn(true) == StaPsResult::Quiet && tx.ps.modePending);
+  CHECK(tx.turn(true) == StaPsResult::Submitted && m.psMode == kWmiStaPsOn && tx.ps.changes == 1);
+
+  tx.ps.resetVdev();
+  CHECK(tx.ps.generation == 0 && tx.ps.submitted == StaPsMode::None && tx.ps.changes == 1);
+  tx.currentGeneration = 2;
+  CHECK(tx.turn(false) == StaPsResult::Quiet && tx.attempts == 2 && tx.ps.submitted == StaPsMode::None && tx.ps.generation == 2);
+  CHECK(tx.turn(true) == StaPsResult::Quiet && tx.ps.modePending && tx.lastAttempt == kWmiCmdStaPowersaveParam);
+  CHECK(tx.attempts == 3 && m.psParams.size() == 2 && tx.ps.changes == 1);
+  CHECK(tx.turn(true) == StaPsResult::Submitted && tx.lastAttempt == kWmiCmdStaPowersaveMode);
+  CHECK(tx.attempts == 4 && tx.ps.submitted == StaPsMode::On && tx.ps.changes == 2 && m.psMode == kWmiStaPsOn);
+}
+
 static StaOptions fastOptions()
 {
   StaOptions o;
@@ -832,6 +992,107 @@ static StaOptions fastOptions()
   o.stepMs = 500;
   o.scanWaitMs = 1000;
   return o;
+}
+
+static void testPowerSaveFastRejoin()
+{
+  Model m;
+  PsTransport tx(m);
+  // Replay level 8's power-save gate while the public link stays up through teardown.
+  const auto service = [&](bool publicLive, bool requested, int rc = 1) {
+    return publicLive && m.sta.authorized && staLinkLive(m.sta) ? tx.turn(requested, false, rc) : StaPsResult::Quiet;
+  };
+  StaOptions options = fastOptions();
+  options.flags &= ~(kStaFlagParams | kStaFlagPeerData);
+  addToList(m.list, beacon(kAp24, kName, sizeof kName, false, false, kDot11CapEss), 2437, -45);
+  m.begin(options, true, Sm8750WifiSecOpen);
+  const uint64_t joinDeadline = m.now + options.holdMs;
+  while (m.sta.step != kStaAssociated && !staFinished(m.sta) && m.now < joinDeadline) m.turn();
+  CHECK(m.sta.step == kStaAssociated && m.sta.authorized && std::memcmp(m.upBssid, kAp24, 6) == 0);
+  const uint64_t authorizedAt = m.now;
+  CHECK(service(true, true) == StaPsResult::Quiet && tx.ps.modePending);
+  CHECK(service(true, true, -1) == StaPsResult::Rejected && tx.ps.modePending && tx.ps.failed);
+  CHECK(service(true, true) == StaPsResult::Quiet && tx.attempts == 2 && tx.ps.generation == 1);
+  CHECK(tx.ps.submitted == StaPsMode::None && tx.ps.changes == 0 && m.psParams.size() == 1);
+
+  m.frameUp(2, answerFrame(kDot11Deauth, kOwn, kAp24, {15, 0}), 2437);
+  m.turn();
+  CHECK(m.sta.step == kStaTeardown && m.sta.disconnect == kStaDiscDeauth && m.sta.authorized);
+  const bool publicLive = sm8750_wifi_post_join_disconnect_grace(m.now, authorizedAt);
+  CHECK(publicLive);
+  const uint64_t graceUntil = m.now + SM8750_WIFI_POST_JOIN_DISCONNECT_GRACE_MS;
+  while (!staFinished(m.sta) && m.now < graceUntil) {
+    CHECK(service(publicLive, false) == StaPsResult::Quiet);
+    m.turn();
+  }
+  CHECK(m.sta.step == kStaDone && m.down && m.sta.peerDeleted && m.sta.vdevStopped && m.now < graceUntil);
+  CHECK(tx.attempts == 2 && tx.ps.modePending && tx.ps.failed);
+
+  const uint8_t replacementName[] = {'n', 'e', 'w'};
+  addToList(m.list, beacon(kOther, replacementName, sizeof replacementName, false, false, kDot11CapEss), 2437, -44);
+  m.begin(options, false);
+  CHECK(staSetProfile(m.sta, replacementName, sizeof replacementName, Sm8750WifiSecOpen, nullptr));
+  CHECK(!tx.ps.modePending && !tx.ps.failed && tx.ps.generation == 1 && tx.ps.submitted == StaPsMode::None);
+  while (m.sta.step != kStaAssociated && !staFinished(m.sta) && m.now < graceUntil) m.turn();
+  CHECK(m.now < graceUntil && m.sta.step == kStaAssociated && m.sta.authorized && std::memcmp(m.upBssid, kOther, 6) == 0);
+  CHECK(tx.currentGeneration == 1 && m.psParams.size() == 1 && m.psMode == 0xffffffffu);
+
+  const size_t before = m.commands.size();
+  CHECK(service(publicLive, true) == StaPsResult::Quiet && tx.ps.modePending && !tx.ps.failed);
+  CHECK(m.commands.size() == before + 1 && m.commands.back() == kWmiCmdStaPowersaveParam);
+  CHECK(m.psParams.size() == 2 && m.psParams.back() == std::make_pair(kWmiStaPsParamInactivityTime, tx.kIdleMs));
+  CHECK(tx.ps.changes == 0 && tx.submissions == 0 && tx.ps.submitted == StaPsMode::None);
+  m.turn();
+  CHECK(m.now < graceUntil);
+  CHECK(service(publicLive, true) == StaPsResult::Submitted && !tx.ps.modePending && !tx.ps.failed);
+  CHECK(m.commands.size() == before + 2 && m.commands.back() == kWmiCmdStaPowersaveMode);
+  CHECK(tx.ps.generation == 1 && tx.ps.submitted == StaPsMode::On && m.psMode == kWmiStaPsOn);
+  CHECK(tx.attempts == 4 && tx.ps.changes == 1 && tx.submissions == 1 && tx.rejections == 1);
+}
+
+static void testSetupPowerSaveBeforeFailedRejoin(bool submitMode)
+{
+  Model m;
+  addToList(m.list, beacon(kAp24, kName, sizeof kName, false, false, kDot11CapEss | kDot11CapShortSlot), 2437, -45);
+  const StaOptions options = fastOptions();
+  m.begin(options, true, Sm8750WifiSecOpen);
+  const uint64_t joinDeadline = m.now + options.holdMs;
+  while (m.sta.step != kStaAssociated && !staFinished(m.sta) && m.now < joinDeadline) m.turn();
+  CHECK(m.sta.step == kStaAssociated && m.sta.authorized && m.authorizeValue == 1);
+  CHECK(m.ps.submitted == StaPsMode::Off && m.psMode == kWmiStaPsOff && m.ps.changes == 0);
+
+  PsTransport tx(m);
+  CHECK(tx.turn(true) == StaPsResult::Quiet && tx.ps.modePending);
+  CHECK(tx.turn(true) == StaPsResult::Submitted && m.psMode == kWmiStaPsOn);
+  CHECK(m.run() == kStaDone && tx.ps.submitted == StaPsMode::On && tx.ps.changes == 1);
+
+  m.notSendTurns = 1;
+  m.notSendLeft = 1;
+  m.authStatus = 1;
+  const size_t psParamsBefore = m.psParams.size(), vdevParamsBefore = m.vdevParams.size();
+  m.begin(options, true, Sm8750WifiSecOpen);
+  const uint64_t setupDeadline = m.now + options.stepMs;
+  while (m.now < setupDeadline && wmiEventId(m.sta.out, m.sta.outLength) != kWmiCmdStaPowersaveMode) {
+    m.turn();
+    CHECK(tx.ps.submitted == StaPsMode::On && m.psMode == kWmiStaPsOn);
+  }
+  CHECK(m.sta.step == kStaParams && m.sta.outStep == kStaParams &&
+        wmiEventId(m.sta.out, m.sta.outLength) == kWmiCmdStaPowersaveMode);
+  CHECK(m.psParams.size() == psParamsBefore + 3 && m.vdevParams.size() == vdevParamsBefore + 3);
+  CHECK(tx.ps.submitted == StaPsMode::On && tx.ps.generation == 1 && tx.ps.changes == 1);
+
+  if (!submitMode) {
+    staStop(m.sta, m.now);
+    CHECK(m.run() == kStaStopped && m.sta.error == kStaErrStopped && !m.sta.outLength);
+    CHECK(tx.ps.submitted == StaPsMode::On && m.psMode == kWmiStaPsOn && tx.ps.generation == 1 && tx.ps.changes == 1);
+    return;
+  }
+
+  m.turn();
+  CHECK(m.sta.step == kStaParams && !m.sta.outLength && m.commands.back() == kWmiCmdStaPowersaveMode);
+  CHECK(tx.ps.submitted == StaPsMode::Off && m.psMode == kWmiStaPsOff && tx.ps.generation == 1 && tx.ps.changes == 1);
+  CHECK(m.run() == kStaStopped && m.sta.error == kStaErrAuthRefused && m.sta.failedStep == kStaAuth && !m.sta.assocAnswered);
+  CHECK(tx.ps.submitted == StaPsMode::Off && m.psMode == kWmiStaPsOff && tx.ps.generation == 1 && tx.ps.changes == 1);
 }
 
 static void testJoinWpa2()
@@ -896,6 +1157,17 @@ static void testJoinWpa2()
                                   kStaVdevStart, kStaAuth, kStaAssoc, kStaPeerAssoc, kStaVdevUp, kStaAssociated,
                                   kStaTeardown, kStaDone};
   CHECK(m.steps == steps);
+
+  PsTransport tx(m);
+  CHECK(tx.turn(false) == StaPsResult::Quiet && tx.attempts == 0 && tx.ps.submitted == StaPsMode::Off);
+  CHECK(tx.turn(true) == StaPsResult::Quiet && tx.ps.modePending && tx.ps.submitted == StaPsMode::Off);
+  CHECK(tx.turn(true, false, -1) == StaPsResult::Rejected && tx.ps.modePending && tx.ps.submitted == StaPsMode::Off);
+  CHECK(m.psMode == kWmiStaPsOff && tx.ps.changes == 0 && tx.rejections == 1 && tx.attempts == 2);
+  CHECK(tx.lastAttempt == kWmiCmdStaPowersaveMode);
+  CHECK(tx.turn(false) == StaPsResult::Quiet && tx.attempts == 2 && !tx.ps.modePending && !tx.ps.failed);
+  CHECK(tx.turn(true) == StaPsResult::Quiet && tx.lastAttempt == kWmiCmdStaPowersaveParam);
+  CHECK(tx.turn(true) == StaPsResult::Submitted && tx.attempts == 4);
+  CHECK(tx.ps.submitted == StaPsMode::On && m.psMode == kWmiStaPsOn && tx.ps.changes == 1 && tx.submissions == 1);
 }
 
 static void testJoinOpen()
@@ -1156,6 +1428,16 @@ static void testFailures()
     o.flags &= ~(kStaFlagPeerData | kStaFlagParams);
     m.begin(o);
     CHECK(m.run() == kStaDone && m.tids.empty() && m.vdevParams.empty() && m.commands[0] == kWmiCmdPeerCreate);
+    CHECK(m.psParams.empty() && m.psMode == 0xffffffff);
+    PsTransport tx(m);
+    CHECK(tx.turn(false) == StaPsResult::Quiet && tx.attempts == 0 && tx.ps.submitted == StaPsMode::None);
+    CHECK(tx.turn(true, false, 1, 1) == StaPsResult::Rejected && tx.attempts == 0 && tx.ps.submitted == StaPsMode::None);
+    CHECK(tx.turn(true) == StaPsResult::Quiet && tx.attempts == 0 && tx.rejections == 1 && tx.ps.changes == 0);
+    CHECK(tx.turn(false) == StaPsResult::Quiet && tx.attempts == 0 && !tx.ps.failed);
+    CHECK(tx.turn(true) == StaPsResult::Quiet && tx.ps.modePending && tx.ps.submitted == StaPsMode::None);
+    CHECK(m.psParams.size() == 1 && m.psMode == 0xffffffff);
+    CHECK(tx.turn(true) == StaPsResult::Submitted && tx.ps.submitted == StaPsMode::On && m.psMode == kWmiStaPsOn);
+    CHECK(tx.attempts == 2 && tx.ps.changes == 1 && tx.submissions == 1);
   }
   {   // native Wi-Fi frames instead of 802.3 (the A/B of bit 6)
     Model m;
@@ -1555,6 +1837,13 @@ int main()
   testReorderQueues();
   testPeerMap();
   testChoice();
+  testPowerSaveTransitions();
+  testPowerSaveAssociationBoundaries();
+  testPowerSaveRetainedMode();
+  testPowerSaveNewVdev();
+  testPowerSaveFastRejoin();
+  testSetupPowerSaveBeforeFailedRejoin(true);
+  testSetupPowerSaveBeforeFailedRejoin(false);
   testJoinWpa2();
   testJoinOpen();
   testFailures();

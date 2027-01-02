@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The sensor services of ErhaiPower and Sm8750Thermal: what a client finds, the events they return, and a failed start.
+// The sensor services of BaldurPower and Sm8750Thermal: what a client finds, the events they return, and a failed start.
 #include "hid_sensor_fixture.h"
 #include "BaldurPowerHid.h"
 #include "Sm8750ThermalHid.h"

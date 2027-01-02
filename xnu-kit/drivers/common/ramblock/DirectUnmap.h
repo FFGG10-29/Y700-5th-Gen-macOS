@@ -28,3 +28,24 @@ inline bool directUnmapRun (uint64_t sectors, uint64_t pages, uint64_t first, ui
   run->count = end - begin;
   return true;
 }
+
+// Overlay-aware variant supporting both v1 contiguous and v2 split (tail-extended) layouts.
+// Returns 0, 1, or 2 window-block runs; never overlaps the header, base bitmap, or v2 tail bitmap.
+inline unsigned directUnmapRuns (const persist::Overlay &ov, uint64_t sectors, uint64_t first, uint64_t count, DirectRun runs[2])
+{
+  if (!count || first >= sectors || count > sectors - first) return 0;
+  const uint64_t begin = (first + 7) / 8;
+  uint64_t end = (first + count) / 8;
+  if (end > ov.pages) end = ov.pages;
+  if (begin >= end) return 0;
+  if (!ov.isSplit () || end <= ov.basePages || begin >= ov.basePages) {
+    runs[0].block = ov.pageBlock (begin);
+    runs[0].count = end - begin;
+    return 1;
+  }
+  runs[0].block = ov.pageBlock (begin);
+  runs[0].count = ov.basePages - begin;
+  runs[1].block = ov.pageBlock (ov.basePages);
+  runs[1].count = end - ov.basePages;
+  return 2;
+}

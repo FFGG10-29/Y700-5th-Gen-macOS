@@ -19,6 +19,10 @@
 namespace sm8750usb {
 
 constexpr const char *kHandoffFunction = "sm8750-usb-handoff";
+// Dual USB-C device port route (connector 1 = bottom USB 3.2+DP, connector 2 = side USB 2.0): tells Sm8750Dwc3
+// which UCSI presence resource (BaldurUsbcPresence vs BaldurUsbcPresence2) owns the active Device session.
+constexpr const char *kDevicePortFunction = "sm8750-usb-device-port";
+inline uint8_t sanitizeDevicePort(uint32_t port) { return port == 2u ? 2u : 1u; }
 enum HandoffAsk : uint32_t { kAskState = 0, kAskRelease = 1, kAskReclaim = 2, kAskCancel = 3 };
 enum HandoffState : uint32_t {
   kHoOff = 0,        // sm8750-usb-handoff=0: never released

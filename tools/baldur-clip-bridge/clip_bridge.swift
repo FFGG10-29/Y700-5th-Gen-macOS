@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 import AppKit
 import CryptoKit
 import Darwin
@@ -82,21 +83,34 @@ func readUInt32BE(_ data: Data, offset: inout Int) -> UInt32? {
 }
 
 func encodeItems(_ items: [RawPasteboardItemEntry], maxBytes: Int) -> Data? {
-    guard !items.isEmpty else { return nil }
-    var out = Data([PayloadKind.rawItems.rawValue])
-    appendUInt32BE(&out, UInt32(items.count))
+    // Filter oversized UTI entries up front so declared wire counts always match encoded entries.
+    var validItems: [[(Data, Data)]] = []
+    validItems.reserveCapacity(items.count)
     for item in items {
-        appendUInt32BE(&out, UInt32(item.entries.count))
+        var validEntries: [(Data, Data)] = []
+        validEntries.reserveCapacity(item.entries.count)
         for entry in item.entries {
             let utiData = Data(entry.uti.utf8)
             guard utiData.count <= Int(UInt16.max) else { continue }
-            guard out.count + 2 + utiData.count + 4 + entry.data.count <= maxBytes else {
+            validEntries.append((utiData, entry.data))
+        }
+        if !validEntries.isEmpty {
+            validItems.append(validEntries)
+        }
+    }
+    guard !validItems.isEmpty else { return nil }
+    var out = Data([PayloadKind.rawItems.rawValue])
+    appendUInt32BE(&out, UInt32(validItems.count))
+    for entries in validItems {
+        appendUInt32BE(&out, UInt32(entries.count))
+        for (utiData, data) in entries {
+            guard out.count + 2 + utiData.count + 4 + data.count <= maxBytes else {
                 return nil
             }
             appendUInt16BE(&out, UInt16(utiData.count))
             out.append(utiData)
-            appendUInt32BE(&out, UInt32(entry.data.count))
-            out.append(entry.data)
+            appendUInt32BE(&out, UInt32(data.count))
+            out.append(data)
         }
     }
     return out
@@ -137,19 +151,25 @@ struct RawFileEntry {
 }
 
 func encodeFiles(_ files: [RawFileEntry], maxBytes: Int) -> Data? {
-    guard !files.isEmpty else { return nil }
-    var out = Data([PayloadKind.files.rawValue])
-    appendUInt32BE(&out, UInt32(files.count))
+    // Filter empty/oversized filenames before writing the file count header.
+    var validFiles: [(Data, Data)] = []
+    validFiles.reserveCapacity(files.count)
     for f in files {
         let nameData = Data(f.filename.utf8)
         guard !nameData.isEmpty, nameData.count <= Int(UInt16.max) else { continue }
-        guard out.count + 2 + nameData.count + 4 + f.data.count <= maxBytes else {
+        validFiles.append((nameData, f.data))
+    }
+    guard !validFiles.isEmpty else { return nil }
+    var out = Data([PayloadKind.files.rawValue])
+    appendUInt32BE(&out, UInt32(validFiles.count))
+    for (nameData, data) in validFiles {
+        guard out.count + 2 + nameData.count + 4 + data.count <= maxBytes else {
             return nil
         }
         appendUInt16BE(&out, UInt16(nameData.count))
         out.append(nameData)
-        appendUInt32BE(&out, UInt32(f.data.count))
-        out.append(f.data)
+        appendUInt32BE(&out, UInt32(data.count))
+        out.append(data)
     }
     return out
 }
@@ -423,15 +443,16 @@ final class ClipBridge {
         self.lastChangeCount = pb.changeCount
     }
 
+    // readLoop(fd:) is the sole owner of Darwin.close(fd). Replacement/error paths only call
+    // Darwin.shutdown() while holding connLock so an FD is never double-closed or closed after reuse.
     func setActiveFd(_ fd: Int32) {
         connLock.lock()
         let old = activeFd
         activeFd = fd
-        connLock.unlock()
         if old >= 0 && old != fd {
             Darwin.shutdown(old, SHUT_RDWR)
-            Darwin.close(old)
         }
+        connLock.unlock()
     }
 
     func clearActiveFdIfMatch(_ fd: Int32) {
@@ -574,6 +595,7 @@ final class ClipBridge {
             }
             let ok = writeAll(fd: fd, data: packet)
             if !ok {
+                Darwin.shutdown(fd, SHUT_RDWR)
                 self.activeFd = -1
             }
             self.connLock.unlock()
@@ -584,7 +606,6 @@ final class ClipBridge {
                 }
             } else {
                 logMsg("SEND write failed (connection dropped)")
-                Darwin.shutdown(fd, SHUT_RDWR)
             }
         }
     }

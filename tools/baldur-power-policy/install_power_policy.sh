@@ -33,21 +33,23 @@ echo "==> [2/5] 写入系统级配置文件: /etc/baldur_power_policy.conf"
 cat > /etc/baldur_power_policy.conf << 'CEOF'
 # Y700 Gen 5 macOS Dynamic Power & Refresh Rate Linkage Policy
 # AC Thermal-Adaptive (EXT=Yes, LPM=0, 165 Hz, uncapped):
-#   skin <  45 C (enter < 43 C) : AC_PERF  -> thermal_profile=1 (Performance: 95 C / 52 C)
-#   skin 45..50 C               : AC_BAL   -> thermal_profile=0 (Balanced: 90 C / 48 C)
-#   skin >= 50 C (exit  < 47 C) : AC_QUIET -> thermal_profile=2 (Quiet: 80 C / 43 C)
-# Battery Quiet (EXT=No, LPM=0) : thermal_profile=2 (Quiet), 120 Hz, uncapped
-# Manual Low Power Mode (LPM=1) : thermal_profile=2 (Quiet), 120 Hz (locked), Extreme cap (1.11 / 1.38 GHz)
+#   idle/light load or skin<=0   : AC_BAL   -> thermal_profile=0 (Balanced: 90 C / 48 C)
+#   heavy load & skin < 45 C     : AC_PERF  -> thermal_profile=1 (Performance: 95 C / 52 C)
+#   skin >= 50 C (exit < 47 C)   : AC_QUIET -> thermal_profile=2 (Quiet: 80 C / 43 C)
+# Battery Quiet (EXT=No, LPM=0)  : thermal_profile=2 (Quiet), 120 Hz, uncapped
+# Manual Low Power Mode (LPM=1)  : thermal_profile=2 (Quiet), 120 Hz (locked), Responsive cool cap (1.90 / 1.96 GHz)
 AC_HZ=165
 BAT_QUIET_HZ=120
 LPM_HZ=120
-LPM_CAP0_KHZ=1113600
-LPM_CAP1_KHZ=1382400
+LPM_CAP0_KHZ=1900800
+LPM_CAP1_KHZ=1958400
 AC_THERMAL_ADAPTIVE=1
 AC_SKIN_PERF_EXIT_MC=45000
 AC_SKIN_PERF_ENTER_MC=43000
 AC_SKIN_QUIET_ENTER_MC=50000
 AC_SKIN_QUIET_EXIT_MC=47000
+AC_PERF_CPU_PCT=40
+AC_PERF_GPU_PCT=50
 POLL_INTERVAL=2
 BAT_POLL_INTERVAL=5
 WIFI_FIX_INTERVAL=15

@@ -346,6 +346,12 @@ static bool hostResume (void)
     return false;
   }
   gPower.clocksGated = 0;
+  const char *smmuWhy = "";
+  if (!hostPowerVerifySmmu (&smmuWhy)) {
+    gPower.lastStep = "SMMU restore"; gPower.lastWhy = smmuWhy;
+    hostLinkLost (number, "resume");
+    return false;
+  }
   const uint32_t hce = read32 (gHost.hc, 0x34), utrlba = read32 (gHost.hc, 0x50),
                  utrlbau = read32 (gHost.hc, 0x54), utrlrsr = read32 (gHost.hc, 0x60);
   const bool retained = hce == gPower.hceSaved && utrlba == gPower.utrlbaSaved &&

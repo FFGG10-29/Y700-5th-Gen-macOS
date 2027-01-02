@@ -173,6 +173,12 @@ void wait(unsigned observed,unsigned timeoutMs) {
     if(generation()==observed) thread_block(THREAD_CONTINUE_NULL);
     else clear_wait(current_thread(),THREAD_AWAKENED);
 }
+void waitForever(unsigned observed) {
+    if(generation()!=observed)return;
+    assert_wait((event_t)&wakeGen,THREAD_UNINT);
+    if(generation()==observed) thread_block(THREAD_CONTINUE_NULL);
+    else clear_wait(current_thread(),THREAD_AWAKENED);
+}
 bool setupPins() {
     irqLock=IOSimpleLockAlloc();
     if(!irqLock)return false;

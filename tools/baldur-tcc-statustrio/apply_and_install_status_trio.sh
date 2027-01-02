@@ -75,12 +75,15 @@ CORE_MINOS="$(vtool -show-build "$CORE_LIBRARY" | awk '/^[[:space:]]*minos[[:spa
 xcrun vtool -set-build-version macos "$CORE_MINOS" "$SDK_VERSION" -replace -output "${CORE_LIBRARY}.vtool" "$CORE_LIBRARY"
 mv "${CORE_LIBRARY}.vtool" "$CORE_LIBRARY"
 
+TMP_DIR="$(mktemp -d /tmp/baldur-statustrio.XXXXXX)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+LAUNCHER_OBJ="$TMP_DIR/StatusTrioLauncher.o"
+
 xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min="$CORE_MINOS" -Os \
-  -c "$REPO/Support/StatusTrioLauncher.c" -o /tmp/StatusTrioLauncher.o
+  -c "$REPO/Support/StatusTrioLauncher.c" -o "$LAUNCHER_OBJ"
 xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min="$CORE_MINOS" \
-  -Wl,-rpath,@executable_path/../Frameworks /tmp/StatusTrioLauncher.o \
+  -Wl,-rpath,@executable_path/../Frameworks "$LAUNCHER_OBJ" \
   -L "$APP/Contents/Frameworks" -lStatusTrioCore -o "$APP/Contents/MacOS/StatusTrio"
-rm -f /tmp/StatusTrioLauncher.o
 
 rm -rf "$APP/Contents/Resources/StatusTrio_StatusTrioCore.bundle"
 cp -R "$BIN_PATH/StatusTrio_StatusTrioCore.bundle" "$APP/Contents/Resources/"

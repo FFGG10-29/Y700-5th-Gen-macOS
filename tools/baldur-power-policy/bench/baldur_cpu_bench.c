@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // baldur_cpu_bench.c — Multi-thread ARM64 FP64/NEON CPU stress + throughput bench
 #include <pthread.h>
 #include <stdint.h>

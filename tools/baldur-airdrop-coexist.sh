@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 set -euo pipefail
 
 # ==============================================================================
@@ -83,10 +84,13 @@ STATE_FILE="/var/run/baldur-airdrop-coexist.state"
 LOG_FILE="/var/log/baldur-airdrop-coexist.log"
 BOOST_FILE="/tmp/baldur_airdrop_boost"
 ALLOW_FILE="/tmp/allow_awdl"
+ALLOW_MANAGED_TAG="managed-by-baldur-airdrop-coexist"
 TARGET_WIFI_PS=${target_ps}
 
 POLL_IDLE_SEC=2
 POLL_ACTIVE_SEC=1
+POLL_DARK_SEC=15            # Low-wakeup backoff when display is off and no AirDrop session is active
+DARK_CHECK_INTERVAL_SEC=6   # Check NativeGopDisplay power state lazily while idle
 SESSION_HOLD_SEC=8          # Keep awdl0 UP for 8s after last AirDrop data activity
 DISCOVERY_IDLE_SEC=35       # Discovery window for Finder/BLE/AWDL wakeups when en0 is idle
 DISCOVERY_ACTIVE_SEC=12     # Shorter window when en0 has interactive traffic
@@ -148,22 +152,59 @@ read_airlink_data_pkts() {
   sanitize_uint "\$val"
 }
 
-is_awdl_up() {
-  ifconfig awdl0 2>/dev/null | head -n 1 | grep -q "<UP,"
+# Read awdl0 UP status and link-local IPv6 prefix in one ifconfig invocation.
+# Sets global variables awdl_up (0/1) and awdl_ipv6_pfx.
+probe_awdl_iface() {
+  awdl_up=0
+  awdl_ipv6_pfx=""
+  _if_out="\$(ifconfig awdl0 2>/dev/null || true)"
+  case "\$_if_out" in
+    *"<UP,"*) awdl_up=1 ;;
+  esac
+  if [ "\$awdl_up" -eq 1 ]; then
+    awdl_ipv6_pfx="\$(printf '%s\n' "\$_if_out" | awk '
+      /inet6 fe80::/ {
+        addr = \$2
+        sub(/%.*/, "", addr)
+        n = split(addr, a, ":")
+        if (n >= 4) {
+          printf "%s:%s:%s:%s:", a[1], a[2], a[3], a[4]
+        }
+        exit
+      }
+    ')"
+  fi
 }
 
-get_awdl_ipv6_prefix() {
-  ifconfig awdl0 2>/dev/null | awk '
-    /inet6 fe80::/ {
-      addr = \$2
-      sub(/%.*/, "", addr)
-      n = split(addr, a, ":")
-      if (n >= 4) {
-        printf "%s:%s:%s:%s:", a[1], a[2], a[3], a[4]
-      }
-      exit
-    }
-  '
+is_display_asleep() {
+  ioreg -l -r -c NativeGopDisplay -d 1 2>/dev/null | grep -Eq '"sm8750-display-power" = (No|0)'
+}
+
+# Coordinate /tmp/allow_awdl with local.baldur.power-auto (baldur-power-daemon) so
+# it does not tear down awdl0 while we hold awdl0 UP, without overriding a user's
+# manual empty /tmp/allow_awdl file.
+is_manual_allow_active() {
+  [ -f "\$ALLOW_FILE" ] || return 1
+  if [ "\$(cat "\$ALLOW_FILE" 2>/dev/null || true)" = "\$ALLOW_MANAGED_TAG" ]; then
+    return 1
+  fi
+  return 0
+}
+
+sync_power_daemon_allow_flag() {
+  want_up="\$1"
+  if is_manual_allow_active; then
+    return 0
+  fi
+  if [ "\$want_up" -eq 1 ]; then
+    if [ ! -f "\$ALLOW_FILE" ]; then
+      printf '%s\n' "\$ALLOW_MANAGED_TAG" > "\$ALLOW_FILE" 2>/dev/null || true
+    fi
+  else
+    if [ -f "\$ALLOW_FILE" ] && [ "\$(cat "\$ALLOW_FILE" 2>/dev/null || true)" = "\$ALLOW_MANAGED_TAG" ]; then
+      rm -f "\$ALLOW_FILE" 2>/dev/null || true
+    fi
+  fi
 }
 
 # Prints "<sock_count> <total_tcp_bytes>" for active unicast TCP sockets on awdl0
@@ -171,7 +212,7 @@ get_awdl_ipv6_prefix() {
 # so match the awdl0 link-local IPv6 prefix or ".8770" and read rxbytes+txbytes
 # from netstat -anv -f inet6 -p tcp.
 read_awdl_tcp_state() {
-  pfx="\$(get_awdl_ipv6_prefix)"
+  pfx="\$1"
   res="\$(netstat -anv -f inet6 -p tcp 2>/dev/null | awk -v pfx="\$pfx" '
     \$1 ~ /^tcp/ &&
     \$6 ~ /^(ESTABLISHED|SYN_SENT|SYN_RCVD|CLOSE_WAIT)\$/ {
@@ -277,7 +318,9 @@ cur_ps="\$(sysctl -n machdep.sm8750_wifi_ps 2>/dev/null || printf 'na')"
 if [ "\$cur_ps" != "\$TARGET_WIFI_PS" ] && [ "\$cur_ps" != "na" ]; then
   sysctl -w "machdep.sm8750_wifi_ps=\$TARGET_WIFI_PS" >/dev/null 2>&1 || true
 fi
-if ! is_awdl_up; then
+sync_power_daemon_allow_flag 1
+probe_awdl_iface
+if [ "\$awdl_up" -eq 0 ]; then
   ifconfig awdl0 up >/dev/null 2>&1 || true
 fi
 
@@ -298,6 +341,8 @@ cooldown_until=0
 fruitless_streak=0
 last_state_write=0
 last_ui_check=0
+last_dark_check=0
+display_asleep=0
 share_ui=0
 airdrop_ui=0
 prev_ui_open=0
@@ -308,6 +353,17 @@ while true; do
   now="\$(date +%s)"
   dt=\$((now - prev_ts))
   [ "\$dt" -lt 1 ] && dt=1
+
+  if [ "\$state" != "AIRDROP_SESSION" ] && [ \$((now - last_dark_check)) -ge "\$DARK_CHECK_INTERVAL_SEC" ]; then
+    if is_display_asleep; then
+      display_asleep=1
+    else
+      display_asleep=0
+    fi
+    last_dark_check="\$now"
+  elif [ "\$state" = "AIRDROP_SESSION" ]; then
+    display_asleep=0
+  fi
 
   wifi_ps="\$(sysctl -n machdep.sm8750_wifi_ps 2>/dev/null || printf 'na')"
 
@@ -332,7 +388,9 @@ while true; do
   [ "\$now" -lt "\$en0_active_until" ] && en0_active=1
 
   manual_allow=0
-  [ -f "\$ALLOW_FILE" ] && manual_allow=1
+  if is_manual_allow_active; then
+    manual_allow=1
+  fi
 
   boost_until="\$(read_boost_until)"
   manual_boost=0
@@ -342,19 +400,24 @@ while true; do
     rm -f "\$BOOST_FILE" 2>/dev/null || true
   fi
 
-  if [ \$((now - last_ui_check)) -ge "\$UI_CHECK_INTERVAL_SEC" ]; then
-    share_ui=0
-    if has_airdrop_share_ui; then
-      share_ui=1
+  # Only spawn the CoreGraphics python3 window probe when the screen is awake AND Share Sheet
+  # UI state can actually change the coexistence decision (preempting/exiting STA_BOOST or
+  # holding AIRDROP_DISCOVERY); eliminates 100% of idle python3 forks in AIRDROP_READY and dark screen.
+  if [ "\$display_asleep" -eq 0 ] && [ "\$manual_allow" -eq 0 ] && \
+     { [ "\$en0_bulk" -eq 1 ] || [ "\$state" = "STA_BOOST" ] || [ "\$state" = "AIRDROP_DISCOVERY" ]; }; then
+    if [ \$((now - last_ui_check)) -ge "\$UI_CHECK_INTERVAL_SEC" ]; then
+      share_ui=0
+      if has_airdrop_share_ui; then
+        share_ui=1
+      fi
+      last_ui_check="\$now"
     fi
-    last_ui_check="\$now"
+  else
+    share_ui=0
   fi
   airdrop_ui="\$share_ui"
 
-  awdl_up=0
-  if is_awdl_up; then
-    awdl_up=1
-  fi
+  probe_awdl_iface
 
   awdl_bps=0
   awdl_pps=0
@@ -369,36 +432,41 @@ while true; do
     fi
     prev_awdl_bytes="\$cur_awdl_bytes"
 
-    cur_airlink_pkts="\$(read_airlink_data_pkts)"
-    if [ "\$cur_airlink_pkts" -ge "\$prev_airlink_pkts" ]; then
-      awdl_pps=\$(((cur_airlink_pkts - prev_airlink_pkts) / dt))
-    fi
-    prev_airlink_pkts="\$cur_airlink_pkts"
-
-    tcp_state="\$(read_awdl_tcp_state)"
-    cur_awdl_tcp_cnt="\$(printf '%s' "\$tcp_state" | awk '{print \$1}')"
-    cur_awdl_tcp_bytes="\$(printf '%s' "\$tcp_state" | awk '{print \$2}')"
-    cur_awdl_tcp_cnt="\$(sanitize_uint "\$cur_awdl_tcp_cnt")"
-    cur_awdl_tcp_bytes="\$(sanitize_uint "\$cur_awdl_tcp_bytes")"
-
-    if [ "\$cur_awdl_tcp_cnt" -gt 0 ]; then
-      sess_sock=1
-      sess_active=1
-      if [ "\$prev_awdl_tcp_cnt" -gt 0 ] && [ "\$cur_awdl_tcp_cnt" -eq "\$prev_awdl_tcp_cnt" ] && [ "\$cur_awdl_tcp_bytes" -ge "\$prev_awdl_tcp_bytes" ]; then
-        awdl_tcp_bps=\$(((cur_awdl_tcp_bytes - prev_awdl_tcp_bytes) / dt))
+    # Skip heavy netstat -anv and ioreg AirLink queries when awdl0 saw zero bytes and no session is active.
+    if [ "\$awdl_bps" -gt 0 ] || [ "\$state" = "AIRDROP_SESSION" ]; then
+      cur_airlink_pkts="\$(read_airlink_data_pkts)"
+      if [ "\$cur_airlink_pkts" -ge "\$prev_airlink_pkts" ]; then
+        awdl_pps=\$(((cur_airlink_pkts - prev_airlink_pkts) / dt))
       fi
-    fi
-    prev_awdl_tcp_cnt="\$cur_awdl_tcp_cnt"
-    prev_awdl_tcp_bytes="\$cur_awdl_tcp_bytes"
+      prev_airlink_pkts="\$cur_airlink_pkts"
 
-    if [ "\$awdl_tcp_bps" -ge "\$AWDL_TCP_SESSION_BPS" ]; then
-      sess_active=1
-    elif [ "\$awdl_bps" -ge "\$AWDL_SESSION_BPS" ] && [ "\$awdl_pps" -ge "\$AWDL_SESSION_PPS" ]; then
-      sess_active=1
+      tcp_state="\$(read_awdl_tcp_state "\$awdl_ipv6_pfx")"
+      cur_awdl_tcp_cnt="\$(printf '%s' "\$tcp_state" | awk '{print \$1}')"
+      cur_awdl_tcp_bytes="\$(printf '%s' "\$tcp_state" | awk '{print \$2}')"
+      cur_awdl_tcp_cnt="\$(sanitize_uint "\$cur_awdl_tcp_cnt")"
+      cur_awdl_tcp_bytes="\$(sanitize_uint "\$cur_awdl_tcp_bytes")"
+
+      if [ "\$cur_awdl_tcp_cnt" -gt 0 ]; then
+        sess_sock=1
+        sess_active=1
+        if [ "\$prev_awdl_tcp_cnt" -gt 0 ] && [ "\$cur_awdl_tcp_cnt" -eq "\$prev_awdl_tcp_cnt" ] && [ "\$cur_awdl_tcp_bytes" -ge "\$prev_awdl_tcp_bytes" ]; then
+          awdl_tcp_bps=\$(((cur_awdl_tcp_bytes - prev_awdl_tcp_bytes) / dt))
+        fi
+      fi
+      prev_awdl_tcp_cnt="\$cur_awdl_tcp_cnt"
+      prev_awdl_tcp_bytes="\$cur_awdl_tcp_bytes"
+
+      if [ "\$awdl_tcp_bps" -ge "\$AWDL_TCP_SESSION_BPS" ]; then
+        sess_active=1
+      elif [ "\$awdl_bps" -ge "\$AWDL_SESSION_BPS" ] && [ "\$awdl_pps" -ge "\$AWDL_SESSION_PPS" ]; then
+        sess_active=1
+      fi
+    else
+      prev_awdl_tcp_cnt=0
+      prev_awdl_tcp_bytes=0
     fi
   else
     prev_awdl_bytes="\$(read_if_bytes awdl0)"
-    prev_airlink_pkts="\$(read_airlink_data_pkts)"
     prev_awdl_tcp_cnt=0
     prev_awdl_tcp_bytes=0
   fi
@@ -486,6 +554,7 @@ while true; do
 
   awdl_str="DOWN"
   [ "\$awdl_up" -eq 1 ] && awdl_str="UP"
+  sync_power_daemon_allow_flag "\$awdl_up"
 
   if [ "\$state" != "\$prev_state" ] || [ \$((now - last_state_write)) -ge 6 ]; then
     write_state "\$state" "\$awdl_str" "\$wifi_ps" "\$en0_bps" "\$awdl_bps" "\$awdl_pps" "\$awdl_tcp_bps" "\$sess_sock" "\$airdrop_ui" "\$hold_rem" "\$disc_rem" "\$cd_rem"
@@ -493,7 +562,9 @@ while true; do
     last_state_write="\$now"
   fi
 
-  if [ "\$state" = "AIRDROP_READY" ] || [ "\$state" = "STA_BOOST" ]; then
+  if [ "\$display_asleep" -eq 1 ] && [ "\$state" != "AIRDROP_SESSION" ]; then
+    sleep "\$POLL_DARK_SEC"
+  elif [ "\$state" = "AIRDROP_READY" ] || [ "\$state" = "STA_BOOST" ]; then
     sleep "\$POLL_IDLE_SEC"
   else
     sleep "\$POLL_ACTIVE_SEC"

@@ -380,6 +380,13 @@ struct BaldurBtHciShim {
       if (!hasLeFeatures || (leFeatures[5] & 0x18u) == 0u) {
         params[5] = uint8_t(params[5] & ~0x01u);
       }
+      // Keep bit 2 (LE Connection Update Complete) enabled whenever any connection event
+      // (LE Connection Complete bit 0, Enhanced v1 bit 9, or Enhanced v2 bit 40) is enabled:
+      // bluetoothd's sleep mask (0x61a7b) drops bit 2 and leaves it cleared after wake,
+      // stalling reconnected BLE peripherals waiting for connection parameter updates.
+      if (((params[0] & 0x01u) | (params[1] & 0x02u) | (params[5] & 0x01u)) != 0u) {
+        params[0] = uint8_t(params[0] | 0x04u);
+      }
       if ((params[0] & 0x01u) != 0u) {
         if (!hasLeFeatures || (leFeatures[0] & 0x20u) != 0u) params[0] = uint8_t(params[0] | 0x40u);
         if (!hasLeFeatures || (leFeatures[1] & 0x09u) != 0u) params[1] = uint8_t(params[1] | 0x08u);
@@ -574,6 +581,11 @@ struct BaldurBtHciShim {
       }
     } else if (f.patchCmdMask && f.pos == 25) {
       b = uint8_t(b | 0x0cu);
+    } else if (f.watchLeFeat && f.pos == 11) {
+      // Mask Connection Subrating (LE feature bit 37 = byte 4 bit 5): a peripheral that
+      // changes connection parameters while a subrate factor is active is lost one supervision
+      // timeout later (HCI reason 8). Without bit 37 bluetoothd keeps plain intervals.
+      b = uint8_t(b & ~0x20u);
     } else if (f.watchBufSize && f.pos == 9 && self) {
       self->scoMtu = b;
     }
@@ -664,6 +676,11 @@ struct BaldurBtHciShim {
   void onScanTransComplete(uint8_t ncmd, uint8_t status)
   {
     if (scanTrans == ScanTrans::WaitDisable) {
+      if (status != 0x00u) {
+        // Still scanning with the old parameters; do not clear leScanActive or stage 0x2041.
+        completeScanReply(ncmd, status);
+        return;
+      }
       leScanActive = false;
       scanTrans = ScanTrans::WaitParams;
       stageSynthTx(scanParamsCmd, sizeof(scanParamsCmd));
@@ -678,7 +695,7 @@ struct BaldurBtHciShim {
         stageSynthTx(enCmd, sizeof(enCmd));
       }
     } else if (scanTrans == ScanTrans::WaitFinalEnable) {
-      leScanActive = (scanTargetEnable != 0u) && (status == 0x00u);
+      if (status == 0x00u) leScanActive = (scanTargetEnable != 0u);
       completeScanReply(ncmd, status);
     } else if (scanTrans == ScanTrans::WaitParamsOnly) {
       completeScanReply(ncmd, status);
@@ -852,7 +869,7 @@ struct BaldurBtHciShim {
       return true;
     }
     if (plen >= 20u && params[0] == 0x04u && params[1] == 0x39u) {
-      // MultiCore wire layout: [0..1]=04 39, [9]=core0_en, [13]=dup_filter,
+      // MultiCore wire layout: [0..1]=04 39, [3]=dup_filter, [9]=core0_en, [13]=scan_priority,
       // [16]=own_addr_type, [17]=filter_policy, [18]=scanning_phys, [19]=0,
       // [20]=scan_type, [21..22]=interval, [23..24]=window, [25]=flags (when scanning_phys != 0).
       const bool core0On = (params[9] != 0u) && (params[18] != 0u) && (plen >= 26u);
@@ -861,7 +878,7 @@ struct BaldurBtHciShim {
       } else {
         const uint16_t interval = uint16_t(params[21]) | (uint16_t(params[22]) << 8);
         const uint16_t window = uint16_t(params[23]) | (uint16_t(params[24]) << 8);
-        startSrsScanTranslation(0x39u, 1u, params[13], params[20], params[16], params[17], interval, window);
+        startSrsScanTranslation(0x39u, 1u, params[3], params[20], params[16], params[17], interval, window);
       }
       return true;
     }

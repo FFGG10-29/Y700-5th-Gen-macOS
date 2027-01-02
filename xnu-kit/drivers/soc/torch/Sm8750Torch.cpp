@@ -34,7 +34,6 @@ namespace {
 
 struct Args {
   uint32_t level;
-  uint32_t delay;
 };
 Args gArgs;
 
@@ -48,7 +47,6 @@ uint32_t bootArg(const char *name, uint32_t fallback)
 void readArgs()
 {
   gArgs.level = bootArg("baldur-torch", kDefaultLevel);
-  gArgs.delay = bootArg("baldur-torch-delay", 20);
 }
 
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -306,10 +304,6 @@ void Sm8750Torch::fail(const char *why)
 
 void Sm8750Torch::run()
 {
-  if (gArgs.delay > 0) {
-    note("delaying SPMI init by %u s (baldur-torch-delay) to avoid boot-time USB OTG SPMI contention", gArgs.delay);
-    IOSleep(gArgs.delay * 1000);
-  }
   stage(1, "SPMI: the arbiter and the flash module's APID (read only)");
   sm8850spmi::Peripheral &pmic = gPort.pmic;
   const char *missing = pmic.open(gIo, kPpid);

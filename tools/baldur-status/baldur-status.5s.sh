@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # <bitbar.title>BaldurStatus</bitbar.title>
 # <bitbar.version>v1.1</bitbar.version>
 # <bitbar.author>Y700 Gen5 macOS Community</bitbar.author>
@@ -9,13 +10,20 @@
 # <swiftbar.hideDisablePlugin>true</swiftbar.hideDisablePlugin>
 # <swiftbar.hideSwiftBar>true</swiftbar.hideSwiftBar>
 
-export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+set -u
+export PATH="${BALDUR_STATUS_PATH:-/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin}"
 LC_ALL=C
 
+BALDUR_SET_HZ="${BALDUR_SET_HZ:-/usr/local/bin/baldur-set-hz}"
+NET_STATE="${BALDUR_STATUS_NET_STATE:-/tmp/baldur_status_net.state}"
+MANUAL_FLAG="${BALDUR_POWER_MANUAL_FLAG:-/tmp/baldur_power_manual}"
+
 # Skip heavy 5 s polling (ioreg/ps/vm_stat/netstat) while the built-in display is asleep.
-if [ -x /usr/local/bin/baldur-set-hz ]; then
-  case "$(/usr/local/bin/baldur-set-hz --status 2>/dev/null)" in
-    "STATE ASLEEP"*)
+HZ_STATUS=""
+if [ -x "$BALDUR_SET_HZ" ]; then
+  HZ_STATUS="$("$BALDUR_SET_HZ" --status 2>/dev/null || true)"
+  case "$HZ_STATUS" in
+    "STATE ASLEEP"*|*"DISPLAY_ASLEEP=1"*)
       echo "Baldur | 息屏"
       echo "---"
       echo "屏幕已休眠，暂停 5 秒遥测轮询以降低待机唤醒"
@@ -25,7 +33,8 @@ if [ -x /usr/local/bin/baldur-set-hz ]; then
 fi
 
 # --- 1. Battery & Real Hardware Wattage (AppleSmartBattery) ---
-eval "$(ioreg -rn AppleSmartBattery 2>/dev/null | awk '
+EXT="No"; CAP=0; VOLT_MV=0; AMP_MA=0; SYS_MW=0; IN_MW=0; BAT_MW=0; BTEMP_C100=0; TTE=0
+IFS=$'\t' read -r EXT CAP VOLT_MV AMP_MA SYS_MW IN_MW BAT_MW BTEMP_C100 TTE <<< "$(ioreg -rn AppleSmartBattery 2>/dev/null | awk '
 function s64(v,   tail) {
   if (length(v) >= 19 && substr(v, 1, 10) == "1844674407") {
     tail = substr(v, 11) + 0
@@ -34,8 +43,8 @@ function s64(v,   tail) {
   return v + 0
 }
 /"ExternalConnected" =/ { ext = $NF }
-/"CurrentCapacity" =/ { cap = $NF }
-/"Voltage" =/ { if (!volt) volt = $NF }
+/"CurrentCapacity" =/ { cap = $NF + 0 }
+/"Voltage" =/ { if (!volt) volt = $NF + 0 }
 /"InstantAmperage" =/ { if (!amp_set) { amp = s64($NF); amp_set = 1 } }
 /"PowerTelemetryData" =/ {
   if (match($0, /"SystemLoad"=([0-9]+)/)) { s = substr($0, RSTART, RLENGTH); sub(/.*=/, "", s); sys_mw = s + 0 }
@@ -47,28 +56,58 @@ function s64(v,   tail) {
   if (match($0, /"AvgTimeToEmpty"=([0-9]+)/)) { s = substr($0, RSTART, RLENGTH); sub(/.*=/, "", s); tte = s + 0 }
 }
 END {
-  printf "EXT=%s\nCAP=%d\nVOLT_MV=%d\nAMP_MA=%d\nSYS_MW=%d\nIN_MW=%d\nBAT_MW=%d\nBTEMP_C100=%d\nTTE=%d\n", ext, cap, volt, amp, sys_mw, in_mw, bat_mw, btemp, tte
+  gsub(/[\t\r\n]/, "", ext)
+  if (ext == "") ext = "No"
+  printf "%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n", ext, cap+0, volt+0, amp+0, sys_mw+0, in_mw+0, bat_mw+0, btemp+0, tte+0
 }')"
+EXT="${EXT:-No}"
+CAP="${CAP:-0}"
+VOLT_MV="${VOLT_MV:-0}"
+AMP_MA="${AMP_MA:-0}"
+SYS_MW="${SYS_MW:-0}"
+IN_MW="${IN_MW:-0}"
+BAT_MW="${BAT_MW:-0}"
+BTEMP_C100="${BTEMP_C100:-0}"
+TTE="${TTE:-0}"
 
 # --- 2. CPU / Thermal / GPU (Sm8750Thermal + AGXAccelerator) ---
-eval "$(ioreg -rn Sm8750Thermal 2>/dev/null | awk '
-/"cpu0-current-mhz" =/ { c0mhz = $NF }
-/"cpu1-current-mhz" =/ { c1mhz = $NF }
-/"cpu0-temp-deci-c" =/ { c0t = $NF }
-/"cpu1-temp-deci-c" =/ { c1t = $NF }
-/"gpu-temp-deci-c" =/ { gt = $NF }
-/"ddr-temp-deci-c" =/ { dt = $NF }
-/"skin-mC" =/ { skin = $NF }
-/"cpu-speed-limit" =/ { slim = $NF }
-/"thermal-throttle-state" =/ { gsub(/"/, "", $NF); tstate = $NF }
+C0_MHZ=0; C1_MHZ=0; C0_T=0; C1_T=0; GPU_T=0; DDR_T=0; SKIN_MC=0; CPU_LIM=0; TSTATE="nominal"
+IFS=$'\t' read -r C0_MHZ C1_MHZ C0_T C1_T GPU_T DDR_T SKIN_MC CPU_LIM TSTATE <<< "$(ioreg -rn Sm8750Thermal 2>/dev/null | awk '
+/"cpu0-current-mhz" =/ { c0mhz = $NF + 0 }
+/"cpu1-current-mhz" =/ { c1mhz = $NF + 0 }
+/"cpu0-temp-deci-c" =/ { c0t = $NF + 0 }
+/"cpu1-temp-deci-c" =/ { c1t = $NF + 0 }
+/"gpu-temp-deci-c" =/ { gt = $NF + 0 }
+/"ddr-temp-deci-c" =/ { dt = $NF + 0 }
+/"skin-mC" =/ { skin = $NF + 0 }
+/"cpu-speed-limit" =/ { slim = $NF + 0 }
+/"thermal-throttle-state" =/ {
+  v = $0
+  sub(/^.*= */, "", v)
+  gsub(/^"|"$|[\t\r\n]/, "", v)
+  tstate = v
+}
 END {
-  printf "C0_MHZ=%d\nC1_MHZ=%d\nC0_T=%d\nC1_T=%d\nGPU_T=%d\nDDR_T=%d\nSKIN_MC=%d\nCPU_LIM=%d\nTSTATE=%s\n", c0mhz, c1mhz, c0t, c1t, gt, dt, skin, slim, (tstate ? tstate : "nominal")
+  if (tstate == "") tstate = "nominal"
+  printf "%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\n", c0mhz+0, c1mhz+0, c0t+0, c1t+0, gt+0, dt+0, skin+0, slim+0, tstate
 }')"
+C0_MHZ="${C0_MHZ:-0}"
+C1_MHZ="${C1_MHZ:-0}"
+C0_T="${C0_T:-0}"
+C1_T="${C1_T:-0}"
+GPU_T="${GPU_T:-0}"
+DDR_T="${DDR_T:-0}"
+SKIN_MC="${SKIN_MC:-0}"
+CPU_LIM="${CPU_LIM:-0}"
+TSTATE="${TSTATE:-nominal}"
 
-eval "$(ioreg -rn AGXAccelerator 2>/dev/null | awk '
-/"BaldurGpuBusyPct" =/ { gbusy = $NF }
-/"BaldurGpuFreqMhz" =/ { gmhz = $NF }
-END { printf "GPU_BUSY=%d\nGPU_MHZ=%d\n", gbusy, gmhz }')"
+GPU_BUSY=0; GPU_MHZ=0
+IFS=$'\t' read -r GPU_BUSY GPU_MHZ <<< "$(ioreg -rn AGXAccelerator 2>/dev/null | awk '
+/"BaldurGpuBusyPct" =/ { gbusy = $NF + 0 }
+/"BaldurGpuFreqMhz" =/ { gmhz = $NF + 0 }
+END { printf "%d\t%d\n", gbusy+0, gmhz+0 }')"
+GPU_BUSY="${GPU_BUSY:-0}"
+GPU_MHZ="${GPU_MHZ:-0}"
 
 PROF="$(sysctl -n kern.baldur_cpu.thermal_profile 2>/dev/null || echo 0)"
 case "$PROF" in
@@ -77,35 +116,49 @@ case "$PROF" in
   *) PROF_NAME="均衡 (Balanced)" ;;
 esac
 MANUAL_TAG="自动联动"
-[ -f /tmp/baldur_power_manual ] && MANUAL_TAG="手动锁定"
+[ -f "$MANUAL_FLAG" ] && MANUAL_TAG="手动锁定"
 
 # --- 3. CPU Usage (lightweight ps sum, zero top!) & Load ---
 NCPU="$(sysctl -n hw.ncpu 2>/dev/null || echo 8)"
-CPU_PCT="$(ps -A -o %cpu 2>/dev/null | awk -v n="${NCPU:-8}" 'NR>1{s+=$1} END{v=(n>0)?s/n:0; if(v>100)v=100; printf "%.0f", v}')"
+NCPU="${NCPU:-8}"
+CPU_PCT="$(ps -A -o %cpu 2>/dev/null | awk -v n="$NCPU" 'NR>1{s+=$1} END{v=(n>0)?s/n:0; if(v>100)v=100; printf "%.0f", v}')"
+CPU_PCT="${CPU_PCT:-0}"
 LOAD_AVG="$(sysctl -n vm.loadavg 2>/dev/null | awk '{print $2", "$3", "$4}')"
+LOAD_AVG="${LOAD_AVG:-0.00, 0.00, 0.00}"
 
 # --- 4. Memory (vm_stat + swap) ---
 MEM_TOTAL_B="$(sysctl -n hw.memsize 2>/dev/null || echo 9395240960)"
+MEM_TOTAL_B="${MEM_TOTAL_B:-9395240960}"
 SWAP_USED="$(sysctl -n vm.swapusage 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="used") print $(i+2)}')"
-eval "$(vm_stat | awk -v tot="$MEM_TOTAL_B" '
-/page size of/ { ps = $(NF-1) }
+SWAP_USED="${SWAP_USED:-0M}"
+MEM_USED_GB="0.00"; MEM_TOT_GB="0.00"; MEM_PCT="0"; MEM_ACT_GB="0.00"; MEM_WIRED_GB="0.00"; MEM_COMP_GB="0.00"
+IFS=$'\t' read -r MEM_USED_GB MEM_TOT_GB MEM_PCT MEM_ACT_GB MEM_WIRED_GB MEM_COMP_GB <<< "$(vm_stat 2>/dev/null | awk -v tot="$MEM_TOTAL_B" '
+/page size of/ { ps = $(NF-1) + 0 }
 /Pages active:/ { act = $NF + 0 }
 /Pages wired down:/ { wired = $NF + 0 }
 /Pages occupied by compressor:/ { comp = $NF + 0 }
 END {
   used = (act + wired + comp) * ps
   pct = (tot > 0) ? (used * 100.0 / tot) : 0
-  printf "MEM_USED_GB=%.2f\nMEM_TOT_GB=%.2f\nMEM_PCT=%.0f\nMEM_ACT_GB=%.2f\nMEM_WIRED_GB=%.2f\nMEM_COMP_GB=%.2f\n", used/1073741824, tot/1073741824, pct, act*ps/1073741824, wired*ps/1073741824, comp*ps/1073741824
+  printf "%.2f\t%.2f\t%.0f\t%.2f\t%.2f\t%.2f\n", used/1073741824, tot/1073741824, pct, act*ps/1073741824, wired*ps/1073741824, comp*ps/1073741824
 }')"
+MEM_USED_GB="${MEM_USED_GB:-0.00}"
+MEM_TOT_GB="${MEM_TOT_GB:-0.00}"
+MEM_PCT="${MEM_PCT:-0}"
+MEM_ACT_GB="${MEM_ACT_GB:-0.00}"
+MEM_WIRED_GB="${MEM_WIRED_GB:-0.00}"
+MEM_COMP_GB="${MEM_COMP_GB:-0.00}"
 
 # --- 5. Real-time Wi-Fi Speed (en0 byte delta) ---
-NET_STATE="/tmp/baldur_status_net.state"
 NOW_S="$(date +%s)"
-read -r RX_B TX_B <<< "$(netstat -ibn -I en0 2>/dev/null | awk '$3 ~ /^<Link#/ {print $7, $10; exit}')"
+RX_B=0; TX_B=0
+read -r RX_B TX_B <<< "$(netstat -ibn -I en0 2>/dev/null | awk '$3 ~ /^<Link#/ {printf "%d %d\n", $7+0, $10+0; exit}')"
 RX_B="${RX_B:-0}"; TX_B="${TX_B:-0}"
 DOWN_STR="0 KB/s"; NET_UP_STR="0 KB/s"
 if [ -f "$NET_STATE" ]; then
-  read -r PREV_S PREV_RX PREV_TX < "$NET_STATE"
+  PREV_S=0; PREV_RX=0; PREV_TX=0
+  read -r PREV_S PREV_RX PREV_TX < "$NET_STATE" || true
+  PREV_S="${PREV_S:-0}"; PREV_RX="${PREV_RX:-0}"; PREV_TX="${PREV_TX:-0}"
   DT=$(( NOW_S - PREV_S ))
   if [ "$DT" -gt 0 ] && [ "$RX_B" -ge "$PREV_RX" ] && [ "$TX_B" -ge "$PREV_TX" ]; then
     DRX=$(( (RX_B - PREV_RX) / DT ))
@@ -116,33 +169,28 @@ if [ -f "$NET_STATE" ]; then
 fi
 echo "$NOW_S $RX_B $TX_B" > "$NET_STATE"
 EN0_IP="$(ipconfig getifaddr en0 2>/dev/null || echo '未连接')"
+EN0_IP="${EN0_IP:-未连接}"
 
-# --- 6. Display Hz (cached for 30s to stay ultra-light) ---
-HZ_CACHE="/tmp/baldur_status_hz.cache"
-REFRESH_HZ=0
-if [ ! -f "$HZ_CACHE" ]; then
-  REFRESH_HZ=1
-else
-  CACHE_AGE=$(( NOW_S - $(stat -f '%m' "$HZ_CACHE" 2>/dev/null || echo 0) ))
-  [ "$CACHE_AGE" -ge 30 ] && REFRESH_HZ=1
-fi
-if [ "$REFRESH_HZ" = "1" ]; then
-  HZ_LINE="$(/usr/local/bin/baldur-set-hz 2>/dev/null || echo 'CURRENT 1520x952 (px 3040x1904) @ 120.0Hz')"
-  echo "$HZ_LINE" > "$HZ_CACHE"
-else
-  HZ_LINE="$(cat "$HZ_CACHE")"
-fi
+# Reuse the JXA status query. Native helpers may only print pixel dimensions without --status.
+case "$HZ_STATUS" in
+  *CURRENT_HZ=*MODE=*)
+    RATE=${HZ_STATUS#*CURRENT_HZ=}
+    HZ_LINE="CURRENT ${HZ_STATUS##*MODE=} @ ${RATE%%$'\n'*}Hz" ;;
+  *) HZ_LINE="$("$BALDUR_SET_HZ" 2>/dev/null || true)" ;;
+esac
 DISP_PX="$(echo "$HZ_LINE" | sed -n 's/.*px \([0-9]*x[0-9]*\).*/\1/p')"
 DISP_HZ="$(echo "$HZ_LINE" | sed -n 's/.*@ \([0-9]*\)\..*/\1/p')"
-[ -z "$DISP_PX" ] && DISP_PX="3040x1904"
-[ -z "$DISP_HZ" ] && DISP_HZ="120"
+[ -z "$DISP_PX" ] && DISP_PX="?"
+[ -z "$DISP_HZ" ] && DISP_HZ="?"
 
 # --- 7. Disk, OS & Uptime ---
 OS_VER="$(sw_vers -productVersion 2>/dev/null || echo 'macOS')"
 XNU_VER="$(uname -r 2>/dev/null || echo 'XNU')"
-read -r DISK_USED DISK_TOT DISK_PCT <<< "$(df -h / | awk 'NR==2{print $3, $2, $5}')"
+DISK_USED="-"; DISK_TOT="-"; DISK_PCT="0%"
+read -r DISK_USED DISK_TOT DISK_PCT <<< "$(df -h / 2>/dev/null | awk 'NR==2{print $3, $2, $5}')"
+DISK_USED="${DISK_USED:-"-"}"; DISK_TOT="${DISK_TOT:-"-"}"; DISK_PCT="${DISK_PCT:-0%}"
 BOOT_S="$(sysctl -n kern.boottime 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="sec") {v=$(i+2); gsub(/[^0-9]/,"",v); print v; exit}}')"
-UP_M=$(( (NOW_S - ${BOOT_S:-NOW_S}) / 60 ))
+UP_M=$(( (NOW_S - ${BOOT_S:-$NOW_S}) / 60 ))
 if [ "$UP_M" -ge 60 ]; then
   UPTIME_STR="$((UP_M/60)) 小时 $((UP_M%60)) 分钟"
 else

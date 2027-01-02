@@ -907,12 +907,14 @@ static void testSrsAtomicScanTranslation()
   assert(!shim.leScanActive && !shim.txPending());
 
   // 5. SRS _SRS_LESetScanEnableWithParametersMultiCore (0xfdd0 sub 0x04 0x39, 38 B start + 32 B stop).
+  //    params[3] is filter_dup; params[13] is scan priority and must NOT be used as filter_dup.
   toCtrl.clear();
   std::vector<uint8_t> mcStart(4 + 38, 0x00);
   mcStart[0] = 0x01u; mcStart[1] = 0xd0u; mcStart[2] = 0xfdu; mcStart[3] = 38u;
   mcStart[4 + 0] = 0x04u; mcStart[4 + 1] = 0x39u; mcStart[4 + 2] = 0x02u;
+  mcStart[4 + 3] = 0x01u;   // filter_dup = 1
   mcStart[4 + 9] = 0x01u;   // core 0 enabled
-  mcStart[4 + 13] = 0x02u;  // filter_dup = 2 (reset per period)
+  mcStart[4 + 13] = 0x02u;  // scan priority = 2 (must NOT leak into 0x2042 filter_dup!)
   mcStart[4 + 16] = 0x01u;  // own_addr_type = 1 (random addr set above)
   mcStart[4 + 17] = 0x00u;  // filter_policy = 0
   mcStart[4 + 18] = 0x01u;  // scanning_phys = 1M
@@ -929,7 +931,7 @@ static void testSrsAtomicScanTranslation()
   assert(shim.forwardRealRx(cc2041Ok, sizeof(cc2041Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
   drainAllTx(shim, txIn, toCtrl, toHost);
   assert(toCtrl.size() == 1u);
-  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00}));
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00}));
   toCtrl.clear();
   assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
   rxOut.clear();
@@ -1612,6 +1614,163 @@ static void testLegacyLeToExtLeTranslation()
   toHost.clear();
 }
 
+static void testConnectionSubratingIsNotOffered()
+{
+  BaldurBtHciShim shim;
+  shim.resetController();
+  const uint8_t features[15] = {
+      0x04, 0x0e, 0x0c, 0x01, 0x03, 0x20, 0x00,
+      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+  };
+  std::vector<uint8_t> host;
+  shim.forwardRealRx(features, sizeof(features), [&](const uint8_t *p, size_t n) {
+    host.insert(host.end(), p, p + n);
+    return n;
+  });
+  std::vector<uint8_t> want(features, features + sizeof(features));
+  want[11] = 0xdfu;  // LE feature bit 37 (Connection Subrating) cleared
+  assert(host == want);
+  assert(shim.hasLeFeatures && shim.leFeatures[4] == 0xdfu);
+
+  // Non-zero Command Complete status must pass through untouched and not latch features.
+  shim.resetController();
+  const uint8_t errFeatures[15] = {
+      0x04, 0x0e, 0x0c, 0x01, 0x03, 0x20, 0x01,
+      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+  };
+  host.clear();
+  shim.forwardRealRx(errFeatures, sizeof(errFeatures), [&](const uint8_t *p, size_t n) {
+    host.insert(host.end(), p, p + n);
+    return n;
+  });
+  assert(host == std::vector<uint8_t>(errFeatures, errFeatures + sizeof(errFeatures)));
+  assert(!shim.hasLeFeatures);
+}
+
+static void testLeEventMaskForcesConnUpdateComplete()
+{
+  BaldurBtHciShim shim;
+  shim.resetController();
+
+  Fifo txIn;
+  std::vector<std::vector<uint8_t>> toCtrl;
+  std::vector<uint8_t> toHost;
+
+  // 1. bluetoothd sleep mask (0x61a7b) has bit 0 & bit 9 set, bit 2 cleared -> bit 2 forced on.
+  txIn.push({0x01, 0x01, 0x20, 0x08, 0x7b, 0x1a, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00});
+  // 2. Enhanced Connection Complete v1 only (bit 9 = params[1] & 0x02) -> bit 2 forced on.
+  txIn.push({0x01, 0x01, 0x20, 0x08, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+  // 3. Advertising report only (no connection event bits) -> bit 2 NOT forced on.
+  txIn.push({0x01, 0x01, 0x20, 0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+  // 4. Enhanced v2 only (bit 40 = params[5] & 0x01) without PAwR -> bit 40 stripped first, bit 2 NOT set.
+  txIn.push({0x01, 0x01, 0x20, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 4u);
+  assert((toCtrl[0][4 + 0] & 0x04u) == 0x04u);
+  assert(toCtrl[1][4 + 0] == 0x04u && toCtrl[1][4 + 1] == 0x02u);
+  assert((toCtrl[2][4 + 0] & 0x04u) == 0x00u);
+  assert(toCtrl[3][4 + 0] == 0x00u && toCtrl[3][4 + 5] == 0x00u);
+  toCtrl.clear();
+
+  // 5. Enhanced v2 only (bit 40) WITH PAwR feature -> bit 40 preserved AND bit 2 forced on.
+  const uint8_t pawrFeat[15] = {
+      0x04, 0x0e, 0x0c, 0x01, 0x03, 0x20, 0x00,
+      0x3f, 0x01, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00,
+  };
+  shim.forwardRealRx(pawrFeat, sizeof(pawrFeat), [](const uint8_t *, size_t n) { return n; });
+  txIn.push({0x01, 0x01, 0x20, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert(toCtrl[0][4 + 0] == 0x04u && toCtrl[0][4 + 5] == 0x01u);
+}
+
+static void testScanEnableErrorPreservesLeScanActive()
+{
+  BaldurBtHciShim shim;
+  shim.resetController();
+
+  Fifo txIn;
+  std::vector<std::vector<uint8_t>> toCtrl;
+  std::vector<uint8_t> toHost;
+  std::vector<uint8_t> rxOut;
+
+  const uint8_t cc2041Ok[7] = {0x04, 0x0e, 0x04, 0x01, 0x41, 0x20, 0x00};
+  const uint8_t cc2042Ok[7] = {0x04, 0x0e, 0x04, 0x01, 0x42, 0x20, 0x00};
+  const uint8_t cc2042Err[7] = {0x04, 0x0e, 0x04, 0x01, 0x42, 0x20, 0x0c};
+
+  // Start scan via MultiCore 04 39 with params[3]=0 (filter_dup=0) and params[13]=2 (priority=2).
+  std::vector<uint8_t> mcStart(4 + 38, 0x00);
+  mcStart[0] = 0x01u; mcStart[1] = 0xd0u; mcStart[2] = 0xfdu; mcStart[3] = 38u;
+  mcStart[4 + 0] = 0x04u; mcStart[4 + 1] = 0x39u; mcStart[4 + 2] = 0x02u;
+  mcStart[4 + 3] = 0x00u;   // filter_dup = 0
+  mcStart[4 + 9] = 0x01u;   // core0_en = 1
+  mcStart[4 + 13] = 0x02u;  // priority = 2
+  mcStart[4 + 18] = 0x01u;  // scanning_phys = 1M
+  mcStart[4 + 21] = 0x60u; mcStart[4 + 23] = 0x30u;
+  txIn.push(mcStart.data(), mcStart.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && toCtrl[0][1] == 0x41u);
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2041Ok, sizeof(cc2041Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00}));
+  toCtrl.clear();
+
+  // 1. WaitFinalEnable error when starting scan (scanTargetEnable=1, status=0x0c) keeps leScanActive=false.
+  assert(shim.forwardRealRx(cc2042Err, sizeof(cc2042Err), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  rxOut.clear();
+  shim.drainRx([&](const uint8_t *p, size_t n) { rxOut.insert(rxOut.end(), p, p + n); return n; });
+  assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x0c, 0x04, 0x39}));
+  assert(!shim.leScanActive && !shim.txPending());
+
+  // Now actually enable scan cleanly so leScanActive == true.
+  txIn.push(mcStart.data(), mcStart.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2041Ok, sizeof(cc2041Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  shim.drainRx([](const uint8_t *, size_t n) { return n; });
+  assert(shim.leScanActive);
+
+  // 2. WaitDisable error (reconfigure while active -> 0x2042(0) fails with 0x0c):
+  //    MUST keep leScanActive == true and MUST NOT stage 0x2041.
+  txIn.push({0x01, 0xd0, 0xfd, 0x0b, 0x04, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x80, 0x00, 0x40, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && (toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}));
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2042Err, sizeof(cc2042Err), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  assert(shim.leScanActive);
+  assert(!shim.hasTxWork() && !shim.txPending());
+  rxOut.clear();
+  shim.drainRx([&](const uint8_t *p, size_t n) { rxOut.insert(rxOut.end(), p, p + n); return n; });
+  assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x0c, 0x04, 0x01}));
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.empty());  // 0x2041 was never staged
+
+  // 3. WaitFinalEnable error when stopping scan (scanTargetEnable=0, status=0x0c):
+  //    MUST keep leScanActive == true.
+  txIn.push({0x01, 0xd0, 0xfd, 0x0b, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && (toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}));
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2042Err, sizeof(cc2042Err), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  assert(shim.leScanActive);
+  assert(!shim.txPending());
+  rxOut.clear();
+  shim.drainRx([&](const uint8_t *p, size_t n) { rxOut.insert(rxOut.end(), p, p + n); return n; });
+  assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x0c, 0x04, 0x01}));
+
+  // 4. Subsequent stop succeeding (status=0x00) clears leScanActive.
+  txIn.push({0x01, 0xd0, 0xfd, 0x0b, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  assert(!shim.leScanActive && !shim.txPending());
+}
+
 }  // namespace
 
 int main()
@@ -1621,9 +1780,12 @@ int main()
   testOversizedUnknownDropAndA2dpReassembly();
   testHfpScoVscRoutingAndFraming();
   testLeAclPacketBoundarySanitization();
+  testConnectionSubratingIsNotOffered();
   testLeEventMaskAndLinkReadySynthesis();
+  testLeEventMaskForcesConnUpdateComplete();
   testPlacementNewAndPassiveBle50();
   testSrsAtomicScanTranslation();
+  testScanEnableErrorPreservesLeScanActive();
   testExtAdvSetRandDeferredReplay();
   testBcmMultiAdvToExtAdvTranslation();
   testLegacyLeToExtLeTranslation();

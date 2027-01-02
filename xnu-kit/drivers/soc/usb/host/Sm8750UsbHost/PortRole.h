@@ -18,6 +18,7 @@
 #include "Ucsi.h"
 #include "Sm8750UsbcContract.h"
 #include "../../../power/UsbcWake.h"   // BaldurPower's USB-C presence word
+#include "../../../power/Sm8750Power/UsbcObservation.h"
 
 namespace sm8750usbhost {
 
@@ -37,6 +38,15 @@ struct PortWitnesses {
 inline bool observePort(PortWitnesses &w, const Sm8750UsbcObservation &s, uint64_t now)
 {
   w.ucsiReady = sm8750_usbc_observation_fresh(&s, now);
+  w.ucsiVersion = s.ucsi_version;
+  w.ucsi = w.ucsiReady ? sm8750ucsi::decodeStatus(s.status, s.status_bytes, s.ucsi_version)
+                       : sm8750ucsi::ConnectorStatus();
+  return w.ucsiReady;
+}
+
+inline bool observePortAny(PortWitnesses &w, const Sm8750UsbcObservation &s, uint64_t now)
+{
+  w.ucsiReady = sm8750_usbc_observation_fresh_any(&s, now);
   w.ucsiVersion = s.ucsi_version;
   w.ucsi = w.ucsiReady ? sm8750ucsi::decodeStatus(s.status, s.status_bytes, s.ucsi_version)
                        : sm8750ucsi::ConnectorStatus();

@@ -19,14 +19,20 @@
 //   the faults: a firmware that refuses the service, one that asks for memory this level does not hand out, a scan that never
 //             starts (the step times out), a scan that starts and never ends (the results stand and the teardown runs), an
 //             event in the wrong step, and the teardown of a ladder that is given up on;
+//   station power save: the inactivity parameter before enable, disable by itself, and pending or rejected work across joins;
 //   the tablet's Wi-Fi address (en0's, the station's): /chosen/mac-address-wifi0 when it is a usable address, else the build's
 //             placeholder, told apart from a tablet that has its own.
-//   c++ -std=c++20 -Wall -Wextra -Werror -I.. wmi_host.cpp -o /tmp/wmi_host && /tmp/wmi_host
+//   See wifi-datapath in tests/host-tests.toml for the generated board header and include paths.
+#include "WifiAwdlBridge.h"
 #include "WifiLink.h"
+#include "WifiSta.h"
+#include "WifiUserControl.h"
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -197,6 +203,8 @@ struct Firmware {
   std::vector<std::pair<uint32_t, uint32_t>> chanEntries;   // (frequency, information word)
   std::vector<uint32_t> commandOrder;                    // every command identifier, in order
   std::vector<std::pair<uint32_t, uint32_t>> vdevParams;  // level 7's device parameters (the hand-off test)
+  std::vector<std::array<uint32_t, 3>> staPsParams;        // (device, parameter, value)
+  std::vector<std::pair<uint32_t, uint32_t>> staPsModes;  // (device, mode)
   uint32_t initWords = 0, scanChannels = 0, scanFlags = 0, scanBssids = 0, scanSsids = 0, vdevStreams = 0, vdevType = 0;
   std::vector<uint32_t> channelList;
   uint8_t vdevMac[6] = {};
@@ -207,6 +215,7 @@ struct Firmware {
   bool answerScanStarted = true, answerScanCompleted = true, sendBeacons = true, badFrameLength = false,
        shortBeacon = false, manyNetworks = false, wrongStepEvent = false, sendExtended = true, badStatus = false;
   uint32_t creditsGivenBack = 0;
+  bool returnCreditUpdates = true;
   // P23: the data interface, its rings as the firmware reads them from the set-up messages, and a radio that — like the chip
   // on the tablet — keeps no frame unless the host gave it receive buffers (rxNeedsRings).
   uint8_t httEndpoint = 1;
@@ -738,6 +747,20 @@ struct Firmware {
       if (cmd) vdevParams.push_back({wmiGet(cmd, 1), wmiGet(cmd, 2)});
       return;
     }
+    case kWmiCmdStaPowersaveParam: {
+      uint32_t size = 0;
+      const uint8_t *cmd = wmiFind(tlvs, left, kWmiTagStaPowersaveParamCmd, &size);
+      CHECK(cmd && size == 3 * 4);
+      if (cmd && size == 3 * 4) staPsParams.push_back({wmiGet(cmd, 0), wmiGet(cmd, 1), wmiGet(cmd, 2)});
+      return;
+    }
+    case kWmiCmdStaPowersaveMode: {
+      uint32_t size = 0;
+      const uint8_t *cmd = wmiFind(tlvs, left, kWmiTagStaPowersaveModeCmd, &size);
+      CHECK(cmd && size == 2 * 4);
+      if (cmd && size == 2 * 4) staPsModes.push_back({wmiGet(cmd, 0), wmiGet(cmd, 1)});
+      return;
+    }
     case kWmiCmdVdevDelete: {
       deleteSeen = true;
       uint32_t size = 0;
@@ -813,7 +836,8 @@ struct Firmware {
         onCommand(message.data() + kHtcHeaderBytes, payload);
         // The credit the firmware gives back when it has taken a message out of one of its receive buffers: without it a
         // host that sends several commands in a row (the radio's set-up of P22) would run out of credits.
-        if ((word0 >> kHtcHdrFlagsShift) & kHtcFlagNeedCreditUpdate) toHost(wmiEndpoint, nullptr, 0, true);
+        if (returnCreditUpdates && ((word0 >> kHtcHdrFlagsShift) & kHtcFlagNeedCreditUpdate))
+          toHost(wmiEndpoint, nullptr, 0, true);
       } else {
         CHECK(false);
       }
@@ -868,13 +892,13 @@ struct Host {
     linkBegin(link, ce, device.io(), options, now);
   }
   // One turn: the chip, the firmware, then the driver.
-  void turn(uint32_t ms = 5)
+  int turn(uint32_t ms = 5)
   {
     device.run();
     firmware.drain();
     device.run();
     now += ms;
-    linkRun(link, now);
+    return linkRun(link, now);
   }
   int run(unsigned turns = 400)
   {
@@ -1441,6 +1465,467 @@ static void testHandOff()
   CHECK(plain.run() == kLinkDone && plain.firmware.deleteSeen);
 }
 
+// Setup events also carry credit reports. Spend the actual surplus on WMI commands and hold further reports.
+static void spendWmiCreditsTo(Host &h, int32_t remaining)
+{
+  const HtcEndpoint &endpoint = h.link.htc.ep[h.firmware.wmiEndpoint];
+  CHECK(endpoint.creditFlow && endpoint.credits > 0 && endpoint.credits >= remaining);
+  h.firmware.returnCreditUpdates = false;
+  uint8_t fill[128] = {};
+  WmiWriter w;
+  const uint32_t length = assocBuildVdevSetParam(w, fill, sizeof fill, h.link.options.vdevId, kWmiVdevParamNss, 2);
+  const int32_t spend = endpoint.credits - remaining;
+  for (int32_t i = 0; i < spend; ++i) {
+    CHECK(linkSendWmi(h.link, fill, length) == 1);
+    CHECK(h.turn() == kLinkHandOff);
+  }
+}
+
+static void testStaPowerSaveHandOff()
+{
+  Host h;
+  CHECK(h.start());
+  LinkOptions options;
+  options.handOff = true;
+  h.begin(options);
+  h.firmware.sendReady();
+  CHECK(h.run() == kLinkHandOff);
+  CHECK(h.turn() == kLinkHandOff);
+
+  StaPsState ps;
+  ps.submitted = StaPsMode::Off;   // This replay starts after normal station setup.
+  constexpr uint32_t generation = 1;
+  const uint32_t vdev = h.link.options.vdevId;
+  const uint32_t idleMs = 137;
+  uint8_t out[128] = {};
+  unsigned sendCalls = 0;
+  const auto turnPs = [&](bool requested, bool awdl = false) {
+    return ps.turn(generation, requested, awdl, vdev, idleMs, out, sizeof out, [&](const uint8_t *msg, uint32_t length) {
+      ++sendCalls;
+      return linkSendWmi(h.link, msg, length);
+    });
+  };
+
+  HtcEndpoint &endpoint = h.link.htc.ep[h.firmware.wmiEndpoint];
+  spendWmiCreditsTo(h, 0);
+  CHECK(endpoint.credits == 0);
+  const uint32_t commands = h.link.commands;
+  const uint32_t waits = h.link.creditWaits;
+  const size_t commandAt = h.firmware.commandOrder.size();
+  CHECK(turnPs(true) == StaPsResult::Quiet);
+  CHECK(h.link.creditWaits == waits + 1 && h.link.commands == commands);
+  CHECK(ps.submitted == StaPsMode::Off && ps.changes == 0 && !ps.modePending && !ps.failed);
+
+  const auto returnCredit = [&] {
+    const uint32_t received = h.link.htc.creditsGiven;
+    h.firmware.toHost(h.firmware.wmiEndpoint, nullptr, 0, true);
+    CHECK(h.turn() == kLinkHandOff && h.link.htc.creditsGiven == received + 1 && endpoint.credits == 1);
+  };
+  returnCredit();
+  CHECK(turnPs(true) == StaPsResult::Quiet);
+  CHECK(h.link.commands == commands + 1 && endpoint.credits == 0);
+  CHECK(ps.submitted == StaPsMode::Off && ps.changes == 0 && ps.modePending && !ps.failed);
+  CHECK(h.turn() == kLinkHandOff);
+  CHECK((h.firmware.staPsParams == std::vector<std::array<uint32_t, 3>>{{vdev, kWmiStaPsParamInactivityTime, idleMs}}));
+  CHECK(h.firmware.staPsModes.empty());
+  CHECK(turnPs(true) == StaPsResult::Quiet);
+  CHECK(h.link.creditWaits == waits + 2 && h.link.commands == commands + 1 && ps.modePending);
+
+  returnCredit();
+  int claimed[kCeSendBuffers];
+  for (int &slot : claimed) {
+    slot = ceClaim(h.ce);
+    CHECK(slot >= 0);
+  }
+  const uint32_t refused = h.ce.refused;
+  CHECK(turnPs(true) == StaPsResult::Quiet);
+  CHECK(h.ce.refused == refused + 1 && h.link.creditWaits == waits + 3);
+  CHECK(endpoint.credits == 1 && h.link.commands == commands + 1);
+  CHECK(ps.submitted == StaPsMode::Off && ps.changes == 0 && ps.modePending && !ps.failed);
+  for (int slot : claimed)
+    if (slot >= 0) ceRelease(h.ce, unsigned(slot));
+
+  h.firmware.returnCreditUpdates = true;
+  CHECK(turnPs(true) == StaPsResult::Submitted);
+  CHECK(ps.submitted == StaPsMode::On && ps.changes == 1 && !ps.modePending && !ps.failed);
+  CHECK(h.turn() == kLinkHandOff);
+  CHECK(turnPs(true, true) == StaPsResult::Submitted);   // AWDL calls for OFF even with power save requested
+  CHECK(ps.submitted == StaPsMode::Off && ps.changes == 2 && !ps.modePending && !ps.failed);
+  CHECK(h.turn() == kLinkHandOff);
+  CHECK((h.firmware.staPsModes == std::vector<std::pair<uint32_t, uint32_t>>{{vdev, kWmiStaPsOn}, {vdev, kWmiStaPsOff}}));
+  const std::vector<uint32_t> expected = {kWmiCmdStaPowersaveParam, kWmiCmdStaPowersaveMode, kWmiCmdStaPowersaveMode};
+  CHECK(std::vector<uint32_t>(h.firmware.commandOrder.begin() + commandAt, h.firmware.commandOrder.end()) == expected);
+
+  // Reject one enable at the local WMI entry point. Once the endpoint is back, the same intent stays suppressed.
+  const int liveEndpoint = h.link.endpoint;
+  const unsigned beforeRejection = sendCalls;
+  h.link.endpoint = 0;
+  unsigned followOnCalls = 0;
+  const auto servicePs = [&] {
+    if (staService(h.link, [&] { CHECK(turnPs(true) == StaPsResult::Rejected); })) ++followOnCalls;
+  };
+  servicePs();
+  CHECK(followOnCalls == 1 && sendCalls == beforeRejection + 1);
+  CHECK(h.link.step == kLinkHandOff && h.link.error == kLinkErrNone && h.link.commands == commands + 3);
+  CHECK(ps.submitted == StaPsMode::Off && ps.changes == 2 && !ps.modePending && ps.failed);
+  h.link.endpoint = liveEndpoint;
+  for (unsigned i = 0; i < 3; ++i) {
+    CHECK(h.turn() == kLinkHandOff);
+    CHECK(turnPs(true) == StaPsResult::Quiet);
+  }
+  CHECK(sendCalls == beforeRejection + 1 && h.link.commands == commands + 3);
+
+  // After a change of intent, PARAM goes through. A loss of the CE source pipe then rejects MODE and stops link service.
+  CHECK(turnPs(false) == StaPsResult::Quiet && !ps.failed);
+  CHECK(turnPs(true) == StaPsResult::Quiet && ps.modePending && h.link.commands == commands + 4);
+  CHECK(h.turn() == kLinkHandOff && endpoint.credits > 0);
+  CePipe &pipe = h.ce.pipes[kCePipeMsgOut];
+  pipe.hasSrc = false;
+  const uint32_t sent = h.ce.sent;
+  servicePs();
+  CHECK(followOnCalls == 1 && sendCalls == beforeRejection + 3);
+  CHECK(ps.submitted == StaPsMode::Off && ps.changes == 2 && ps.modePending && ps.failed);
+  CHECK(h.link.error == kLinkErrSend && h.link.failedStep == kLinkHandOff);
+  pipe.hasSrc = true;
+  const uint32_t received = h.link.htc.creditsGiven;
+  h.firmware.toHost(h.firmware.wmiEndpoint, nullptr, 0, true);
+  for (unsigned i = 0; i < 3; ++i) {
+    CHECK(h.turn() == kLinkStopped);
+    servicePs();
+  }
+  CHECK(followOnCalls == 1 && sendCalls == beforeRejection + 3);
+  CHECK(h.link.htc.creditsGiven == received && h.ce.sent == sent && h.link.commands == commands + 4);
+  CHECK(h.firmware.staPsParams.size() == 2 && h.firmware.staPsModes.size() == 2);
+}
+
+static void testStaSetupPowerSaveSubmission(bool reject)
+{
+  Host h;
+  CHECK(h.start());
+  LinkOptions options;
+  options.handOff = true;
+  h.begin(options);
+  h.firmware.sendReady();
+  CHECK(h.run() == kLinkHandOff && h.turn() == kLinkHandOff);
+
+  StaPsState ps;
+  ps.submitted = StaPsMode::Off;   // The previous association completed normal station setup.
+  constexpr uint32_t generation = 1;
+  const uint32_t vdev = h.link.options.vdevId;
+  constexpr uint32_t idleMs = 137;
+  uint8_t out[128] = {};
+  const auto send = [&](const uint8_t *message, uint32_t length) { return linkSendWmi(h.link, message, length); };
+  CHECK(ps.turn(generation, true, false, vdev, idleMs, out, sizeof out, send) == StaPsResult::Quiet && ps.modePending);
+  CHECK(h.turn() == kLinkHandOff);
+  CHECK(ps.turn(generation, true, false, vdev, idleMs, out, sizeof out, send) == StaPsResult::Submitted);
+  CHECK(h.turn() == kLinkHandOff);
+  CHECK(ps.submitted == StaPsMode::On && ps.changes == 1 && ps.generation == 1);
+  CHECK((h.firmware.staPsModes == std::vector<std::pair<uint32_t, uint32_t>>{{vdev, kWmiStaPsOn}}));
+
+  Sta station;
+  station.options.vdevId = vdev;
+  stadetail::enter(station, kStaParams, h.now, station.options.stepMs);
+  const auto sendSetup = [&] {
+    const int rc = send(station.out, station.outLength);
+    if (rc == 1) staSent(station, h.now, &ps);
+    return rc;
+  };
+  for (uint32_t i = 0; i < stadetail::paramCount(station); ++i) {
+    CHECK(staRun(station, h.now) == kStaParams && station.outLength);
+    if (wmiEventId(station.out, station.outLength) == kWmiCmdStaPowersaveMode) break;
+    CHECK(sendSetup() == 1 && ps.submitted == StaPsMode::On);
+    CHECK(h.turn(station.options.paceMs) == kLinkHandOff);
+  }
+  CHECK(wmiEventId(station.out, station.outLength) == kWmiCmdStaPowersaveMode);
+  const uint32_t outLength = station.outLength;
+  spendWmiCreditsTo(h, reject ? 1 : 0);
+  const HtcEndpoint &endpoint = h.link.htc.ep[h.firmware.wmiEndpoint];
+  const uint32_t commands = h.link.commands, waits = h.link.creditWaits;
+  if (reject) {
+    const int liveEndpoint = h.link.endpoint;
+    h.link.endpoint = 0;
+    CHECK(sendSetup() == -1 && station.outLength == outLength);
+    CHECK(h.link.step == kLinkHandOff && h.link.error == kLinkErrNone && h.link.commands == commands && endpoint.credits == 1);
+    h.link.endpoint = liveEndpoint;
+    // Level 7 ends this join after rejection. Drain submitted commands without trying the outbox again.
+    CHECK(h.turn() == kLinkHandOff);
+    CHECK(ps.submitted == StaPsMode::On && ps.changes == 1 && ps.generation == 1);
+    CHECK((h.firmware.staPsModes == std::vector<std::pair<uint32_t, uint32_t>>{{vdev, kWmiStaPsOn}}));
+    return;
+  }
+
+  CHECK(sendSetup() == 0 && station.outLength == outLength && ps.submitted == StaPsMode::On);
+  CHECK(endpoint.credits == 0 && h.link.creditWaits == waits + 1 && h.link.commands == commands);
+
+  h.firmware.toHost(h.firmware.wmiEndpoint, nullptr, 0, true);
+  CHECK(h.turn() == kLinkHandOff && endpoint.credits == 1);
+  CHECK(sendSetup() == 1 && station.outLength == 0);
+  CHECK(ps.submitted == StaPsMode::Off && ps.changes == 1 && ps.generation == 1);
+  CHECK(station.step == kStaParams && !station.assocAnswered && !station.authorized);
+  CHECK(h.turn() == kLinkHandOff && h.link.commands == commands + 1 && endpoint.credits == 0);
+  CHECK((h.firmware.staPsModes == std::vector<std::pair<uint32_t, uint32_t>>{{vdev, kWmiStaPsOn}, {vdev, kWmiStaPsOff}}));
+}
+
+enum class StaPsAcrossJoins { Busy, Rejected, AwdlStarting, BusySameGeneration, AwdlRejected, PendingEnable };
+
+static void testStaPowerSaveAcrossJoins(StaPsAcrossJoins scenario)
+{
+  Host h;
+  CHECK(h.start());
+  LinkOptions options;
+  options.handOff = true;
+  h.begin(options);
+  h.firmware.sendReady();
+  CHECK(h.run() == kLinkHandOff && h.turn() == kLinkHandOff);
+  spendWmiCreditsTo(h, 2);
+  const HtcEndpoint &endpoint = h.link.htc.ep[h.firmware.wmiEndpoint];
+  const uint32_t commands = h.link.commands;
+  const size_t commandAt = h.firmware.commandOrder.size();
+
+  StaPsState ps;
+  uint32_t generation = 1;
+  const uint32_t vdev = h.link.options.vdevId;
+  const uint32_t idleMs = 137;
+  uint8_t out[128] = {};
+  std::unique_ptr<WifiAwdlBridge> bridge;
+  unsigned sendCalls = 0;
+  const auto turnPs = [&](bool requested) {
+    const bool awdl = bridge && (bridge->state != AwdlState::Off || bridge->desiredEnabled);
+    return ps.turn(generation, requested, awdl, vdev, idleMs, out, sizeof out, [&](const uint8_t *msg, uint32_t length) {
+      ++sendCalls;
+      return linkSendWmi(h.link, msg, length);
+    });
+  };
+  CHECK(turnPs(true) == StaPsResult::Quiet && ps.generation == generation && ps.modePending);
+  CHECK(h.turn() == kLinkHandOff);
+  if (scenario == StaPsAcrossJoins::PendingEnable) {
+    ++generation;
+    CHECK(turnPs(true) == StaPsResult::Quiet && ps.generation == generation && ps.modePending && !ps.failed);
+    CHECK(h.turn() == kLinkHandOff && endpoint.credits == 0 && ps.changes == 0);
+    const std::array<uint32_t, 3> inactivity = {vdev, kWmiStaPsParamInactivityTime, idleMs};
+    CHECK((h.firmware.staPsParams == std::vector<std::array<uint32_t, 3>>{inactivity, inactivity}));
+    CHECK(h.firmware.staPsModes.empty());
+    h.firmware.toHost(h.firmware.wmiEndpoint, nullptr, 0, true);
+    CHECK(h.turn() == kLinkHandOff && endpoint.credits == 1);
+    CHECK(turnPs(true) == StaPsResult::Submitted && h.turn() == kLinkHandOff);
+    CHECK(ps.submitted == StaPsMode::On && ps.changes == 1 && !ps.modePending && sendCalls == 3);
+    CHECK((h.firmware.staPsModes == std::vector<std::pair<uint32_t, uint32_t>>{{vdev, kWmiStaPsOn}}));
+    const std::vector<uint32_t> expected = {kWmiCmdStaPowersaveParam, kWmiCmdStaPowersaveParam, kWmiCmdStaPowersaveMode};
+    CHECK(std::vector<uint32_t>(h.firmware.commandOrder.begin() + commandAt, h.firmware.commandOrder.end()) == expected);
+    return;
+  }
+  CHECK(turnPs(true) == StaPsResult::Submitted && h.turn() == kLinkHandOff);
+  CHECK(ps.submitted == StaPsMode::On && ps.changes == 1 && endpoint.credits == 0);
+  CHECK((h.firmware.staPsModes == std::vector<std::pair<uint32_t, uint32_t>>{{vdev, kWmiStaPsOn}}));
+
+  const auto startAwdl = [&] {
+    bridge = std::make_unique<WifiAwdlBridge>();
+    CHECK(bridge->initDma(h.arena));
+    bridge->setRadioReady(true, 2, kWmiPdevIdSoc);
+    sm8750_wifi_awdl_config cfg{};
+    cfg.enabled = 1;
+    cfg.self_mac[0] = 0x02;
+    cfg.self_mac[5] = kAwdlVdevId;
+    bridge->setDesiredConfig(cfg);
+    const AwdlBridgeIo io{&h.link, [](void *ctx, const uint8_t *msg, uint32_t length) {
+      return linkSendWmi(*static_cast<Link *>(ctx), msg, length);
+    }};
+    const int32_t credits = endpoint.credits;
+    bridge->step(io, h.now, h.now * 1000, nullptr);
+    CHECK(bridge->state == AwdlState::CreatingVdev && h.link.commands == commands + 2 && endpoint.credits == credits);
+  };
+  const bool requested = scenario != StaPsAcrossJoins::Rejected;
+  const bool sameGeneration = scenario == StaPsAcrossJoins::BusySameGeneration;
+  const bool busy = scenario == StaPsAcrossJoins::Busy || sameGeneration;
+  if (busy || scenario == StaPsAcrossJoins::AwdlRejected) startAwdl();
+  if (busy) {
+    const uint32_t waits = h.link.creditWaits;
+    CHECK(turnPs(requested) == StaPsResult::Quiet && h.link.creditWaits == waits + 1 && !ps.failed);
+  }
+  for (unsigned i = 0; i < 2; ++i) h.firmware.toHost(h.firmware.wmiEndpoint, nullptr, 0, true);
+  CHECK(h.turn() == kLinkHandOff && endpoint.credits == 2);
+  if (scenario == StaPsAcrossJoins::Rejected || scenario == StaPsAcrossJoins::AwdlRejected) {
+    const int liveEndpoint = h.link.endpoint;
+    const unsigned beforeRejection = sendCalls;
+    h.link.endpoint = 0;
+    CHECK(turnPs(requested) == StaPsResult::Rejected && ps.failed && sendCalls == beforeRejection + 1);
+    h.link.endpoint = liveEndpoint;
+    CHECK(turnPs(requested) == StaPsResult::Quiet && ps.failed && sendCalls == beforeRejection + 1);
+  }
+  if (scenario == StaPsAcrossJoins::AwdlStarting) startAwdl();
+  CHECK(h.link.step == kLinkHandOff && h.link.error == kLinkErrNone);
+  CHECK(h.link.commands == commands + 2 && endpoint.credits == 2 && ps.submitted == StaPsMode::On);
+
+  // The busy control retries on the same association. Every association here skips its own MODE OFF.
+  if (!sameGeneration) ++generation;
+  const unsigned beforeOff = sendCalls;
+  CHECK(turnPs(requested) == StaPsResult::Submitted && ps.generation == generation && !ps.modePending && !ps.failed);
+  CHECK(turnPs(requested) == StaPsResult::Quiet && h.turn() == kLinkHandOff);
+  CHECK(ps.generation == generation && sendCalls == beforeOff + 1);
+  CHECK(ps.submitted == StaPsMode::Off && ps.changes == 2 && h.link.commands == commands + 3 && endpoint.credits == 1);
+  CHECK((h.firmware.staPsParams == std::vector<std::array<uint32_t, 3>>{{vdev, kWmiStaPsParamInactivityTime, idleMs}}));
+  CHECK((h.firmware.staPsModes == std::vector<std::pair<uint32_t, uint32_t>>{{vdev, kWmiStaPsOn}, {vdev, kWmiStaPsOff}}));
+  const std::vector<uint32_t> expected = {kWmiCmdStaPowersaveParam, kWmiCmdStaPowersaveMode, kWmiCmdStaPowersaveMode};
+  CHECK(std::vector<uint32_t>(h.firmware.commandOrder.begin() + commandAt, h.firmware.commandOrder.end()) == expected);
+}
+
+static void testAwdlStopsStaService(bool psEligible)
+{
+  Host h;
+  CHECK(h.start());
+  LinkOptions options;
+  options.handOff = true;
+  h.begin(options);
+  h.firmware.sendReady();
+  CHECK(h.run() == kLinkHandOff && h.turn() == kLinkHandOff);
+  HtcEndpoint &endpoint = h.link.htc.ep[h.firmware.wmiEndpoint];
+  spendWmiCreditsTo(h, 2);
+  CHECK(endpoint.creditFlow && endpoint.credits == 2);
+
+  StaPsState ps;
+  ps.submitted = StaPsMode::Off;   // This replay starts after normal station setup.
+  constexpr uint32_t generation = 1;
+  const uint32_t vdev = h.link.options.vdevId;
+  const uint32_t idleMs = 137;
+  uint8_t out[128] = {};
+  unsigned psCalls = 0;
+  const auto turnPs = [&](bool awdl) {
+    ++psCalls;
+    return ps.turn(generation, true, awdl, vdev, idleMs, out, sizeof out, [&](const uint8_t *msg, uint32_t length) {
+      return linkSendWmi(h.link, msg, length);
+    });
+  };
+  CHECK(turnPs(false) == StaPsResult::Quiet && ps.modePending);
+  CHECK(h.turn() == kLinkHandOff);
+  CHECK(turnPs(false) == StaPsResult::Submitted && h.turn() == kLinkHandOff);
+  CHECK(endpoint.credits == 0 && ps.submitted == StaPsMode::On && ps.changes == 1);
+  CHECK((h.firmware.staPsParams == std::vector<std::array<uint32_t, 3>>{{vdev, kWmiStaPsParamInactivityTime, idleMs}}));
+  CHECK((h.firmware.staPsModes == std::vector<std::pair<uint32_t, uint32_t>>{{vdev, kWmiStaPsOn}}));
+
+  auto bridge = std::make_unique<WifiAwdlBridge>();
+  CHECK(bridge->initDma(h.arena));
+  bridge->setRadioReady(true, 2, kWmiPdevIdSoc);
+  sm8750_wifi_awdl_config cfg{};
+  cfg.enabled = 1;
+  cfg.self_mac[0] = 0x02;
+  cfg.self_mac[5] = kAwdlVdevId;
+  bridge->setDesiredConfig(cfg);
+  const AwdlBridgeIo io{&h.link, [](void *ctx, const uint8_t *msg, uint32_t length) {
+    CHECK(wmiEventId(msg, length) == kWmiCmdVdevCreate);
+    return linkSendWmi(*static_cast<Link *>(ctx), msg, length);
+  }};
+  unsigned awdlCalls = 0;
+  const auto turnAwdl = [&] {
+    ++awdlCalls;
+    bridge->step(io, h.now, h.now * 1000, nullptr);
+  };
+
+  // AWDL enters bring-up without sending. The station's OFF has to wait for a credit.
+  CHECK(staService(h.link, turnAwdl) && bridge->state == AwdlState::CreatingVdev);
+  const uint32_t waits = h.link.creditWaits;
+  CHECK(turnPs(true) == StaPsResult::Quiet && h.link.creditWaits == waits + 1);
+  CHECK(endpoint.credits == 0 && ps.submitted == StaPsMode::On && ps.changes == 1 && !ps.failed);
+  const uint32_t received = h.link.htc.creditsGiven;
+  for (unsigned i = 0; i < 2; ++i) h.firmware.toHost(h.firmware.wmiEndpoint, nullptr, 0, true);
+  CHECK(h.turn() == kLinkHandOff && h.link.htc.creditsGiven == received + 2 && endpoint.credits == 2);
+
+  // VDEV_CREATE spends one credit before the CE rejects it. No downstream service may spend the other.
+  h.ce.pipes[kCePipeMsgOut].hasSrc = false;
+  const uint32_t sent = h.ce.sent;
+  const uint32_t commands = h.link.commands;
+  unsigned followOnCalls = 0;
+  if (staService(h.link, turnAwdl)) {
+    if (psEligible) turnPs(true);
+    ++followOnCalls;
+  }
+  CHECK(followOnCalls == 0 && psCalls == 3 && awdlCalls == 2);
+  CHECK(h.link.step == kLinkStopped && h.link.error == kLinkErrSend && h.link.failedStep == kLinkHandOff);
+  if (psEligible) CHECK(!staService(h.link, [&] { turnPs(true); }) && psCalls == 3);
+  CHECK(!staService(h.link, turnAwdl) && awdlCalls == 2);
+  CHECK(endpoint.credits == 1 && h.ce.sent == sent && h.link.commands == commands);
+  CHECK(h.link.failedStep == kLinkHandOff);
+  CHECK(ps.submitted == StaPsMode::On && ps.changes == 1 && !ps.modePending && !ps.failed);
+}
+
+enum class FinalScan { Clean, Rejected, RequestedStop, EarlierError, NewerJoin, RearmDisabled };
+
+static void testStaFinalScanStop(FinalScan scenario)
+{
+  Host h;
+  CHECK(h.start());
+  LinkOptions options;
+  options.handOff = true;
+  h.begin(options);
+  h.firmware.sendReady();
+  CHECK(h.run() == kLinkHandOff);
+
+  const bool failSend = scenario != FinalScan::Clean;
+  const bool requestedStop = scenario == FinalScan::RequestedStop;
+  const bool newerJoin = scenario == FinalScan::NewerJoin;
+  const char *earlierReason = scenario == FinalScan::EarlierError ? "the teardown did not finish in time" : nullptr;
+  const char *why = earlierReason;
+  WifiJoinRequest join;
+  const uint32_t generation = 1, restart = 0;
+  join.accept(generation, h.now, restart);
+  join.consume(h.now);
+  CHECK(join.finish(generation, 1, h.now, restart) && !join.canStart(h.now));
+  if (newerJoin) join.accept(generation + 1, h.now, restart);
+  const uint32_t acceptedGeneration = join.generation;
+  const uint64_t deadline = join.deadline;
+
+  CHECK(h.turn() == kLinkHandOff);
+  const uint64_t finishedAt = h.now;
+  Sta station;
+  station.step = kStaTeardown;
+  station.disconnect = kStaDiscDeauth;
+  station.tdPhase = 6;   // staRun's final teardown phase, after the VDEV_STOP reply
+  station.stopSent = station.vdevStopped = true;
+  CHECK(staRun(station, finishedAt) == kStaDone && station.error == kStaErrNone);
+
+  HtcEndpoint &endpoint = h.link.htc.ep[h.firmware.wmiEndpoint];
+  const int32_t credits = endpoint.credits;
+  CHECK(endpoint.creditFlow && credits > 0);
+  WmiScanRequest request;
+  request.scanId = h.firmware.scanIdSeen;
+  WmiWriter w;
+  uint8_t command[64];
+  const uint32_t length = wmiBuildStopScan(w, command, sizeof command, request);
+  CHECK(length && wmiEventId(command, length) == kWmiCmdStopScan);
+
+  const uint32_t sent = h.ce.sent, commands = h.link.commands;
+  CePipe &pipe = h.ce.pipes[kCePipeMsgOut];
+  CHECK(pipe.hasSrc);
+  if (failSend) pipe.hasSrc = false;
+  CHECK(linkSendWmi(h.link, command, length) == (failSend ? -1 : 1));
+  CHECK(endpoint.credits == credits - 1);
+  CHECK(h.ce.sent == sent + (failSend ? 0u : 1u) && h.link.commands == commands + (failSend ? 0u : 1u));
+  CHECK(h.link.step == (failSend ? kLinkStopped : kLinkHandOff));
+
+  // The native receipt is rearmed with the station's reason, before classifying the scan cancellation failure.
+  const StaJoinEnd joinEnd = staJoinEnd(h.link, why, requestedStop);
+  if (joinEnd.naturalEnd && scenario != FinalScan::RearmDisabled && !join.canStart(finishedAt))
+    join.rearm(finishedAt, restart);
+  const bool expectRearm = scenario == FinalScan::Clean || scenario == FinalScan::Rejected;
+  CHECK(join.canStart(finishedAt) == (expectRearm || newerJoin));
+  CHECK(join.generation == acceptedGeneration);
+  CHECK(join.deadline == (expectRearm ? finishedAt + WifiJoinRequest::kAcceptTimeoutMs : deadline));
+
+  unsigned followOnCalls = 0;
+  if (joinEnd.canResume) {
+    ++followOnCalls;
+    CHECK(h.turn() == kLinkHandOff);
+  }
+  CHECK(followOnCalls == (failSend ? 0u : 1u));
+  CHECK(h.firmware.stopSeen == !failSend);
+
+  const bool linkStopped = h.link.step == kLinkStopped;
+  if (!why && linkStopped) why = linkErrorName(h.link.error);
+  CHECK(staPassResult(station.step == kStaDone, requestedStop, linkStopped) == (failSend && !requestedStop ? -1 : 0));
+  if (failSend) {
+    CHECK(h.link.error == kLinkErrSend && h.link.failedStep == kLinkHandOff);
+    CHECK(earlierReason ? why == earlierReason : why && std::strcmp(why, linkErrorName(kLinkErrSend)) == 0);
+  }
+}
 
 // The country of sm8750-wifi-country before the channel list (the firmware's domain is "CN" until asked), and level 7's
 // change on the hand-off. The channel list always follows the domain the firmware confirmed; a refusal or silence leaves it.
@@ -2171,6 +2656,18 @@ int main()
   testReceiveBuffers();
   testOneBand();
   testHandOff();
+  testStaPowerSaveHandOff();
+  testStaSetupPowerSaveSubmission(false);
+  testStaSetupPowerSaveSubmission(true);
+  for (StaPsAcrossJoins scenario : {StaPsAcrossJoins::Busy, StaPsAcrossJoins::Rejected, StaPsAcrossJoins::AwdlStarting,
+                                  StaPsAcrossJoins::BusySameGeneration, StaPsAcrossJoins::AwdlRejected,
+                                  StaPsAcrossJoins::PendingEnable})
+    testStaPowerSaveAcrossJoins(scenario);
+  testAwdlStopsStaService(true);
+  testAwdlStopsStaService(false);
+  for (FinalScan scenario : {FinalScan::Clean, FinalScan::Rejected, FinalScan::RequestedStop, FinalScan::EarlierError,
+                             FinalScan::NewerJoin, FinalScan::RearmDisabled})
+    testStaFinalScanStop(scenario);
   testFaults();
   testExpire();
   testOffice();

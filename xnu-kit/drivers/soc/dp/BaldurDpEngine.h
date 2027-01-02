@@ -11,10 +11,13 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include "BaldurDpDirect.h"
 #include "BaldurDpDisplayInfo.h"
 #include "BaldurDpMapping.h"
 #include "BaldurDpScanout.h"
 #include "BaldurDpSession.h"
+#include "BaldurDpSmmu.h"
+#include "BaldurDpSound.h"
 #include "DpEdid.h"
 #include "DpExternalModes.h"
 #include "DpHotplug.h"
@@ -280,6 +283,12 @@ class BaldurDpEngine {
   void setTpg(bool enable) { tpg_ = enable; }
   void setMaxWidth(uint32_t maxW) { maxWidth_ = maxW; }
   void setScanoutConfig(const ScanoutConfig &cfg) { scanout_ = cfg; }
+  void setDirectTablePa(uint64_t pa) { directTablePa_ = pa; }
+  void setDirectEnabled(bool enabled) { directEnabled_ = enabled; }
+  void markDirectSmmuNeedsVerify() { directNeedReverify_ = true; }
+  const char *lastPrepareError() const { return lastPrepareError_; }
+  void setAudioMode(DpAudioMode mode) { sound_.mode = mode; }
+  void setAudioSink(const DpSoundSink &sink) { sound_.sink = sink; }
   EngineLevel level() const { return level_; }
   bool tpgEnabled() const { return tpg_; }
   uint32_t maxWidth() const { return maxWidth_; }
@@ -288,6 +297,9 @@ class BaldurDpEngine {
   uint32_t generation() const { return generation_; }
   uint32_t activeModeIndex() const { return activeModeIndex_; }
   const ScanoutConfig &scanoutConfig() const { return scanout_; }
+  const BaldurDpSmmu &directSmmu() const { return directSmmu_; }
+  uint32_t directFaults() const { return directFaults_; }
+  const DpSoundController &sound() const { return sound_; }
   const SurveySnapshot &lastSurvey() const { return survey_; }
   const Fsa4480Snapshot &lastFsa() const { return fsa_; }
   const PortState &portState() const { return port_; }
@@ -312,6 +324,7 @@ class BaldurDpEngine {
   EdidStatus lastEdidStatus() const { return lastEdidStatus_; }
   uint8_t lastPhyStage() const { return lastPhyStage_; }
   uint8_t lastStreamStage() const { return lastStreamStage_; }
+  uint32_t lastStm6Flags() const { return lastStm6Flags_; }
 
   void setManaged(bool enable) { managed_ = enable; }
   void setRgb10(bool enable) { rgb10_ = enable; }
@@ -335,7 +348,7 @@ class BaldurDpEngine {
   }
   uint8_t activeFormat() const
   {
-    return displayState() == baldurdp::kActive ? uint8_t(plan_.format) : baldurdp::kInvalidFormat;
+    return displayState() == baldurdp::kActive ? uint8_t(plan_.format) : uint8_t(baldurdp::kInvalidFormat);
   }
   uint32_t preferredIndex() const
   {
@@ -394,19 +407,41 @@ class BaldurDpEngine {
     using namespace baldurdp;
     using Stage = ModeTransaction::Stage;
     if (!validMessage(&req, length) || ticketLength != sizeof(ticket) || !ownerMatches(req.ownerId) ||
-        req.generation != generation_ || req.modeIndex >= modes_.count || req.format > kRgb10) return false;
+        req.generation != generation_ || req.modeIndex >= modes_.count || req.format > kRgb10) {
+      if (req.operation == kPrepare) {
+        lastPrepareError_ = !validMessage(&req, length) ? "bad-msg"
+                          : ticketLength != sizeof(ticket) ? "bad-ticket-len"
+                          : !ownerMatches(req.ownerId) ? "owner-mismatch"
+                          : req.generation != generation_ ? "gen-mismatch"
+                          : req.modeIndex >= modes_.count ? "mode-oob"
+                                                          : "bad-format";
+      }
+      return false;
+    }
     const auto &mode = modes_.modes[req.modeIndex];
     const auto format = DpPixelFormat(req.format);
     if (req.operation == kPrepare) {
       const uint32_t seq = events.sequence();
       if (busy() || ticket.serviceId || ticket.ownerId || ticket.generation || ticket.serial ||
           ticket.eventSequence || ticket.flags || !events.permits(seq) || !hotplug_.hasTrainedLink() ||
-          !linkPowered_ || quarantined_ || !(allowedFormats(mode) & dpFormatMask(format))) return false;
+          !linkPowered_ || quarantined_ || !(allowedFormats(mode) & dpFormatMask(format))) {
+        lastPrepareError_ = busy() ? "busy"
+                          : (ticket.serviceId || ticket.ownerId || ticket.generation || ticket.serial ||
+                             ticket.eventSequence || ticket.flags) ? "dirty-ticket"
+                          : !events.permits(seq) ? "event-pending"
+                          : !hotplug_.hasTrainedLink() ? "untrained"
+                          : !linkPowered_ ? "link-down"
+                          : quarantined_ ? "quarantined"
+                                         : "format-disallowed";
+        return false;
+      }
       ScanoutPlan candidate{};
       if (!prepareCandidate(mode, format, candidate) || !events.permits(seq)) {
+        if (!events.permits(seq)) lastPrepareError_ = "event-raced";
         if (!dpuActive_) releaseMapping();
         return false;
       }
+      lastPrepareError_ = "ok";
       previous_ = {plan_, activeModeIndex_, dpuActive_};
       const bool keep = sameSink() && content_.mode.horizontal.active == mode.horizontal.active &&
                         content_.mode.vertical.active == mode.vertical.active;
@@ -470,6 +505,67 @@ class BaldurDpEngine {
     clearReceiver();
     status_ = EngineStatus::Idle;
     if (visible) ++generation_;
+  }
+
+  // Zero-copy direct scan-out helpers (called under Sm8750Dp's serialized hardware lock).
+  bool directSmmuActive() const { return directSmmu_.active(); }
+  bool directScanActive() const { return directScanActive_; }
+
+  bool directShow(uint32_t iova, uint32_t stride, uint32_t &frameOut)
+  {
+    if (!hal_ || !dpuActive_ || quarantined_ || !accessible() || !directSmmu_.active()) return false;
+    frameOut = hal_->rdMdss(kIntf0 + kIntfFrameCount);
+    (void)plan_.directShow(*hal_, iova, stride);
+    directScanActive_ = true;
+    directIova_ = iova;
+    directStride_ = stride;
+    return true;
+  }
+
+  bool directRestoreCopyFrame(uint32_t &frameOut)
+  {
+    if (!hal_ || !dpuActive_ || quarantined_ || !accessible()) return false;
+    frameOut = hal_->rdMdss(kIntf0 + kIntfFrameCount);
+    (void)plan_.directShow(*hal_, plan_.fb.fbIova, plan_.fb.fbStride);
+    directScanActive_ = false;
+    directIova_ = 0;
+    directStride_ = 0;
+    return true;
+  }
+
+  bool directLatchState(uint32_t &frame, bool &flushClear, uint32_t &reading) const
+  {
+    if (!hal_ || !dpuActive_ || !accessible()) return false;
+    frame = hal_->rdMdss(kIntf0 + kIntfFrameCount);
+    flushClear = plan_.directFlushClear(*hal_);
+    reading = plan_.currentSrc0Addr(*hal_, 0);
+    return true;
+  }
+
+  bool directInvalidateTlb()
+  {
+    if (!hal_ || !directSmmu_.active()) return false;
+    BaldurDpSmmu::LockScope<Hal> guard(*hal_);
+    return guard.held && directSmmu_.invalidate(*hal_);
+  }
+
+  bool pollDirectSmmuFault(uint64_t *farOut = nullptr, uint32_t *fsrOut = nullptr, uint32_t *fsynrOut = nullptr)
+  {
+    if (!hal_ || !directSmmu_.active()) return false;
+    if (!directSmmu_.fault(*hal_, farOut, fsrOut, fsynrOut)) return false;
+    ++directFaults_;
+    return true;
+  }
+
+  void directPipeErrors(uint32_t &err0, uint32_t &err1) const
+  {
+    err0 = err1 = 0;
+    if (hal_ && dpuActive_ && accessible()) plan_.pipeErrors(*hal_, err0, err1);
+  }
+
+  bool verifyDirectSmmu()
+  {
+    return ensureDirectSmmu();
   }
 
   // Read live clock/GDSC state without performing a single write.
@@ -695,6 +791,7 @@ class BaldurDpEngine {
     inTrainRetry_ = false;
     lastHotplugStatus_ = hp;
     lastEdidStatus_ = edidBytes_ ? parseEdid(edidRaw_, edidBytes_, edid_) : EdidStatus::InvalidSize;
+    if (edidBytes_) sound_.look(edidRaw_, edidBytes_);
     if (hp != DpHotplugStatus::Active && hp != DpHotplugStatus::Pending) {
       clearReceiver();
       teardownHardware(true);
@@ -728,6 +825,7 @@ class BaldurDpEngine {
   void teardownHardware(bool restoreFsaToUsb)
   {
     if (!hal_) return;
+    sound_.stop(*hal_, readClockGates().canAccessDpLink(), restoreFsaToUsb);
     if (quarantined_ || !disableDpu13Scanout()) {
       quarantine();
       return;
@@ -941,7 +1039,8 @@ class BaldurDpEngine {
     caps_ = {};
     edid_ = {};
     edidBytes_ = 0;
-    modes_ = {};
+    modes_ = DpExternalModes{};
+    sound_.resetOffer();
   }
 
   bool sameSink() const
@@ -988,11 +1087,29 @@ class BaldurDpEngine {
   bool validateMapping(const ScanoutPlan &plan, DpMappingProof &out)
   {
     using namespace baldur_display_smmu;
-    if (quarantined_ || !accessible()) return false;
-    if (permit_.kind == Permit::Kind::none && !acquireRead(permit_)) return false;
-    if (!proveDpMapping(*hal_, permit_, plan.fb.fbIova, uint64_t(plan.fb.fbIova) + plan.bytes, out)) return false;
-    for (const auto &entry : out.routes.streams)
-      if (entry.bank.fsr & kSmmuFsrFaults) return false;
+    if (quarantined_) {
+      lastPrepareError_ = "smmu-quarantined";
+      return false;
+    }
+    if (!accessible()) {
+      lastPrepareError_ = "mdss-inaccessible";
+      return false;
+    }
+    if (permit_.kind == Permit::Kind::none && !acquireRead(permit_)) {
+      lastPrepareError_ = "smmu-permit-busy";
+      return false;
+    }
+    const char *why = "smmu-prove";
+    if (!proveDpMapping(*hal_, permit_, plan.fb.fbIova, uint64_t(plan.fb.fbIova) + plan.bytes, out, &why)) {
+      lastPrepareError_ = why ? why : "smmu-prove";
+      return false;
+    }
+    for (const auto &entry : out.routes.streams) {
+      if (entry.bank.fsr & kSmmuFsrFaults) {
+        lastPrepareError_ = "smmu-fsr-fault";
+        return false;
+      }
+    }
     return true;
   }
 
@@ -1038,17 +1155,70 @@ class BaldurDpEngine {
     return result.layout(mode.horizontal.active, mode.vertical.active);
   }
 
+  bool ensureDirectSmmu()
+  {
+    using namespace baldur_display_smmu;
+    if (!directTablePa_ || !hal_ || !hal_->hasSmmu() || quarantined_) return false;
+    if (directSmmu_.active() && !directNeedReverify_) {
+      bool faulted = false;
+      if (directSmmu_.verifyLive(*hal_, directTablePa_, &faulted)) return true;
+      if (faulted) {
+        ++directFaults_;
+        directSmmu_.on = false;
+        directSmmu_.why = "the context bank has a pending fault";
+        return false;
+      }
+    }
+    bool ok = false;
+    if (permit_.kind == Permit::Kind::read) {
+      if (!upgrade(permit_)) return false;
+      ok = directSmmu_.verifyOrReenable(*hal_, directTablePa_, directNeedReverify_);
+      downgrade(permit_);
+    } else if (permit_.kind == Permit::Kind::none) {
+      WriteGuard guard;
+      if (!guard) return false;
+      ok = directSmmu_.verifyOrReenable(*hal_, directTablePa_, directNeedReverify_);
+    } else {
+      ok = directSmmu_.verifyOrReenable(*hal_, directTablePa_, directNeedReverify_);
+    }
+    if (ok) directNeedReverify_ = false;
+    return ok;
+  }
+
+  void startSoundIfReady()
+  {
+    if (!hal_ || sound_.mode == DpAudioMode::Off || useTpg() || status_ != EngineStatus::StreamingDpu) return;
+    if (edidBytes_) sound_.look(edidRaw_, edidBytes_);
+    char name[32]{};
+    extractEdidProductName(edidRaw_, edidBytes_, name);
+    (void)sound_.start(*hal_, readClockGates().canAccessDpLink(), activeLink_.rateKhz, activeLink_.lanes,
+                       name, edid_.manufacturer, edid_.productCode);
+  }
+
   bool prepareCandidate(const DpExternalTiming &mode, DpPixelFormat format, ScanoutPlan &next)
   {
+    if (directEnabled_ && directTablePa_ && !useTpg()) (void)ensureDirectSmmu();
     DpStreamParameters stream{};
     DpMappingProof proof{};
-    return computeDpStream(mode, activeLink_, format, false, liveMdpClock(), stream) &&
-           makePlan(mode, format, stream.dualLm, scanoutFor(mode), true, next) &&
-           validateMapping(next, proof) && routeAvailable(*hal_, dpuActive_ ? &plan_ : nullptr, next);
+    if (!computeDpStream(mode, activeLink_, format, false, liveMdpClock(), stream)) {
+      lastPrepareError_ = "stream-params";
+      return false;
+    }
+    if (!makePlan(mode, format, stream.dualLm, scanoutFor(mode), true, next)) {
+      lastPrepareError_ = "make-plan";
+      return false;
+    }
+    if (!validateMapping(next, proof)) return false;
+    if (!routeAvailable(*hal_, dpuActive_ ? &plan_ : nullptr, next)) {
+      lastPrepareError_ = "route-busy";
+      return false;
+    }
+    return true;
   }
 
   bool prepareScanout(const DpExternalTiming &mode, DpPixelFormat format, bool dual)
   {
+    if (directEnabled_ && directTablePa_ && !useTpg()) (void)ensureDirectSmmu();
     ScanoutPlan next{};
     if (!makePlan(mode, format, dual, scanout_, registeredSource_, next) ||
         !validateMapping(next, mapping_)) return false;
@@ -1079,6 +1249,7 @@ class BaldurDpEngine {
     status_ = EngineStatus::StreamingDpu;
     hotplug_.setStreamActive(true);
     lastHotplugStatus_ = hotplug_.status();
+    startSoundIfReady();
   }
 
   bool finishFailure(bool canRestore)
@@ -2000,6 +2171,7 @@ class BaldurDpEngine {
     lastStreamStage_ = 0;
     ++streamStartCount_;
     status_ = EngineStatus::StreamingDpu;
+    if (!busy()) startSoundIfReady();
     return true;
   }
 
@@ -2030,6 +2202,7 @@ class BaldurDpEngine {
   // Drain CTL and INTF before parking PIXEL0 or changing the source layout.
   bool stopStreamKeepLink()
   {
+    sound_.stop(*hal_, readClockGates().canAccessDpLink(), false);
     if (quarantined_ || !disableDpu13Scanout() || !linkPowered_ || !pushIdle()) return quarantine();
     hal_->wrDpLink(kLinkStateCtrl, 0u);
     if (!releaseExperimentalXins()) return quarantine();
@@ -2082,9 +2255,12 @@ class BaldurDpEngine {
 
   bool activeScanoutValid()
   {
+    const bool latchedOk = directScanActive_
+        ? plan_.latchedAt(*hal_, directIova_, directStride_)
+        : plan_.latched(*hal_);
     if (!dpuActive_ || !accessible() || !readClockGates().canAccessDpP0() ||
         !baldur_display_smmu::current(permit_) || mapping_.generation != permit_.generation ||
-        !routeAvailable(*hal_, &plan_, plan_) || !plan_.latched(*hal_) ||
+        !routeAvailable(*hal_, &plan_, plan_) || !latchedOk ||
         !(hal_->rdMdss(kIntf0 + kIntfStatus) & 1u) ||
         !(hal_->rdDpLink(kLinkMainlinkReady) & kMainlinkReadyForVideo)) return false;
     DpMappingRoutes current{};
@@ -2236,12 +2412,22 @@ class BaldurDpEngine {
     snap.bpc = tpg ? 8u : dpPixelFormatInfo(plan_.format).bpc;
     snap.srcFormat = tpg ? 0u : plan_.srcFormat;
     refreshActiveTelemetry(snap);
+    lastStm6Flags_ = 0;
+    if (!snap.valid) lastStm6Flags_ |= 1u << 0;
+    if (!snap.mainlinkReady) lastStm6Flags_ |= 1u << 1;
     if (!snap.valid || !snap.mainlinkReady) return false;
     if (!tpg) {
       if (snap.smmu.fsr & kSmmuFsrFaults) {
-        if (!recoverSplashSmmuFaultIfNeeded(snap)) return quarantine();
+        if (!recoverSplashSmmuFaultIfNeeded(snap)) {
+          lastStm6Flags_ |= (1u << 2) | (1u << 6);
+          return quarantine();
+        }
       }
-      if (!snap.intf0FrameDelta || snap.intf0Underrun || !activeScanoutValid()) return false;
+      if (!snap.intf0FrameDelta) lastStm6Flags_ |= 1u << 3;
+      if (snap.intf0Underrun) lastStm6Flags_ |= 1u << 4;
+      const bool scanOk = activeScanoutValid();
+      if (!scanOk) lastStm6Flags_ |= 1u << 5;
+      if (!snap.intf0FrameDelta || snap.intf0Underrun || !scanOk) return false;
     }
     if (busy()) candidate_ = snap;
     else lastActive_ = snap;
@@ -2578,11 +2764,21 @@ class BaldurDpEngine {
     if (!wait(84, [&] { return !hal_->rdMdss(kCtl1 + kCtlFlush); })) return false;
     xinPending_ = plan_.experimental;
     dualLmActive_ = wideBusActive_ = dpuActive_ = false;
+    directScanActive_ = false;
+    directIova_ = 0;
+    directStride_ = 0;
     return true;
   }
 
   bool xinPending_ = false, managed_ = false, rgb10_ = false, registeredSource_ = false, windowFetched_ = false;
   bool quarantined_ = false, candidateReady_ = false, liveHandoff_ = false;
+  bool directScanActive_ = false, directNeedReverify_ = false;
+  uint32_t directIova_ = 0, directStride_ = 0, directFaults_ = 0;
+  uint64_t directTablePa_ = 0;
+  bool directEnabled_ = true;
+  const char *lastPrepareError_ = "ok";
+  BaldurDpSmmu directSmmu_{};
+  DpSoundController sound_{};
   uint32_t serviceId_ = 0, serial_ = 0;
   baldurdp::Registration window_{};
   ModeTransaction tx_{};
@@ -2645,6 +2841,7 @@ class BaldurDpEngine {
   EdidStatus lastEdidStatus_ = EdidStatus::Ok;
   uint8_t lastPhyStage_ = 0;
   uint8_t lastStreamStage_ = 0;
+  uint32_t lastStm6Flags_ = 0;
 };
 
 }  // namespace sm8750dp::baldur

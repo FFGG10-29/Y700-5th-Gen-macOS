@@ -31,44 +31,103 @@
 // Ambient light reference: DylanVanAssche/libssc 0cf77b93b55752da34dca2dcecc06fca8665184b
 // (src/libssc-sensor-light.c): SSC "ambient_light" QMI 0x190 event 1025 reports calibrated
 // illuminance in lux as an IEEE-754 float in data[0].
-#include "Sm8750SensorsInternal.h"
-
+#include <IOKit/IOService.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOLib.h>
+#include <LogLine.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/hidevent/IOHIDEventService.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
+#include <libkern/libkern.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
+#include <pexpert/pexpert.h>
+#include <stdarg.h>
+#include <Sm8750ObserveSysctl.h>
+#include "SensorsFaultObserve.h"
+#include <libkern/zlib.h>
+#include <machine/machine_routines.h>
+#include <Sm8750AdspContract.h>
+#include <Sm8750PowerContract.h>
 extern "C" {
+#include "FatVolume.h"
+#include "SensorsAddon.h"
+#include "SensorsClient.h"
+#include "SensorsGuard.h"
+#include "SensorsHealth.h"
+#include "SensorsLoad.h"
+#include "SensorsPolicy.h"
+#include "SensorsRpc.h"
+#include "SensorsStream.h"
+#include "SensorsText.h"
+// NativeUfs (package/NativeUfs): GPT lookup by name and 4096-byte block reads of any LUN, read only.
+extern int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks);
+extern int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst);
+extern unsigned long gPhysBase, gPhysSize;
 // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
 volatile int32_t sm8750_sensors_stage = 0;
 }
+#include "SmmuStream.h"
+#include <Sm8750SmmuLock.h>
 
-namespace sm8750sensors_int {
+class Sm8750AlsService : public IOHIDEventService {
+  OSDeclareDefaultStructors(Sm8750AlsService)
+  IOWorkLoop *workLoop_ = nullptr;
+  OSString *transport_ = nullptr;
+  OSString *manufacturer_ = nullptr;
+  OSString *product_ = nullptr;
+  OSArray *usagePairs_ = nullptr;
+  uint32_t lux_ = 0;
+  bool hasSample_ = false;
 
-Args gArgs;
-volatile uint32_t gMainEvents, gRpcEvents;
-const uint32_t kSources[1 + SS_STREAMS] = {0, 1 + SS_LIGHT, 1 + SS_ACCEL};
-ScClient *gClient;
+  static IOReturn publishAction(OSObject *owner, void *arg0, void *, void *, void *);
+  static IOReturn clearAction(OSObject *owner, void *, void *, void *, void *);
+  static IOReturn copyAction(OSObject *owner, void *arg0, void *, void *, void *);
+  IOHIDEvent *copyCurrentEvent();
 
-uint64_t nowMs()
-{
-  uint64_t ns = 0;
-  absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-  return ns / 1000000;
-}
+ protected:
+  void free() override;
+  bool handleStart(IOService *provider) override;
+  OSString *getTransport() override;
+  OSString *getManufacturer() override;
+  OSString *getProduct() override;
+  OSArray *getDeviceUsagePairs() override;
+  UInt32 getPrimaryUsagePage() override;
+  UInt32 getPrimaryUsage() override;
+  IOHIDEvent *copyMatchingEvent(OSDictionary *matching) override;
 
-void note(const char *fmt, ...)
-{
-  va_list ap;
-  va_start(ap, fmt);
-  baldur_log::vlogf("Sm8750Sensors: ", fmt, ap);
-  va_end(ap);
-}
-
-void wake(volatile uint32_t *events, uint32_t bits)
-{
-  __atomic_fetch_or(events, bits, __ATOMIC_ACQ_REL);
-  thread_wakeup((event_t)events);
-}
+ public:
+  bool configure(const char *vendor, const char *product);
+  IOWorkLoop *getWorkLoop() const override;
+  IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = nullptr, IOOptionBits options = 0) override;
+  void publishReading(uint32_t lux);
+  void clearReading();
+};
 
 namespace {
 
 // ------------------------------------------------------------------------------------------------------------ arguments, time
+struct Args {
+  uint32_t level, delay, settle, bank, smmu, nopack, channel, log;
+  uint64_t rpcPa;
+  uint32_t rpcFrame, rpcLadder, rpcDeadline;   // the file service's framing, its ladder, the attach -> listening deadline (s)
+  // level 4 (sensors.md §5c), and the consumers' own arguments it follows
+  uint32_t als, rotate, accelHz, accelBatch, accelCover, conditionTrace;
+  uint32_t rotateAgent, rotateTest;
+  char axesText[32];
+  SfxAxes axes;
+  int axesGiven, axesOk;
+};
+Args gArgs;
+
 uint32_t bootArg(const char *name, uint32_t fallback)
 {
   uint32_t v = fallback;
@@ -121,10 +180,37 @@ void readArgs()
   }
 }
 
+uint64_t nowMs()
+{
+  uint64_t ns = 0;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+  return ns / 1000000;
+}
+
+void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void note(const char *fmt, ...)
+{
+  va_list ap;
+  va_start(ap, fmt);
+  baldur_log::vlogf("Sm8750Sensors: ", fmt, ap);
+  va_end(ap);
+}
+
 void stage(int32_t value, const char *what)
 {
   sm8750_sensors_stage = value;
   note("%s %d: %s", value < 0 ? "FAILED at stage" : "stage", value < 0 ? -value : value, what);
+}
+
+// Events of a thread: bits set by any thread (also Sm8750Power's DSP thread: no lock, only an atomic or and a wakeup), waited on
+// with a deadline (Sm8750Adsp's pattern).
+volatile uint32_t gMainEvents, gRpcEvents;
+enum : uint32_t { kEvChannel = 1, kEvResponse = 2, kEvSns = 4, kEvPacket = 8, kEvPack = 16, kEvPower = 32, kEvConditions = 64 };
+
+void wake(volatile uint32_t *events, uint32_t bits)
+{
+  __atomic_fetch_or(events, bits, __ATOMIC_ACQ_REL);
+  thread_wakeup((event_t)events);
 }
 
 uint32_t waitEvents(volatile uint32_t *events, uint32_t ms)
@@ -178,10 +264,426 @@ int guardAdmit()
   return serve;
 }
 
+// ------------------------------------------------------------------------------------------------------------ MMIO, the SMMU
+inline uint32_t rd32(uintptr_t a)
+{
+  uint32_t v;
+  __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(a) : "memory");
+  return v;
+}
+inline void wr32(uintptr_t a, uint32_t v) { __asm__ volatile("str %w0, [%1]" ::"r"(v), "r"(a) : "memory"); }
+inline void dsb() { __asm__ volatile("dsb sy" ::: "memory"); }
+
+constexpr uint64_t kSmmu = PS_SMMU_BASE, kSmmuBytes = PS_SMMU_BYTES;   // the apps SMMU (arm-smmu-500), as Sm8750Wifi's WifiHw.h
+constexpr uint64_t kBaldurFrpcIova = 0x10000000ULL;
+constexpr uint32_t kBaldurFrpcCbar = 0x0001f300u;
+constexpr uint32_t kBaldurPtBytes  = 0x6000u;   // L1 + L2 + 4 x L3 pages = 8 MiB (SSR_ARENA_BYTES)
+IOMemoryMap *gSmmuMap;
+uintptr_t gSmmuVa;
+IOBufferMemoryDescriptor *gArenaDesc;
+IOBufferMemoryDescriptor *gPtDesc;
+uint8_t *gPtVa;
+uint64_t gPtPa;
+uint64_t gArenaIova;
+bool gBaldurSmmuUp;
+uint32_t gBaldurCb, gBaldurSmr;
+uint32_t smmuRead(uint32_t off) { return rd32(gSmmuVa + off); }
+
+bool isBaldurAdsp()
+{
+  uint32_t v = 0;
+  return PE_parse_boot_argn("baldur-adsp", &v, sizeof v) && v != 0;
+}
+
+bool baldurForbiddenCb(uint32_t b, uint32_t ncb)
+{
+  return b == 0u || b == 3u || b == 7u || b == 8u || b == 78u || b == 79u || b >= ncb;
+}
+
+bool mapSmmu()
+{
+  if (gSmmuVa) return true;
+  IODeviceMemory *m = IODeviceMemory::withRange(kSmmu, kSmmuBytes);
+  IOMemoryMap *map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+  if (m) m->release();
+  if (!map) return false;
+  gSmmuMap = map;
+  gSmmuVa = uintptr_t(map->getVirtualAddress());
+  return true;
+}
+
+// The sensors PD's stream ids for the context bank: compute-cb@3's 0x1003 (mask 0x80) and 0x1043 (mask 0x20) as exact ids, the first
+// required (Pagani's planner does the same for its bank 4).
+void streamsOf(uint32_t bank, uint16_t out[4])
+{
+  const uint16_t base = uint16_t(PS_STREAM_A + bank - PS_CONTEXT_BANK);
+  const uint16_t second = uint16_t(PS_STREAM_B + bank - PS_CONTEXT_BANK);
+  out[0] = base;
+  out[1] = uint16_t(base | PS_STREAM_A_MASK);
+  out[2] = second;
+  out[3] = uint16_t(second | PS_STREAM_B_MASK);
+}
+
+// Read request uses only the existing permanent mapping. It never calls mapSmmu/applySmmu.
+int sysctlFaults(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  return sm8750observe::readOnly(req, [](sm8750observe::Text &t) {
+    t.add("sens-trace2 version=1 export=smmu start_ms=%llu mapped=%u\n", (unsigned long long)nowMs(), gSmmuVa != 0);
+    if (!gSmmuVa) t.add("status=unmapped\n");
+    else {uint16_t sids[4]; streamsOf(gArgs.bank, sids); sensorsobserve::faults(t, smmuRead, kSmmuBytes, sids);}
+    t.add("end_ms=%llu truncated=%u\n", (unsigned long long)nowMs(), t.truncated);
+  });
+}
+void registerFaultObserve()
+{
+  static struct sysctl_oid oid;
+  sm8750observe::registerReadOnly(oid, "sm8750_sensors_faults", 0, sysctlFaults);
+}
+
+char gSmmuText[200] = "not read";
+
+// Level 1: the plan only (every access a load).
+void surveySmmu()
+{
+  if (!mapSmmu()) {strlcpy(gSmmuText, "cannot map the apps SMMU", sizeof gSmmuText); return;}
+  uint16_t sids[4];
+  streamsOf(gArgs.bank, sids);
+  size_t n = 0;
+  gSmmuText[0] = 0;
+  for (unsigned i = 0; i < 4 && n < sizeof gSmmuText - 1; ++i) {
+    const sm8750sensors::SmmuPlan p = sm8750sensors::planSmmuStream(sids[i], kSmmuBytes, smmuRead);
+    note("SMMU stream %#x: %s slot %u (smr %08x s2cr %08x) bank %u%s%s%s", sids[i], p.reuse ? "existing entry" : "free", p.slot,
+         p.smr, p.s2cr, p.bank, p.keep ? ", already bypasses" : "", p.error ? ": " : "", p.error ? p.error : "");
+    n += size_t(snprintf(gSmmuText + n, sizeof gSmmuText - n, "%s%#x %s", i ? ", " : "", sids[i],
+                         p.error ? p.error : p.keep ? "bypass already" : p.reuse ? "entry to redirect" : "free"));
+  }
+}
+
+// Level 2 (the file service's prepare, just before the first attach): the streams through SMMU.
+int applySmmu()
+{
+  if (!gArgs.smmu) {note("SMMU: left alone (sm8750-sensors-smmu=0): the streams must bypass already"); return 0;}
+  if (!mapSmmu()) return -12;
+  if (isBaldurAdsp()) {
+    if (gBaldurSmmuUp) return 0;
+    if (!gPtPa || !gPtVa) {note("SMMU (baldur): stage-1 page table not ready"); return -12;}
+    Sm8750AppsSmmuGuard guard(0x53454e31u);
+    if (!guard.held) return -16;
+    auto wr = [](uint32_t off, uint32_t v) { wr32(gSmmuVa + off, v); dsb(); };
+    const uint32_t id0 = smmuRead(0x20u), id1 = smmuRead(0x24u);
+    const uint32_t nsmr = id0 & 0xffu, ncb = id1 & 0xffu;
+    const uint32_t page = (id1 >> 31) ? 0x10000u : 0x1000u;
+    const uint32_t npage = 1u << (((id1 >> 28) & 7u) + 1u);
+    const uint32_t lim = nsmr < 128u ? nsmr : 128u;
+    const uint16_t sidA = uint16_t(PS_STREAM_A + gArgs.bank - PS_CONTEXT_BANK);
+    const uint16_t sidB = uint16_t(PS_STREAM_B + gArgs.bank - PS_CONTEXT_BANK);
+    const uint32_t want[2] = {
+      (1u << 31) | (uint32_t(PS_STREAM_A_MASK) << 16) | sidA,
+      (1u << 31) | (uint32_t(PS_STREAM_B_MASK) << 16) | sidB,
+    };
+    for (uint32_t i = 0; i < lim; ++i) {
+      const uint32_t smr = smmuRead(0x800u + 4u * i);
+      if (smr >> 31) {
+        const uint32_t id = smr & 0x7fffu, mask = (smr >> 16) & 0x7fffu;
+        if (((sidA ^ id) & ~mask & 0x7fffu) == 0u || ((sidB ^ id) & ~mask & 0x7fffu) == 0u) {
+          note("SMMU (baldur): stream %#x/%#x already matched by SMR[%u]=%08x", sidA, sidB, i, smr);
+          snprintf(gSmmuText, sizeof gSmmuText, "baldur conflict SMR[%u]=%08x", i, smr);
+          return -16;
+        }
+      }
+    }
+    uint32_t bank = 0u;
+    for (uint32_t b = 9u; b < ncb && b < 78u; ++b) {
+      if (baldurForbiddenCb(b, ncb)) continue;
+      const uint64_t cbOff = uint64_t(npage + b) * page;
+      if (cbOff + page > kSmmuBytes) continue;
+      bool busy = false;
+      for (uint32_t i = 0; i < lim; ++i) {
+        const uint32_t smr = smmuRead(0x800u + 4u * i), s2cr = smmuRead(0xc00u + 4u * i);
+        if ((smr >> 31) && (((s2cr >> 16) & 3u) == 0u) && ((s2cr & 0xffu) == b)) {busy = true; break;}
+      }
+      if (busy) continue;
+      const uint32_t sctlr = smmuRead(uint32_t(cbOff));
+      const uint32_t cbar = smmuRead(page + 4u * b);
+      const uint32_t fsr = smmuRead(uint32_t(cbOff + 0x58u));
+      if ((sctlr & 1u) || (cbar != 0u && cbar != kBaldurFrpcCbar) || (fsr & 0xc00001feu)) continue;
+      wr(page + 0x800u + 4u * b, 1u);
+      wr(page + 4u * b, kBaldurFrpcCbar);
+      if (smmuRead(page + 4u * b) == kBaldurFrpcCbar) {bank = b; break;}
+    }
+    if (!bank) {
+      note("SMMU (baldur): no free writable CB in [9..77] (ncb=%u)", ncb);
+      snprintf(gSmmuText, sizeof gSmmuText, "baldur no free CB");
+      return -16;
+    }
+    const uint32_t cbOff = uint32_t(uint64_t(npage + bank) * page);
+    wr(cbOff + 0x10u, 2u);   // TCR2: 40-bit PA
+    wr(cbOff + 0x20u, uint32_t(gPtPa));
+    wr(cbOff + 0x24u, uint32_t(gPtPa >> 32) | (bank << 16));
+    wr(cbOff + 0x30u, (1u << 23) | (3u << 12) | (1u << 10) | (1u << 8) | 32u);
+    wr(cbOff + 0x38u, 0x44u | (0xffu << 8) | (0x04u << 16) | (0xf4u << 24));
+    wr(cbOff + 0x3cu, 0u);
+    wr(cbOff + 0x610u, bank);
+    wr(cbOff + 0x7f0u, 0u);
+    for (unsigned i = 0; i < 1000u && (smmuRead(cbOff + 0x7f4u) & 1u); ++i) IODelay(10);
+    const uint32_t staleFsr = smmuRead(cbOff + 0x58u);
+    if (staleFsr) wr(cbOff + 0x58u, staleFsr);
+    wr(cbOff + 0x00u, (1u << 12) | (1u << 5) | (1u << 2) | (1u << 1) | 1u);   // SCTLR = 0x1027
+    bool paired = false;
+    uint32_t smrStart = 0;
+    for (uint32_t at = 14u; at + 1u < lim; ++at) {
+      const uint32_t f0 = smmuRead(0x800u + 4u * at), f1 = smmuRead(0x800u + 4u * (at + 1u));
+      if ((f0 >> 31) || (f1 >> 31)) continue;
+      const uint32_t s0 = smmuRead(0xc00u + 4u * at), s1 = smmuRead(0xc00u + 4u * (at + 1u));
+      wr(0xc00u + 4u * at, bank);
+      wr(0xc00u + 4u * (at + 1u), bank);
+      wr(0x800u + 4u * at, want[0]);
+      wr(0x800u + 4u * (at + 1u), want[1]);
+      if (smmuRead(0x800u + 4u * at) == want[0] && smmuRead(0x800u + 4u * (at + 1u)) == want[1]) {
+        smrStart = at;
+        paired = true;
+        break;
+      }
+      wr(0x800u + 4u * at, f0);
+      wr(0x800u + 4u * (at + 1u), f1);
+      wr(0xc00u + 4u * at, s0);
+      wr(0xc00u + 4u * (at + 1u), s1);
+    }
+    if (!paired) {
+      wr(cbOff + 0x00u, 0u);
+      note("SMMU (baldur): no free SMR pair accepted %08x/%08x", want[0], want[1]);
+      snprintf(gSmmuText, sizeof gSmmuText, "baldur no free SMR pair");
+      return -16;
+    }
+    gBaldurCb = bank;
+    gBaldurSmr = smrStart;
+    gBaldurSmmuUp = true;
+    const uint64_t dspBase = (uint64_t(gArgs.bank) << 56) | kBaldurFrpcIova;
+    note("SMMU (baldur stage-1): CB%u SMR[%u/%u]=%08x/%08x DSP=%#llx FSR=%#x",
+         bank, smrStart, smrStart + 1u, want[0], want[1], (unsigned long long)dspBase, smmuRead(cbOff + 0x58u));
+    snprintf(gSmmuText, sizeof gSmmuText, "baldur stage-1 CB%u SMR[%u/%u] %08x/%08x",
+             bank, smrStart, smrStart + 1u, want[0], want[1]);
+    return 0;
+  }
+  Sm8750AppsSmmuGuard guard(0x53454e31u);
+  if (!guard.held) return -16;
+  uint16_t sids[4];
+  streamsOf(gArgs.bank, sids);
+  int required = -19;
+  size_t n = 0;
+  for (unsigned i = 0; i < 4; ++i) {
+    const sm8750sensors::SmmuPlan p = sm8750sensors::planSmmuStream(sids[i], kSmmuBytes, smmuRead);
+    const uint64_t deadline = nowMs() + 100;
+    const char *failure = sm8750sensors::applySmmuStream(p, sids[i], smmuRead, [](uint32_t off, uint32_t v) { wr32(gSmmuVa + off, v); dsb(); },
+                                                         [deadline] { return nowMs() >= deadline; });
+    note("SMMU stream %#x: %s (slot %u bank %u)", sids[i], failure ? failure : p.keep ? "left as it was" : "bypass set", p.slot, p.bank);
+    if (n < sizeof gSmmuText - 1)
+      n += size_t(snprintf(gSmmuText + n, sizeof gSmmuText - n, "%s%#x %s", i ? ", " : "", sids[i], failure ? failure : p.keep ? "kept" : "bypass"));
+    if (n > sizeof gSmmuText - 1) n = sizeof gSmmuText - 1;
+    if (!i) required = failure ? -16 : 0;
+  }
+  return required;
+}
+
+// ------------------------------------------------------------------------------------------------------------ the pack (the ESP)
+struct Partition {
+  uint32_t lun;
+  uint64_t first;
+  uint64_t cached;
+  uint8_t block[4096];
+};
+
+int partitionRead(void *context, uint64_t offset, void *to, size_t length)
+{
+  Partition *p = static_cast<Partition *>(context);
+  uint8_t *out = static_cast<uint8_t *>(to);
+  while (length) {
+    const uint64_t lba = offset / 4096;
+    const size_t within = size_t(offset % 4096);
+    if (!within && length >= 4096) {
+      const uint32_t n = length / 4096 > 256 ? 256 : uint32_t(length / 4096);
+      if (!native_ufs_part_read(p->lun, p->first + lba, n, out)) return -1;
+      out += size_t(n) * 4096;
+      offset += uint64_t(n) * 4096;
+      length -= size_t(n) * 4096;
+      continue;
+    }
+    if (p->cached != lba) {
+      p->cached = ~0ull;
+      if (!native_ufs_part_read(p->lun, p->first + lba, 1, p->block)) return -1;
+      p->cached = lba;
+    }
+    const size_t take = 4096 - within < length ? 4096 - within : length;
+    memcpy(out, p->block + within, take);
+    out += take;
+    offset += take;
+    length -= take;
+  }
+  return 0;
+}
+
+uint8_t *gPack;
+uint32_t gPackBytes, gPackBits;
+volatile int32_t gPackState = -1;   // -1 not yet, else SL_*
+char gPackText[160] = "not read";
+
+void packOk(const SspPack &table, const char *from)
+{
+  snprintf(gPackText, sizeof gPackText, "ok: %u entries, %u bytes;%s%s%s%s; from %s", table.count, gPackBytes,
+           gPackBits & SL_HAS_REG_CONFIG ? " sns_reg_config" : " NO sns_reg_config", gPackBits & SL_HAS_JSON_LIST ? " json.lst" : " NO json.lst",
+           gPackBits & SL_HAS_REGISTRY ? " registry" : " NO registry (stock defaults)", gPackBits & SL_HAS_SOC0 ? " soc0" : " NO soc0", from);
+}
+
+// libkern's zlib takes its allocations from the caller: IOMallocData with the size in front.
+voidpf zAlloc(voidpf, uInt items, uInt size)
+{
+  const uint64_t bytes = uint64_t(items) * size;
+  if (!bytes || bytes > (16u << 20)) return Z_NULL;
+  uint64_t *p = static_cast<uint64_t *>(IOMallocData(size_t(bytes) + 16));
+  if (!p) return Z_NULL;
+  p[0] = bytes + 16;
+  return p + 2;
+}
+void zFree(voidpf, voidpf address)
+{
+  if (!address) return;
+  uint64_t *p = static_cast<uint64_t *>(address) - 2;
+  IOFreeData(p, size_t(p[0]));
+}
+
+// One addon entry's zlib stream into out: exactly its size, and the stream's end (tests/addon.c does the same with the host's zlib).
+int inflateEntry(const SaEntry &e, uint8_t *out)
+{
+  z_stream z;
+  bzero(&z, sizeof z);
+  z.zalloc = zAlloc;
+  z.zfree = zFree;
+  z.next_in = const_cast<Bytef *>(e.data);
+  z.avail_in = uInt(e.compressed);
+  z.next_out = out;
+  z.avail_out = uInt(e.size);
+  if (inflateInit(&z) != Z_OK) return -1;
+  const int rc = inflate(&z, Z_FINISH);
+  const bool ok = rc == Z_STREAM_END && z.total_out == e.size;
+  inflateEnd(&z);
+  return ok ? 0 : -1;
+}
+
+// The pack a RAM test image carries (SensorsAddon.h; build-ram-images.py's SM8750_SENSOR_PACK): DarwinBoot's addon slot, read where the
+// loader put it (the kernel's static memory, as NativeRamBlock reads its RAMDisk). -1 when this boot has none (then the ESP's), else
+// SL_* (a carried pack that does not check is not replaced by the ESP's: the test image is wrong, and says so).
+int loadPackFromAddon()
+{
+  IORegistryEntry *map = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
+  OSData *range = map ? OSDynamicCast(OSData, map->getProperty("GpuAddon")) : nullptr;
+  uint64_t pa = 0, bytes = 0;
+  if (range && range->getLength() == 16) {
+    memcpy(&pa, range->getBytesNoCopy(), 8);
+    memcpy(&bytes, static_cast<const uint8_t *>(range->getBytesNoCopy()) + 8, 8);
+  }
+  OSSafeReleaseNULL(map);
+  if (!bytes) return -1;
+  if (bytes > SA_MAX_BYTES || pa < gPhysBase || pa - gPhysBase > gPhysSize || bytes > gPhysSize - (pa - gPhysBase)) {
+    snprintf(gPackText, sizeof gPackText, "the RAM image's addon (%#llx + %#llx) is outside the kernel's memory", (unsigned long long)pa,
+             (unsigned long long)bytes);
+    return SL_INVALID;
+  }
+  const uint8_t *blob = reinterpret_cast<const uint8_t *>(ml_static_ptovirt(vm_offset_t(pa)));
+  SaEntry e;
+  const int found = blob ? sa_find(blob, bytes, SA_PACK_PATH, &e) : SA_INVALID;
+  if (found == SA_NOT_FOUND) {
+    note("pack: the RAM image's addon (%llu bytes) carries no %s: the ESP's is read", (unsigned long long)bytes, SA_PACK_PATH);
+    return -1;
+  }
+  if (found != SA_OK) {
+    note("pack: the RAM image's addon (%llu bytes) is not a sensor addon (%s): falling back to the ESP", (unsigned long long)bytes, sa_error_name(found));
+    return -1;
+  }
+  if (e.size > SL_MAX_BYTES || e.size < SSP_HEADER) {
+    snprintf(gPackText, sizeof gPackText, "%s (the RAM image's, %llu bytes)", sl_error_name(e.size > SL_MAX_BYTES ? SL_TOO_BIG : SL_INVALID),
+             (unsigned long long)e.size);
+    return e.size > SL_MAX_BYTES ? SL_TOO_BIG : SL_INVALID;
+  }
+  uint8_t *buf = static_cast<uint8_t *>(IOMallocData(size_t(e.size)));
+  if (!buf) return SL_READ;
+  SspPack table;
+  const int rc = inflateEntry(e, buf) ? SL_INVALID : sl_check(buf, uint32_t(e.size), &table);
+  if (rc != SL_OK) {
+    IOFreeData(buf, size_t(e.size));
+    snprintf(gPackText, sizeof gPackText, "%s (the RAM image's %s)", sl_error_name(rc), SA_PACK_PATH);
+    return rc;
+  }
+  gPack = buf;
+  gPackBytes = uint32_t(e.size);
+  gPackBits = sl_contents(&table);
+  packOk(table, "the RAM image");
+  return SL_OK;
+}
+
+void loadPack()
+{
+  const int carried = loadPackFromAddon();
+  if (carried >= 0) {
+    note("pack: %s", gPackText);
+    __atomic_store_n(&gPackState, carried, __ATOMIC_RELEASE);
+    wake(&gRpcEvents, kEvPack);
+    return;
+  }
+  uint32_t lun = 0;
+  uint64_t first = 0, blocks = 0;
+  // NativeUfs matches the same root device at a higher probe score and starts first, so its bring-up is decided by now.
+  if (!native_ufs_part_find(SL_PARTITION, &lun, &first, &blocks)) {
+    strlcpy(gPackText, "no ESP partition (\"" SL_PARTITION "\" not in the UFS partition tables, or the UFS host is down)", sizeof gPackText);
+    note("pack: %s", gPackText);
+    __atomic_store_n(&gPackState, SL_NOT_FOUND, __ATOMIC_RELEASE);
+    wake(&gRpcEvents, kEvPack);
+    return;
+  }
+  Partition *part = IOMallocType(Partition);
+  FatVolume *volume = IOMallocType(FatVolume);
+  int rc = SL_READ;
+  if (part && volume) {
+    part->lun = lun;
+    part->first = first;
+    part->cached = ~0ull;
+    FatFile f;
+    if (fat_mount(volume, blocks * 4096, partitionRead, part)) {
+      rc = SL_NOT_FAT;
+    } else if (fat_open(volume, SL_PATH, &f) || f.directory) {
+      rc = SL_NOT_FOUND;
+    } else if (f.size > SL_MAX_BYTES || f.size < SSP_HEADER) {
+      rc = f.size > SL_MAX_BYTES ? SL_TOO_BIG : SL_INVALID;
+    } else if (!(gPack = static_cast<uint8_t *>(IOMallocData(f.size)))) {
+      rc = SL_READ;
+    } else {
+      SspPack table;
+      uint32_t size = 0;
+      rc = sl_load(volume, SL_PATH, gPack, f.size, &size, &table);
+      if (rc == SL_OK) {
+        gPackBytes = size;
+        gPackBits = sl_contents(&table);
+        packOk(table, "the ESP");
+      } else {
+        IOFreeData(gPack, f.size);
+        gPack = nullptr;
+      }
+    }
+  }
+  if (part) IOFreeType(part, Partition);
+  if (volume) IOFreeType(volume, FatVolume);
+  if (rc != SL_OK) snprintf(gPackText, sizeof gPackText, "%s (%s on the ESP)", sl_error_name(rc), SL_PATH);
+  note("pack: %s", gPackText);
+  __atomic_store_n(&gPackState, rc, __ATOMIC_RELEASE);
+  wake(&gRpcEvents, kEvPack);
+}
+
 // ------------------------------------------------------------------------------------------------------------ the file service
 SsrCore *gCore;
 Sm8750AdspChannel *gChannel;
+IOMemoryMap *gArenaMap;
+uint8_t *gArena, *gBounce, *gShadow;   // gShadow: the DSP's calls served in normal memory (SensorsRpc.h, SSR_SHADOW_BYTES)
 volatile uint32_t gChannelUp, gChannelUps;
+char gArenaText[200] = "none (sm8750-sensors-rpc-pa=0)";
 
 void channelState(void *, int up)   // Sm8750Power's DSP thread: record and wake only
 {
@@ -197,16 +699,16 @@ void channelReceive(void *, const uint8_t *data, uint32_t length)
   wake(&gRpcEvents, kEvResponse);
 }
 
-uint64_t opNow(void *) { return nowMs(); }
-int opSend(void *, const uint8_t *message, uint32_t length) { return sm8750_adsp_send(gChannel, message, length) ? -1 : 0; }
-void opWait(void *, uint32_t ms) { waitEvents(&gRpcEvents, ms ? ms : 1); }
-void opTrace(void *, const char *line) { note("rpc:%s%s", line[0] == ' ' ? "" : " ", line); }
+uint64_t opNow(void *) {return nowMs();}
+int opSend(void *, const uint8_t *message, uint32_t length) {return sm8750_adsp_send(gChannel, message, length) ? -1 : 0;}
+void opWait(void *, uint32_t ms) {waitEvents(&gRpcEvents, ms ? ms : 1);}
+void opTrace(void *, const char *line) {note("rpc:%s%s", line[0] == ' ' ? "" : " ", line);}
 void opPublish(void *)
 {
   if (isBaldurAdsp() && gArena) flush_dcache64(reinterpret_cast<addr64_t>(gArena), 4096u, 0);
   dsb();
 }
-int opPrepare(void *) { return applySmmu(); }
+int opPrepare(void *) {return applySmmu();}
 int opPackSize(void *, uint64_t *size)
 {
   const int32_t state = __atomic_load_n(&gPackState, __ATOMIC_ACQUIRE);
@@ -220,8 +722,8 @@ int opPackRead(void *, uint64_t offset, void *to, uint32_t length)
   memcpy(to, gPack + offset, length);   // to: SensorsRpc's bounce buffer (normal memory)
   return 0;
 }
-void *opAlloc(void *, uint32_t bytes) { return IOMallocData(bytes); }
-int opAdmit(void *) { return guardAdmit(); }
+void *opAlloc(void *, uint32_t bytes) {return IOMallocData(bytes);}
+int opAdmit(void *) {return guardAdmit();}
 // Session identity belongs to the RPC thread, not to the guard's next generation.
 uint32_t gRpcLink, gRpcCharger;
 bool gRpcIdentity;
@@ -237,6 +739,99 @@ int opTellable(void *)
 const SsrOps kRpcOps = {nullptr, opNow, opSend, opWait, opTrace, opPublish, opPrepare, opPackSize, opPackRead, opAlloc, opAdmit,
                         opTellable};
 
+// The arena: checked against the known owners of low DRAM and XNU's window, mapped write-combined, zeroed with 8-byte stores. The mapping
+// takes an alignment fault for an unaligned access on the tablet (s1b, 2026-11-14), as device memory does: SensorsRpc.c touches it only
+// through SensorsArena.h's aligned or byte accesses and serves the DSP's calls in normal memory (gShadow).
+bool mapArena()
+{
+  const uint64_t bytes = SSR_ARENA_BYTES;
+  if (isBaldurAdsp()) {
+    if (gArgs.level < 2) {
+      snprintf(gArenaText, sizeof gArenaText, "baldur stage-1 IOVA %#llx + %#llx acceptable, not mapped at level 1",
+               (unsigned long long)kBaldurFrpcIova, (unsigned long long)bytes);
+      return false;
+    }
+    gArenaDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, static_cast<IOOptionBits>(kIODirectionInOut), bytes, 0x000000ffffffffffULL);
+    gPtDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, static_cast<IOOptionBits>(kIODirectionInOut) | kIOMemoryPhysicallyContiguous,
+        kBaldurPtBytes, 0x000000ffffffffffULL);
+    gBounce = static_cast<uint8_t *>(IOMallocData(SSR_BOUNCE));
+    gShadow = static_cast<uint8_t *>(IOMallocData(SSR_SHADOW_BYTES));
+    if (!gArenaDesc || gArenaDesc->prepare() != kIOReturnSuccess ||
+        !gPtDesc || gPtDesc->prepare() != kIOReturnSuccess || !gBounce || !gShadow) {
+      snprintf(gArenaText, sizeof gArenaText, "baldur stage-1 arena/pt alloc failed");
+      return false;
+    }
+    gArena = static_cast<uint8_t *>(gArenaDesc->getBytesNoCopy());
+    gPtVa = static_cast<uint8_t *>(gPtDesc->getBytesNoCopy());
+    IOByteCount ptSeg = 0;
+    gPtPa = gPtDesc->getPhysicalSegment(0, &ptSeg, kIOMemoryMapperNone);
+    if (!gArena || !gPtVa || !gPtPa || ptSeg < kBaldurPtBytes) {
+      snprintf(gArenaText, sizeof gArenaText, "baldur stage-1 pt non-contiguous (%llu)", (unsigned long long)ptSeg);
+      return false;
+    }
+    bzero(gPtVa, kBaldurPtBytes);
+    bzero(gArena, bytes);
+    uint64_t *l1 = reinterpret_cast<uint64_t *>(gPtVa + 0x0000u);
+    uint64_t *l2 = reinterpret_cast<uint64_t *>(gPtVa + 0x1000u);
+    uint64_t *l3 = reinterpret_cast<uint64_t *>(gPtVa + 0x2000u);
+    l1[(kBaldurFrpcIova >> 30) & 0x1ffu] = (gPtPa + 0x1000ULL) | 3ULL;
+    const uint32_t l2Base = (kBaldurFrpcIova >> 21) & 0x1ffu;
+    for (uint32_t k = 0; k < 4u; ++k)
+      l2[l2Base + k] = (gPtPa + 0x2000ULL + uint64_t(k) * 0x1000ULL) | 3ULL;
+    for (uint32_t i = 0; i < bytes / 4096u; ++i) {
+      IOByteCount seg = 0;
+      const uint64_t pa = gArenaDesc->getPhysicalSegment(static_cast<IOByteCount>(i) * 4096u, &seg, kIOMemoryMapperNone);
+      if (!pa || seg < 4096u) {
+        snprintf(gArenaText, sizeof gArenaText, "baldur stage-1 page %u bad pa=%#llx seg=%llu",
+                 i, (unsigned long long)pa, (unsigned long long)seg);
+        return false;
+      }
+      // Page | AF | ISH | RW unpriv | AttrIndx=1 (WB-RWA dma-coherent) | nG | UXN+PXN
+      l3[i] = (pa & 0xfffffffff000ULL) | 3ULL | (1ULL << 10) | (3ULL << 8) | (1ULL << 6) |
+              (1ULL << 2) | (1ULL << 11) | (3ULL << 53);
+    }
+    flush_dcache64(reinterpret_cast<addr64_t>(gPtVa), kBaldurPtBytes, 0);
+    flush_dcache64(reinterpret_cast<addr64_t>(gArena), bytes, 0);
+    dsb();
+    gArenaIova = kBaldurFrpcIova;
+    snprintf(gArenaText, sizeof gArenaText, "baldur stage-1 IOVA %#llx + %#llx (coherent RAM, pt %#llx)",
+             (unsigned long long)gArenaIova, (unsigned long long)bytes, (unsigned long long)gPtPa);
+    return true;
+  }
+  const uint64_t pa = gArgs.rpcPa;
+  const char *why = nullptr;
+  if (!pa) return false;
+  if (ps_arena_check(pa, bytes, &why) == 0 && pa < uint64_t(gPhysBase) + gPhysSize && pa + bytes > uint64_t(gPhysBase)) why = "XNU's memory";
+  if (why) {
+    snprintf(gArenaText, sizeof gArenaText, "%#llx + %#llx refused: %s", (unsigned long long)pa, (unsigned long long)bytes, why);
+    return false;
+  }
+  const char *which = pa == PS_ARENA_DEFAULT ? "the default, the CDSP carveout's sensors slice" : "named by sm8750-sensors-rpc-pa";
+  if (gArgs.level < 2) {
+    snprintf(gArenaText, sizeof gArenaText, "%#llx + %#llx (%s) acceptable, not mapped at level 1", (unsigned long long)pa,
+             (unsigned long long)bytes, which);
+    return false;
+  }
+  IODeviceMemory *m = IODeviceMemory::withRange(pa, bytes);
+  gArenaMap = m ? m->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+  if (m) m->release();
+  gBounce = static_cast<uint8_t *>(IOMallocData(SSR_BOUNCE));
+  gShadow = static_cast<uint8_t *>(IOMallocData(SSR_SHADOW_BYTES));
+  if (!gArenaMap || !gBounce || !gShadow) {
+    snprintf(gArenaText, sizeof gArenaText, "%#llx + %#llx: cannot map", (unsigned long long)pa, (unsigned long long)bytes);
+    return false;
+  }
+  gArena = reinterpret_cast<uint8_t *>(gArenaMap->getVirtualAddress());
+  volatile uint64_t *z = reinterpret_cast<volatile uint64_t *>(gArena);
+  for (uint64_t i = 0; i < bytes / 8; ++i) z[i] = 0;
+  dsb();
+  snprintf(gArenaText, sizeof gArenaText, "%#llx + %#llx (%s) mapped write-combined", (unsigned long long)pa, (unsigned long long)bytes,
+           which);
+  return true;
+}
+
 // ------------------------------------------------------------------------------------------------------------ the SNS ports
 // Port 0 (gPort) carries the level-3 list; at level 4 each stream has a port of its own (a QMI client of its own at the hub). Every
 // packet goes through one ring to the main thread, tagged with its port's source.
@@ -251,6 +846,7 @@ struct Ring {
   Packet slot[kRing];
 };
 Ring *gRing;
+const uint32_t kSources[1 + SS_STREAMS] = {0, 1 + SS_LIGHT, 1 + SS_ACCEL};
 
 void snsServer(void *, int, uint32_t, uint32_t, uint32_t) { wake(&gMainEvents, kEvSns); }
 void snsReceive(void *context, uint32_t, uint32_t, const uint8_t *data, uint32_t length)   // the DSP thread: copy and wake
@@ -265,28 +861,220 @@ void snsReceive(void *context, uint32_t, uint32_t, const uint8_t *data, uint32_t
   __atomic_store_n(&gRing->head, head + 1, __ATOMIC_RELEASE);
   wake(&gMainEvents, kEvPacket);
 }
+const Sm8750QrtrClient kSnsClient = {snsServer, snsReceive};
 
 Sm8750QrtrServer gSns;
+ScClient *gClient;
 volatile int gTypesDirty;
 unsigned gSnsLines;
 
-uint64_t scNow(void *) { return nowMs(); }
+uint64_t scNow(void *) {return nowMs();}
 int scSend(void *, const uint8_t *data, uint32_t length)
 {
   if (!gSns.up) return -1;
   return sm8750_qrtr_send(gPort, gSns.node, gSns.port, data, length) ? -1 : 0;
 }
+int scMayRequest(void *) {return guardMayRequest();}
+void scResult(void *, int ok) {guardResult(ok);}
 void scTrace(void *, const char *line)
 {
   if (gArgs.log >= 2 || gSnsLines++ < 80) note("%s", line);
 }
-void scChanged(void *) { gTypesDirty = 1; }
+void scChanged(void *) {gTypesDirty = 1;}
 const ScOps kScOps = {nullptr, scNow, scSend, scMayRequest, scResult, scTrace, scChanged};
+
+// ------------------------------------------------------------------------------------------------------------ level 4: the streams
+SsEngine *gEngine;
+int gStreamPort[SS_STREAMS] = {-1, -1};
+Sm8750QrtrServer gStreamServer[SS_STREAMS];
+IOService *gSelf;
+Sm8750AlsService *gAlsService;
+bool gAlsFailed;
+
+void stopAlsService()
+{
+  if (!gAlsService) return;
+  gAlsService->clearReading();
+  gAlsService->terminate();
+  OSSafeReleaseNULL(gAlsService);
+}
+
+void syncAlsService()
+{
+  if (gArgs.als == 0 || gEngine->off) {
+    stopAlsService();
+    return;
+  }
+  if (gAlsService || gAlsFailed || !gEngine->ch[SS_LIGHT].found) return;
+  const ScSensor &s = gClient->sensor[SC_LIGHT];
+  const char *vendor = s.attr == SC_ATTR_READ && s.attrs.vendor[0] ? s.attrs.vendor : "Qualcomm";
+  const char *product = s.attr == SC_ATTR_READ && s.attrs.name[0] ? s.attrs.name : "Ambient Light Sensor";
+  Sm8750AlsService *als = OSTypeAlloc(Sm8750AlsService);
+  if (!als || !als->configure(vendor, product) || !als->attach(gSelf)) {
+    OSSafeReleaseNULL(als);
+    gAlsFailed = true;
+    note("light: failed to configure native IOHIDEventService");
+    return;
+  }
+  if (!als->start(gSelf)) {
+    als->detach(gSelf);
+    OSSafeReleaseNULL(als);
+    gAlsFailed = true;
+    note("light: failed to start native IOHIDEventService");
+    return;
+  }
+  gAlsService = als;
+  note("light: native IOHIDEventService ready (vendor=%s product=%s)", vendor, product);
+}
+
+// A stream's own port, following service 400 like the list's; the engine starts the stream afresh on it.
+void openStreamPort(int stream)
+{
+  gStreamServer[stream] = Sm8750QrtrServer{};
+  gStreamPort[stream] = sm8750_qrtr_open(PS_QMI_SNS, SM8750_QRTR_ANY, &kSnsClient, const_cast<uint32_t *>(&kSources[1 + stream]));
+  note("%s: QRTR port %d for service %#x (its own QMI client)", ss_stream_name(stream), gStreamPort[stream], PS_QMI_SNS);
+  if (gStreamPort[stream] >= 0) ss_port_opened(gEngine, stream);
+}
+
+uint64_t ssNow(void *) {return nowMs();}
+int ssSend(void *, int stream, const uint8_t *data, uint32_t length)
+{
+  const Sm8750QrtrServer &s = gStreamServer[stream];
+  if (gStreamPort[stream] < 0 || !s.up) return -1;
+  return sm8750_qrtr_send(gStreamPort[stream], s.node, s.port, data, length) ? -1 : 0;
+}
+void ssTrace(void *, const char *line) {note("%s", line);}   // the engine limits its own lines
+void ssPublish(void *, const SsOutputs *o)
+{
+  const bool valid = o->light_valid && !o->light_fault;
+  // the values first, the sequence last: a consumer that sees the new sequence reads the new values
+  gSelf->setProperty("sm8750-sensors-lux", uint64_t(o->lux), 32);
+  gSelf->setProperty("sm8750-sensors-edge", ps_edge_name(o->edge));
+  gSelf->setProperty("sm8750-sensors-light-valid", bool(o->light_valid));
+  gSelf->setProperty("sm8750-sensors-light-fault", bool(o->light_fault));
+  gSelf->setProperty("sm8750-sensors-light-session", uint64_t(o->light_session), 32);
+  if (OSDictionary *d = OSDictionary::withCapacity(5)) {
+    const char *keys[] = {"lux", "session", "seq"};
+    const uint64_t values[] = {o->lux, o->light_session, o->seq};
+    for (unsigned i = 0; i < 3u; ++i) {
+      if (OSNumber *n = OSNumber::withNumber(values[i], 64)) { d->setObject(keys[i], n); n->release(); }
+    }
+    d->setObject("valid", o->light_valid ? kOSBooleanTrue : kOSBooleanFalse);
+    d->setObject("fault", o->light_fault ? kOSBooleanTrue : kOSBooleanFalse);
+    gSelf->setProperty("sm8750-sensors-light", d);
+    d->release();
+  }
+  if (gAlsService && (o->changed & (SS_OUT_LIGHT_STATE | SS_OUT_LUX))) {
+    if (valid) gAlsService->publishReading(o->lux);
+    else gAlsService->clearReading();
+  }
+  gSelf->setProperty("sm8750-sensors-seq", o->seq, 64);
+  if (o->changed & SS_OUT_EDGE) gSelf->messageClients(kIOMessageServicePropertyChange);   // sm8750-rotated's interest notification
+}
+void ssClosePort(void *, int stream)
+{
+  if (gStreamPort[stream] < 0) return;
+  sm8750_qrtr_close(gStreamPort[stream]);   // DEL_CLIENT: the hub drops this client's requests
+  note("%s: QRTR port %d closed", ss_stream_name(stream), gStreamPort[stream]);
+  gStreamPort[stream] = -1;
+  gStreamServer[stream] = Sm8750QrtrServer{};
+}
+
+// The services whose properties are the streams' conditions, found by class:
+// looked up every 2 s for 2 minutes, then every 30 s; retained once found. Their property-change messages (NativeGopDisplay's
+// sm8750-display-power, BaldurKeyboard's cover) wake the main thread at once; the properties are read on each of its passes.
+struct Watched {
+  const char *cls;
+  IOService *service;
+  uint64_t next;
+  unsigned lookups;
+  IONotifier *interest;
+};
+Watched gDisplay = {"NativeGopDisplay", nullptr, 0, 0, nullptr}, gKeyboard = {"BaldurKeyboard", nullptr, 0, 0, nullptr};
+
+// Runs in the sender's context (NativeGopDisplay's gated power change, BaldurKeyboard's thread): only wakes the main thread.
+IOReturn conditionChanged(void *, void *, UInt32 type, IOService *, void *, vm_size_t)
+{
+  if (type == kIOMessageServicePropertyChange) wake(&gMainEvents, kEvConditions);
+  return kIOReturnSuccess;
+}
+
+IOService *watched(Watched &w, uint64_t now)
+{
+  if (w.service || now < w.next) return w.service;
+  w.next = now + (++w.lookups < 60 ? 2000 : 30000);
+  OSDictionary *matching = IOService::serviceMatching(w.cls);
+  w.service = matching ? IOService::copyMatchingService(matching) : nullptr;
+  OSSafeReleaseNULL(matching);
+  if (!w.service) {
+    IOService *provider = gSelf->getProvider();
+    OSIterator *it = provider ? provider->getChildIterator(gIOServicePlane) : nullptr;
+    while (OSObject *o = it ? it->getNextObject() : nullptr)
+      if (o->metaCast(w.cls) && (w.service = OSDynamicCast(IOService, o))) {
+        w.service->retain();
+        break;
+      }
+    OSSafeReleaseNULL(it);
+  }
+  if (w.service) {
+    w.interest = w.service->registerInterest(gIOGeneralInterest, conditionChanged, nullptr, nullptr);
+    note("streams: found %s (its properties are conditions of the streams%s)", w.cls, w.interest ? ", its changes wake the thread" : "");
+  }
+  return w.service;
+}
+
+// A number or boolean property of a watched service: its value, or fallback when absent.
+int64_t property(IOService *s, const char *key, int64_t fallback)
+{
+  OSObject *o = s ? s->copyProperty(key) : nullptr;
+  int64_t v = fallback;
+  if (OSNumber *n = OSDynamicCast(OSNumber, o)) v = int64_t(n->unsigned64BitValue());
+  else if (OSBoolean *b = OSDynamicCast(OSBoolean, o)) v = b->isTrue() ? 1 : 0;
+  OSSafeReleaseNULL(o);
+  return v;
+}
+
+const char *gLightWhy = "?", *gAccelWhy = "?";
+
+SsConditions readConditions(uint64_t now)
+{
+  SsConditions c;
+  IOService *display = watched(gDisplay, now), *keyboard = watched(gKeyboard, now);
+  c.display = int(property(display, "sm8750-display-power", -1));   // unknown (not yet published) counts as on
+  c.lid = -1;   // BaldurKeyboard reports attachment; display power gates the light stream.
+  c.attached = property(keyboard, "CoverConnected", 0) == 1;
+  if (!gArgs.als) {
+    c.light_consumer = 0;
+    gLightWhy = "sm8750-sensors-als=0";
+  } else if (gAlsService && gAlsService->isOpen()) {
+    c.light_consumer = 1;
+    gLightWhy = "IOHIDEventService client";
+  } else {
+    c.light_consumer = 0;
+    gLightWhy = gAlsService ? "no HID client" : "no ALS service yet";
+  }
+  // The accelerometer: sm8750-rotated reads the edge (sm8750-rotate>=1) unless it tests with its own edges (sm8750-rotate-test=1).
+  c.accel_consumer = gArgs.rotate >= 2 || (gArgs.rotate == 1 && gArgs.rotateAgent >= 1 && gArgs.rotateTest != 1);
+  c.accel_with_cover = gArgs.accelCover;
+  gAccelWhy = gArgs.rotate == 0 ? "sm8750-sensors-rotate=0" : gArgs.rotate >= 2 ? "sm8750-sensors-rotate=2"
+              : c.accel_consumer ? "sm8750-rotated" : "no rotation agent (sm8750-rotate=0 or sm8750-rotate-test=1)";
+  static int lastDisplay = -2, lastLid = -2, lastAttached = -2, lastWanted = -1;
+  const int wanted = ss_accel_wanted(&c);
+  if (gArgs.conditionTrace && (c.display != lastDisplay || c.lid != lastLid || c.attached != lastAttached || wanted != lastWanted)) {
+    note("conditions: display=%d lid=%d attached=%d consumer=%d accel=%s (%s) bench-cover=%d", c.display, c.lid, c.attached,
+         c.accel_consumer, wanted ? "wanted" : "off", wanted ? "display on/cover permitted" : ss_accel_blocker(&c),
+         c.accel_with_cover);
+    lastDisplay = c.display; lastLid = c.lid; lastAttached = c.attached; lastWanted = wanted;
+  }
+  return c;
+}
+
+const SsOps kSsOps = {nullptr, ssNow, ssSend, scMayRequest, scResult, ssTrace, ssPublish, ssClosePort};
 
 // The power contract (Sm8750PowerContract.h): kOff asks the thread to disable the streams and acknowledge (at most kSleepWaitMs, then
 // the ports of streams not off are closed); kOn lets them start again.
 volatile uint32_t gAsleep, gAckDue;
-
+constexpr uint32_t kSleepWaitMs = 800;
 // Retry released sessions with backoff; an unconfirmed release waits for a new channel.
 void fileServiceStopped()
 {
@@ -296,17 +1084,120 @@ void fileServiceStopped()
   note("file service stopped: stage %d error %d frame %s inits %u: %s", s.stage, s.error, ssr_frame_name(s.frame), s.inits, releases[r]);
   guardResult(0);
   wake(&gMainEvents, kEvChannel);
+
 }
 
 }  // namespace
 
-const Sm8750QrtrClient kSnsClient = {snsServer, snsReceive};
-int scMayRequest(void *) { return guardMayRequest(); }
-void scResult(void *, int ok) { guardResult(ok); }
+OSDefineMetaClassAndStructors(Sm8750AlsService, IOHIDEventService)
 
-}  // namespace sm8750sensors_int
+bool Sm8750AlsService::configure(const char *vendor, const char *product)
+{
+  if (!init()) return false;
+  workLoop_ = IOWorkLoop::workLoop();
+  transport_ = OSString::withCString("SSC");
+  manufacturer_ = OSString::withCString(vendor);
+  product_ = OSString::withCString(product);
+  OSDictionary *pair = OSDictionary::withCapacity(2);
+  OSNumber *page = OSNumber::withNumber(65280ull, 32);
+  OSNumber *usage = OSNumber::withNumber(4ull, 32);
+  if (pair && page && usage &&
+      pair->setObject("DeviceUsagePage", page) &&
+      pair->setObject("DeviceUsage", usage)) {
+    const OSObject *entry = pair;
+    usagePairs_ = OSArray::withObjects(&entry, 1, 1);
+  }
+  OSSafeReleaseNULL(usage);
+  OSSafeReleaseNULL(page);
+  OSSafeReleaseNULL(pair);
+  return workLoop_ && transport_ && manufacturer_ && product_ && usagePairs_;
+}
 
-using namespace sm8750sensors_int;
+void Sm8750AlsService::free()
+{
+  OSSafeReleaseNULL(usagePairs_);
+  OSSafeReleaseNULL(product_);
+  OSSafeReleaseNULL(manufacturer_);
+  OSSafeReleaseNULL(transport_);
+  OSSafeReleaseNULL(workLoop_);
+  IOHIDEventService::free();
+}
+
+IOWorkLoop *Sm8750AlsService::getWorkLoop() const { return workLoop_; }
+OSString *Sm8750AlsService::getTransport() { return transport_; }
+OSString *Sm8750AlsService::getManufacturer() { return manufacturer_; }
+OSString *Sm8750AlsService::getProduct() { return product_; }
+OSArray *Sm8750AlsService::getDeviceUsagePairs() { return usagePairs_; }
+UInt32 Sm8750AlsService::getPrimaryUsagePage() { return 65280u; }
+UInt32 Sm8750AlsService::getPrimaryUsage() { return 4u; }
+
+bool Sm8750AlsService::handleStart(IOService *provider)
+{
+  if (!IOHIDEventService::handleStart(provider)) return false;
+  setProperty("HIDServiceSupport", kOSBooleanTrue);
+  setProperty("Built-In", kOSBooleanTrue);
+  return true;
+}
+
+IOReturn Sm8750AlsService::copyAction(OSObject *owner, void *arg0, void *, void *, void *)
+{
+  auto *self = static_cast<Sm8750AlsService *>(owner);
+  auto **out = static_cast<IOHIDEvent **>(arg0);
+  *out = self->hasSample_ ? IOHIDEvent::ambientLightSensorEvent(mach_absolute_time(), self->lux_) : nullptr;
+  return kIOReturnSuccess;
+}
+
+IOHIDEvent *Sm8750AlsService::copyCurrentEvent()
+{
+  IOHIDEvent *ev = nullptr;
+  workLoop_->runAction(&Sm8750AlsService::copyAction, this, &ev);
+  return ev;
+}
+
+IOHIDEvent *Sm8750AlsService::copyEvent(IOHIDEventType type, IOHIDEvent *, IOOptionBits)
+{
+  return type == kIOHIDEventTypeAmbientLightSensor ? copyCurrentEvent() : nullptr;
+}
+
+IOHIDEvent *Sm8750AlsService::copyMatchingEvent(OSDictionary *)
+{
+  return copyCurrentEvent();
+}
+
+IOReturn Sm8750AlsService::publishAction(OSObject *owner, void *arg0, void *, void *, void *)
+{
+  auto *self = static_cast<Sm8750AlsService *>(owner);
+  if (self->isInactive()) return kIOReturnOffline;
+  const uint32_t lux = uint32_t(uintptr_t(arg0));
+  self->lux_ = lux;
+  self->hasSample_ = true;
+  self->setProperty("CurrentLuxValue", uint64_t(lux), 32);
+  if (IOHIDEvent *ev = IOHIDEvent::ambientLightSensorEvent(mach_absolute_time(), lux)) {
+    self->dispatchEvent(ev, 0);
+    ev->release();
+  }
+  return kIOReturnSuccess;
+}
+
+void Sm8750AlsService::publishReading(uint32_t lux)
+{
+  workLoop_->runAction(&Sm8750AlsService::publishAction, this, reinterpret_cast<void *>(uintptr_t(lux)));
+}
+
+IOReturn Sm8750AlsService::clearAction(OSObject *owner, void *, void *, void *, void *)
+{
+  auto *self = static_cast<Sm8750AlsService *>(owner);
+  if (self->hasSample_) {
+    self->hasSample_ = false;
+    self->removeProperty("CurrentLuxValue");
+  }
+  return kIOReturnSuccess;
+}
+
+void Sm8750AlsService::clearReading()
+{
+  workLoop_->runAction(&Sm8750AlsService::clearAction, this);
+}
 
 // ------------------------------------------------------------------------------------------------------------ the service
 class Sm8750Sensors : public IOService {
@@ -553,6 +1444,7 @@ void Sm8750Sensors::run()
     }
     if (state != lastState) {
       note("guard: %s%s%s", sg_state_name(state), state == SG_OFF ? ": " : "", state == SG_OFF ? sg_reason_name(reason) : "");
+
       lastState = state;
     }
     if (generationChanged || (state == SG_WAIT && reason != SG_REASON_NONE)) {
@@ -738,3 +1630,4 @@ void Sm8750Sensors::runRpc()
     if (gCore->status.attaches != attaches) guardResult(gCore->status.stage >= SsrStAttach);
   }
 }
+

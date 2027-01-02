@@ -11,6 +11,7 @@
 #include <IOKit/IOService.h>
 #include <pexpert/pexpert.h>
 #include <Sm8850Spmi.h>
+#include "PanelHealthWatch.h"
 #include "PanelSleep.h"
 
 namespace {
@@ -131,6 +132,14 @@ struct Hardware {   // for PanelSleep.h
     {
         controller.close(), links[0].close(), links[1].close(), commands.close(), arbiter.close();
     }
+    // DSI0 BTA readback hook for PanelHealthWatch (SM8850 DSI0 at kDsi[0] = 0x09ac0000).
+    // Intentionally unimplemented until DSI0 readback register offsets (DSI_RDBK_DATA_CTRL / DSI_RDBK_DATA0)
+    // and video-mode BTA safety are verified on Y700 5th Gen (CSOT NT36523) hardware.
+    bool readPanelPowerMode(uint32_t &word)
+    {
+        word = 0;
+        return false;
+    }
 };
 
 Hardware gHardware;   // one glass, one service
@@ -141,12 +150,16 @@ baldurpanel::PanelSleep<Hardware> gPanel(gHardware);
 class BaldurPanel : public IOService {
     OSDeclareDefaultStructors(BaldurPanel)
     IOLock *lock = nullptr;
+    bool stopped = false;
+    bool watchOptIn = false;
+    baldurpanel::HealthWatch healthWatch{};
     void release();
     IOReturn power(bool on);
 
 public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    void free() override;
     IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
 };
 OSDefineMetaClassAndStructors(BaldurPanel, IOService)
@@ -164,6 +177,14 @@ bool BaldurPanel::start(IOService *provider)
         IOService::stop(provider);
         return false;
     }
+    unsigned watchWanted = 0;
+    watchOptIn = PE_parse_boot_argn("baldur-panel-watch", &watchWanted, sizeof(watchWanted)) && watchWanted == 1;
+    setProperty("BaldurPanelWatchEnabled", watchOptIn);
+    setProperty("BaldurPanelWatchHook", "dsi0-rdbk-unverified");
+    if (watchOptIn) {
+        // DSI0 BTA readback is not yet verified on SM8850/NT36523; keep health watch disarmed rather than probing unverified MMIO.
+        IOLog("BaldurPanel: baldur-panel-watch=1 requested, but SM8850 DSI0 readback hook is unverified on-device; keeping watch disarmed\n");
+    }
     IOLog("BaldurPanel: ready, the glass sleeps while the display is off\n");
     registerService();
     return true;
@@ -171,9 +192,15 @@ bool BaldurPanel::start(IOService *provider)
 
 void BaldurPanel::release()
 {
-    gHardware.close();
-    if (lock) IOLockFree(lock);
-    lock = nullptr;
+    if (lock) {
+        IOLockLock(lock);
+        stopped = true;
+        gHardware.close();
+        IOLockUnlock(lock);
+    } else {
+        stopped = true;
+        gHardware.close();
+    }
 }
 
 void BaldurPanel::stop(IOService *provider)
@@ -183,10 +210,24 @@ void BaldurPanel::stop(IOService *provider)
     IOService::stop(provider);
 }
 
+void BaldurPanel::free()
+{
+    if (lock) {
+        IOLockFree(lock);
+        lock = nullptr;
+    }
+    IOService::free();
+}
+
 // kIOReturnIOError either way makes NativeGopDisplay ask for the wake once more or keep to the backlight.
 IOReturn BaldurPanel::power(bool on)
 {
+    if (!lock) return kIOReturnOffline;
     IOLockLock(lock);
+    if (stopped) {
+        IOLockUnlock(lock);
+        return kIOReturnOffline;
+    }
     const uint32_t before = gPanel.failures;
     const bool done = on ? gPanel.up() : gPanel.down();
     const uint32_t steps = gPanel.failures - before;

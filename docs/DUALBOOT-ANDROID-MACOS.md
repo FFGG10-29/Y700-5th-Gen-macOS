@@ -6,7 +6,7 @@
 
 - **槽位 A（`boot_a`）**：完整保留原厂 Android（ZUI / ColorOS + KernelSU Root），日常升级 macOS 时完全不修改 `boot_a`。
 - **槽位 B（`boot_b`）**：存放基于本机原厂 `boot` 备份重打包的 96 MiB SM8850 UEFI 镜像（`boot-baldur-uefi-v4.img`，内置 `baldurPkg` + `UniXNU.efi`）。
-- **单次启动保护**：在 Android Root 下写入 `macos_esp` 后，通过 `IBootControl` 编号 `9` 切至槽位 B，并运行 `/data/local/tmp/baldur-set-tries1 /dev/block/sde` 将 `boot_b` 的剩余尝试次数设为 `1`（`tries=1, successful=0`），同时保证 `boot_a` 保持 `successful=1`。
+- **单次启动保护**。先按[刷机指南](FLASHING_AND_DUALBOOT.md)运行 `baldur-arm-once.sh`。脚本预检后切 B，在动态识别的启动盘上设置 `tries=1, successful=0`，切槽后失败则请求回到 A。仅在成功退出且看到 `ARMED_OK` 后重启。
 
 ```text
 开机 → XBL → ABL（锁 BL / 绿标，efisp 内存放行 boot_a / boot_b）

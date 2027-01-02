@@ -11,6 +11,7 @@ void requestLocked(bool input);
 unsigned popLocked(int16_t *stereo, unsigned frames);
 void controlLocked(int level, int mute);
 bool needsStartLocked();
+bool wantsCaptureLocked();
 bool active();
 bool commandPending();
 bool usable();

@@ -572,8 +572,6 @@ volatile uint32_t sm8750_mm_votes[32] = {};
 // Sm8750Gpu itself never touches the arbiter.
 extern "C" Sm8750SpmiWords sm8750_spmi_words;
 Sm8750SpmiWords sm8750_spmi_words = {};
-extern "C" Sm8750SpmiWords sm8750_spmi_bus1_words;
-Sm8750SpmiWords sm8750_spmi_bus1_words = {};
 
 namespace {
 __attribute__((format(printf, 1, 2))) void gpuLine(const char *format, ...)

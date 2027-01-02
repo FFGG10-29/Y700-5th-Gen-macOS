@@ -213,6 +213,7 @@ class BaldurBacklight : public IOService {
     void recordReadback(const Lamp::State readback[2], bool ok, unsigned code, bool on, uint64_t seq);
     bool syncNow(Lamp::State readback[2], bool *okOut = nullptr);
     IOReturn request(bool powerRequest, int64_t value, bool sync);
+    IOReturn handleStep(int32_t delta);
     IOReturn handleAmbient(int32_t permille, uint32_t lux);
     void shutdown();
 public:
@@ -239,6 +240,7 @@ bool BaldurBacklight::publish(unsigned code, bool calibration) {
         !params.commit("IODisplayParameters")) return false;
     if (!calibration) return true;
     const uint32_t table[] = {lo, kPanel[(kMinLevel + kLastLevel) / 2].nits, hi};
+    const uint32_t headroom = baldurbacklight::kEdrPotentialHeadroomFixed;
     NativeProperties props(*this);
     // No force-brightness-control, as on the Apple silicon backlight nodes: brightness arrives with the
     // swap (BaldurBacklightNits), and WindowServer's sandbox allows brightness-nits only on AppleARMBacklight.
@@ -248,6 +250,7 @@ bool BaldurBacklight::publish(unsigned code, bool calibration) {
         props.commit("backlight-calibration-parameters") &&
         props.data("backlight-marketing-table", table, sizeof(table)) &&
         props.data("LmaxProduct", &table[2], sizeof(table[2])) &&
+        props.data("EDRPotentialHeadroom", &headroom, sizeof(headroom)) &&
         props.scalar("LminProduct", (table[0] + 32768) >> 16) &&
         props.scalar("LmidProduct", (table[1] + 32768) >> 16) &&
         setProperty("backlight-control", true);
@@ -424,7 +427,7 @@ IOReturn BaldurBacklight::setProperties(OSObject *properties) {
         return kIOReturnBadArgument;
     }
     IOLockLock(stateLock);
-    if (!ambient.allowed) {
+    if (!policy.ready || !ambient.allowed || !work) {
         IOLockUnlock(stateLock);
         return kIOReturnUnsupported;
     }
@@ -479,9 +482,42 @@ IOReturn BaldurBacklight::setPowerState(unsigned long powerStateOrdinal, IOServi
     return kIOPMAckImplied;
 }
 
+IOReturn BaldurBacklight::handleStep(int32_t delta) {
+    if (!delta) return kIOReturnSuccess;
+    IOLockLock(stateLock);
+    if (!policy.ready || !work) {
+        IOLockUnlock(stateLock);
+        return kIOReturnNotReady;
+    }
+    if (baldurMode) {
+        constexpr int64_t kStepCode = int64_t((baldurbacklight::kBaldurMaxCode12 - baldurbacklight::kBaldurMinCode12) / 16u);
+        int64_t next = int64_t(policy.target) + int64_t(delta) * kStepCode;
+        if (next < int64_t(baldurbacklight::kBaldurMinCode12)) next = baldurbacklight::kBaldurMinCode12;
+        if (next > int64_t(baldurbacklight::kBaldurMaxCode12)) next = baldurbacklight::kBaldurMaxCode12;
+        policy.target = unsigned(next);
+        if (ambient.requested()) ambient.onUserSlider(policy.target);
+    } else {
+        const unsigned stepIdx = (kLastLevel - kMinLevel) >= 16u ? ((kLastLevel - kMinLevel) / 16u) : 1u;
+        unsigned curIdx = kMinLevel;
+        for (unsigned i = kMinLevel; i <= kLastLevel; ++i) {
+            if (kPanel[i].code >= policy.target) { curIdx = i; break; }
+            curIdx = i;
+        }
+        int64_t nextIdx = int64_t(curIdx) + int64_t(delta) * int64_t(stepIdx);
+        if (nextIdx < int64_t(kMinLevel)) nextIdx = kMinLevel;
+        if (nextIdx > int64_t(kLastLevel)) nextIdx = kLastLevel;
+        policy.target = kPanel[unsigned(nextIdx)].code;
+    }
+    ++policy.seq;
+    thread_call_enter(work);
+    IOLockUnlock(stateLock);
+    return kIOReturnSuccess;
+}
+
 IOReturn BaldurBacklight::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) {
     if (name && name->isEqualTo("BaldurBacklightNits")) return request(false, int32_t(uintptr_t(p1)), false);
     if (name && name->isEqualTo("BaldurBacklightDisplay")) return request(true, uintptr_t(p1) != 0, p4 != nullptr);
+    if (name && name->isEqualTo("BaldurBacklightStep")) return handleStep(int32_t(intptr_t(p1)));
     if (name && name->isEqualTo("BaldurBacklightAmbient")) {
         return handleAmbient(int32_t(intptr_t(p1)), uint32_t(uintptr_t(p3)));
     }

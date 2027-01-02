@@ -14,7 +14,7 @@
 # Fix:
 #   - On Y700 (receiver): run `sudo ./baldur-airplay-fix.sh receiver`
 #   - On MacBook (sender): run `sudo ./baldur-airplay-fix.sh sender` (then reboot if SIP blocks kickstart)
-set -u
+set -eu
 
 PLIST=/Library/Preferences/com.apple.airplay
 
@@ -72,12 +72,18 @@ case "$cmd" in
         /usr/bin/defaults read "$PLIST" 2>&1 || true
         if [ -n "${2:-}" ]; then
             echo "=== http://${2}:7000/info ==="
-            /usr/bin/curl --noproxy '*' -sS -m 5 -H "User-Agent: AirPlay/980.77.5" "http://${2}:7000/info" |                 /usr/bin/python3 -c "import sys,plistlib; b=sys.stdin.buffer.read(); d=plistlib.loads(b) if b else {}; print({k:d.get(k) for k in ('name','model','osBuildVersion','hasUDPMirroringSupport','receiverHDRCapability','features')})"
+            /usr/bin/curl --noproxy '*' -sS -m 5 -H "User-Agent: AirPlay/980.77.5" "http://${2}:7000/info" | \
+                /usr/bin/python3 -c "import sys,plistlib; b=sys.stdin.buffer.read(); d=plistlib.loads(b) if b else {}; print({k:d.get(k) for k in ('name','model','osBuildVersion','hasUDPMirroringSupport','receiverHDRCapability','features')})"
         fi
         ;;
     uninstall)
         need_root
-        for k in receiverSupports444 AVConfBasedMirroringReceiverAllowAllDevices                  AVConfBasedMirroringSenderAllowAllDevices AVConferenceBasedScreenMirroring senderSupports4k60444; do
+        for k in \
+            receiverSupports444 \
+            AVConfBasedMirroringReceiverAllowAllDevices \
+            AVConfBasedMirroringSenderAllowAllDevices \
+            AVConferenceBasedScreenMirroring \
+            senderSupports4k60444; do
             /usr/bin/defaults delete "$PLIST" "$k" 2>/dev/null || true
         done
         /usr/bin/killall cfprefsd 2>/dev/null || true

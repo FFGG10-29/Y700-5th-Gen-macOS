@@ -11,6 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 MAP = ROOT / "Platforms/Lenovo/baldurPkg/Library/MemoryMapLib/MemoryMapLib.c"
 MEM_JSON = ROOT.parents[1] / "boards/baldur/baldur-memory-16gb.json"
+MEM_JSON_24GB = ROOT.parents[1] / "boards/baldur/baldur-memory-24gb.json"
 
 ENTRY = re.compile(
     r'\{"(?P<name>[^"]+)",\s*'
@@ -42,6 +43,7 @@ def main() -> None:
         "GUNYAH_HYP_REGION": (0x80000000, 0x00E00000),
         "ADSPSLPI_REGION": (0xA1400000, 0x04600000),
         "RAMOOPS_REGION": (0xC2000000, 0x000C0000),
+        "HYPERVISOR_EXT_HEAP2": (0xC3DD0000, 0x00A30000),
         "TRUST_UI_VM_REGION": (0xF3800000, 0x04000000),
         "OEM_VM_REGION": (0xF7C00000, 0x04C00000),
         "Display Reserved": (0xFC800000, 0x02B00000),
@@ -88,7 +90,20 @@ def main() -> None:
             if not any(ga <= a and b <= gb for ga, gb in granted):
                 fail(f'SYS_MEM allocation {entry["name"]} {a:#x}..{b:#x} is NOT inside any granted HLOS RAM span!')
 
-    print(f"PASS: {len(entries)} descriptors, {len(memory)} AddMem ranges, 0 overlaps, all SYS_MEM inside granted HLOS RAM")
+    # Cross-check 24 GB expansion (RAM_High_13G -> 21 GiB @ 0x8C0000000..0xE00000000) against baldur-memory-24gb.json
+    if MEM_JSON_24GB.is_file():
+        mem_info_24 = json.loads(MEM_JSON_24GB.read_text(encoding="utf-8"))
+        granted_24 = mem_info_24["granted"]
+        for entry in memory:
+            if entry["resource"] != "SYS_MEM":
+                continue
+            a = entry["base"]
+            size = 0x540000000 if (a == 0x8C0000000 and entry["size"] == 0x340000000) else entry["size"]
+            b = a + size
+            if not any(ga <= a and b <= gb for ga, gb in granted_24):
+                fail(f'24GB SYS_MEM allocation {entry["name"]} {a:#x}..{b:#x} is NOT inside any 24GB granted HLOS RAM span!')
+
+    print(f"PASS: {len(entries)} descriptors, {len(memory)} AddMem ranges, 0 overlaps, all SYS_MEM inside 16GB & 24GB granted HLOS RAM")
 
 
 if __name__ == "__main__":

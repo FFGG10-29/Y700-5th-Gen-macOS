@@ -28,6 +28,9 @@ constexpr int THREAD_UNINT = 0;
 constexpr IOOptionBits kIODirectionOut = 2;
 constexpr IOOptionBits kIODirectionInOut = 3;
 constexpr IOOptionBits kIOMapAnywhere = 1;
+constexpr IOOptionBits kIOMapPrefault = 0x10000000;
+
+inline IOOptionBits gLastMapOptions = 0;
 
 static void *const kernel_task = nullptr;
 
@@ -100,8 +103,9 @@ public:
   uint64_t getLength() const { return len; }
   IOReturn prepare(IOOptionBits = 0) { return kIOReturnSuccess; }
   IOReturn complete(IOOptionBits = 0) { return kIOReturnSuccess; }
-  IOMemoryMap *createMappingInTask(task_t, uint64_t, IOOptionBits, uint64_t off = 0, uint64_t mapLen = 0)
+  IOMemoryMap *createMappingInTask(task_t, uint64_t, IOOptionBits options, uint64_t off = 0, uint64_t mapLen = 0)
   {
+    gLastMapOptions = options;
     auto *m = new IOMemoryMap();
     m->addr = static_cast<uint8_t *>(addr) + off;
     m->len = mapLen ? mapLen : len - off;

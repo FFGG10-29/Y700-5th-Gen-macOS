@@ -16,7 +16,7 @@ using IOReturn = int32_t; using UInt32 = uint32_t; using IOOptionBits = uint32_t
 using io_user_reference_t = uint64_t; using addr64_t = uint64_t;
 constexpr IOReturn kIOReturnSuccess = 0, kIOReturnBadArgument = -1, kIOReturnNoMemory = -2, kIOReturnUnsupported = -3, kIOReturnNotPermitted = -4, kIOReturnNoResources = -5,
                    kIOReturnNotReady = -6;
-constexpr uint32_t kIODirectionInOut = 3, kIOMemoryKernelUserShared = 0, kIOMemoryPhysicallyContiguous = 0, kIOMapAnywhere = 1, kIOServiceSynchronous = 2, kIOMemoryMapperNone = 0;
+constexpr uint32_t kIODirectionInOut = 3, kIOMemoryKernelUserShared = 0, kIOMapAnywhere = 1, kIOServiceSynchronous = 2;
 constexpr uint32_t page_size = 4096;
 static task_t kernel_task;
 struct IOLock { std::mutex m; };
@@ -29,6 +29,13 @@ static void IOFree(void *p, size_t) { free(p); }
 static void *get_bsdtask_info(task_t t) { return t; }
 static int proc_pid(proc_t p) { return int(reinterpret_cast<uintptr_t>(p)); }
 static void proc_name(int, char *out, int) { *out = 0; }
+#if !defined(__APPLE__) && (!defined(__GLIBC__) || (__GLIBC__ < 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ < 38)))
+static size_t strlcpy(char *dst, const char *src, size_t n) {
+  const size_t len = std::strlen(src);
+  if (n) { const size_t copy = len < n - 1 ? len : n - 1; std::memcpy(dst, src, copy); dst[copy] = 0; }
+  return len;
+}
+#endif
 static bool PE_parse_boot_argn(const char *, void *, size_t) { return false; }
 struct OSDictionary;
 struct OSObject {
@@ -45,10 +52,14 @@ struct IOMemoryMap : OSObject {
   uint64_t at = 0;
   uint64_t getAddress() const { return at; }
 };
+static std::atomic<bool> gRefuseNextMapping{false};
 class IOMemoryDescriptor : public OSObject {
 public:
   std::vector<uint8_t> bytes;
-  IOMemoryMap *createMappingInTask(task_t, uint64_t, IOOptionBits) { auto *m = new IOMemoryMap; m->at = uint64_t(reinterpret_cast<uintptr_t>(bytes.data())); return m; }
+  IOMemoryMap *createMappingInTask(task_t, uint64_t, IOOptionBits) {
+    if (gRefuseNextMapping.exchange(false)) return nullptr;
+    auto *m = new IOMemoryMap; m->at = uint64_t(reinterpret_cast<uintptr_t>(bytes.data())); return m;
+  }
 };
 struct IOBufferMemoryDescriptor : IOMemoryDescriptor {
   static IOBufferMemoryDescriptor *inTaskWithOptions(task_t, IOOptionBits, size_t n, size_t) { auto *b = new IOBufferMemoryDescriptor; b->bytes.resize(n); return b; }
@@ -58,7 +69,7 @@ struct IOBufferMemoryDescriptor : IOMemoryDescriptor {
 };
 struct IOSharedDataQueue : OSObject {
   static IOSharedDataQueue *withCapacity(uint32_t) { return new IOSharedDataQueue; }
-  IOMemoryDescriptor *getMemoryDescriptor() { return new IOMemoryDescriptor; }
+  IOMemoryDescriptor *getMemoryDescriptor() { auto *d = new IOMemoryDescriptor; d->bytes.resize(4096); return d; }
   bool enqueue(void *, uint32_t) { return true; }
   void setNotificationPort(mach_port_t) {}
 };
@@ -112,8 +123,32 @@ int droidvm_vthost_message(void *host, const uint8_t *, uint32_t, const uint32_t
 }
 }
 
+static void testQueueMappingFailure()
+{
+  IOService provider;
+  auto *client = new AppleVideoToolboxParavirtualizationUserClient();
+  assert(client->initWithTask(reinterpret_cast<task_t>(uintptr_t(99)), nullptr, 0, nullptr) && client->start(&provider));
+  uint64_t in[1] = {FirstSendBytes}, out[3] = {};
+  IOExternalMethodArguments a = {in, 1, nullptr, 0, out, 3};
+  gRefuseNextMapping.store(true);
+  assert(client->externalMethod(0, &a, nullptr, nullptr, nullptr) == kIOReturnNoMemory);
+  // Second call must succeed cleanly instead of dereferencing a null queueMap from the failed first call.
+  assert(client->externalMethod(0, &a, nullptr, nullptr, nullptr) == kIOReturnSuccess && out[1] && out[2]);
+  client->clientClose();
+  client->release();
+
+  client = new AppleVideoToolboxParavirtualizationUserClient();
+  assert(client->initWithTask(reinterpret_cast<task_t>(uintptr_t(100)), nullptr, 0, nullptr) && client->start(&provider));
+  gRefuseNextMapping.store(true);
+  assert(client->registerNotificationPort(1, 0, 0) == kIOReturnNoMemory);
+  assert(client->registerNotificationPort(1, 0, 0) == kIOReturnSuccess);
+  client->clientClose();
+  client->release();
+}
+
 int main()
 {
+  testQueueMappingFailure();
   constexpr unsigned kPrograms = 8, kMessages = 40000;
   std::vector<std::thread> programs;
   for (unsigned n = 1; n <= kPrograms; ++n) programs.emplace_back([n] {

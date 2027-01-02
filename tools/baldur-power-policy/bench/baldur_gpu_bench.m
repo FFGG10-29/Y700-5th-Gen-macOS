@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // baldur_gpu_bench.m — Adreno 840v2 Metal compute stress with adjustable duty cycle (light/mid/full)
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>

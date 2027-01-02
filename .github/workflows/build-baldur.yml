@@ -146,7 +146,7 @@ jobs:
             > build/release/SHA256SUMS-xnu.txt
           cat build/release/SHA256SUMS-xnu.txt
 
-      - name: Build baldur-osk, TrustCache, Project APFS, and 1 GiB macos_esp
+      - name: Build video service, baldur-osk, TrustCache, Project APFS, and 1 GiB macos_esp
         if: ${{ inputs.build_target == 'full-esp' }}
         env:
           INPUTS_DIR: ${{ inputs.inputs_dir }}
@@ -166,6 +166,8 @@ jobs:
             fi
           done
 
+          ./xnu-kit/tools/build utilities --output "$OUTPUT_DIR" --inputs "$INPUTS_DIR"
+
           CONTAINER_IMAGE="$(python3 - <<'PY'
           import tomllib
           from pathlib import Path
@@ -176,19 +178,53 @@ jobs:
           INPUTS_ABS="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$INPUTS_DIR")"
           REPO_ABS="$(pwd)"
 
+          SHERPA_NAME="sherpa-onnx-v1.12.23-osx-universal2-static-no-tts"
+          SHERPA_SHA="6585223c9c1c3bfc8a0a43cac4f2ed23da32edd5097bc9b64bde33a3ab54ddc0"
+          mkdir -p "$INPUTS_ABS/sherpa-onnx"
+          if [ ! -d "$INPUTS_ABS/sherpa-onnx/$SHERPA_NAME/lib" ]; then
+            SHERPA_TAR="$INPUTS_ABS/sherpa-onnx/${SHERPA_NAME}.tar.bz2"
+            if [ ! -f "$SHERPA_TAR" ]; then
+              curl -fL --retry 3 --retry-delay 5 \
+                -o "$SHERPA_TAR.part" \
+                "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.12.23/${SHERPA_NAME}.tar.bz2"
+              mv -f "$SHERPA_TAR.part" "$SHERPA_TAR"
+            fi
+            printf '%s  %s\n' "$SHERPA_SHA" "$SHERPA_TAR" | sha256sum -c -
+            tar -xjf "$SHERPA_TAR" -C "$INPUTS_ABS/sherpa-onnx"
+          fi
+
           docker run --rm \
             -v "$REPO_ABS:/repo" \
             -v "$INPUTS_ABS:/inputs:ro" \
             "$CONTAINER_IMAGE" bash -lc '
               set -euo pipefail
+              SDK=/inputs/sherpa-onnx/sherpa-onnx-v1.12.23-osx-universal2-static-no-tts
               clang -target arm64-apple-macos15.0 -isysroot /inputs/MacOSX26.1.sdk -fuse-ld=lld \
                 -O2 -Wall -Wextra -fobjc-arc \
-                -framework Cocoa -framework CoreGraphics -framework CoreServices \
+                -I"$SDK/include" -I/repo/tools/baldur-osk -I/repo/tools/baldur-osk/touchkeys \
+                /repo/tools/baldur-osk/baldur-osk.m \
+                /repo/tools/baldur-osk/touchkeys/BaldurKeys.m \
+                /repo/tools/baldur-osk/touchkeys/BaldurPinyin.m \
+                "$SDK"/lib/*.a -lc++ \
+                -framework Cocoa -framework Carbon -framework CoreGraphics -framework CoreServices \
                 -framework ApplicationServices -framework IOKit -framework QuartzCore \
+                -framework Accelerate -framework AVFoundation -framework CoreML -framework CoreMedia \
+                -framework AudioToolbox -framework CoreText \
+                -Wl,-sectcreate,__TEXT,__info_plist,/repo/tools/baldur-osk/Info.plist \
+                -Wl,-dead_strip \
+                -o /repo/build/baldur-fw/userland/baldur-osk
+              clang -target arm64-apple-macos15.0 -isysroot /inputs/MacOSX26.1.sdk -fuse-ld=lld \
+                -O2 -Wall -Wextra -Werror \
+                -I/repo/tools/baldur-pen \
+                /repo/tools/baldur-pen/baldur-pen-bridge.c \
+                -framework ApplicationServices -framework IOKit -framework CoreFoundation \
                 -Wl,-adhoc_codesign \
-                -o /repo/build/baldur-fw/userland/baldur-osk \
-                /repo/tools/baldur-osk/baldur-osk.m
+                -o /repo/build/baldur-fw/userland/baldur-pen-bridge
             '
+          "$OUTPUT_DIR/graphics-tools/rcodesign" sign --config-file /dev/null \
+            --binary-identifier org.baldur.osk \
+            --info-plist-file tools/baldur-osk/Info.plist \
+            build/baldur-fw/userland/baldur-osk
 
           python3 - "$OUTPUT_DIR" <<'PY'
           import pathlib, sys
@@ -199,12 +235,15 @@ jobs:
           out_dir = root / sys.argv[1]
           machos = [
               root / "build/baldur-fw/metal-addon/GPUBundles/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal",
+              out_dir / "utilities/install/System/Library/Video/Plug-Ins/BaldurVideoService.bundle/Contents/MacOS/BaldurVideoService",
+              out_dir / "utilities/install/usr/local/bin/baldur-pen",
               out_dir / "wifi/install/usr/local/libexec/wcn7860-firmware",
               out_dir / "wifi/install/usr/local/libexec/sm8750-wifi-controls",
               out_dir / "wifi/install/usr/local/libexec/sm8750-wifi-supplicant",
               out_dir / "wifi/install/usr/local/libexec/sm8750-wifi-join",
               root / "build/baldur-fw/userland/sm8750-rotated",
               root / "build/baldur-fw/userland/baldur-osk",
+              root / "build/baldur-fw/userland/baldur-pen-bridge",
           ]
           missing = [str(p) for p in machos if not p.is_file()]
           if missing:
@@ -216,16 +255,18 @@ jobs:
           print(f"TrustCache updated: {len(hashes)} Mach-Os ({len(out)} bytes)")
           PY
 
-          PATH="$(pwd)/build/host-bin:$PATH" python3 tools/build-baldur-project.py
+          PATH="$(pwd)/build/host-bin:$PATH" python3 tools/build-baldur-project.py --xnu-output "$OUTPUT_DIR"
+          python3 tools/pack-baldur-esp.py --ram-gb 24 --output build/esp/baldur-macos-esp-24gb.img
           python3 tools/pack-baldur-esp.py --ram-gb 16 --output build/esp/baldur-macos-esp-16gb.img
           python3 tools/pack-baldur-esp.py --ram-gb 12 --output build/esp/baldur-macos-esp-12gb.img
           mkdir -p build/release
+          gzip -c -1 build/esp/baldur-macos-esp-24gb.img > build/release/baldur-macos-esp-24gb.img.gz
           gzip -c -1 build/esp/baldur-macos-esp-16gb.img > build/release/baldur-macos-esp-16gb.img.gz
           gzip -c -1 build/esp/baldur-macos-esp-12gb.img > build/release/baldur-macos-esp-12gb.img.gz
           cp -f build/release/baldur-macos-esp-16gb.img.gz build/release/baldur-macos-esp.img.gz
-          (cd build/release && sha256sum baldur-macos-esp-16gb.img.gz baldur-macos-esp-12gb.img.gz > SHA256SUMS.txt)
+          (cd build/release && sha256sum baldur-macos-esp-24gb.img.gz baldur-macos-esp-16gb.img.gz baldur-macos-esp-12gb.img.gz > SHA256SUMS.txt)
           cat build/release/SHA256SUMS.txt
-          echo "Local dual-RAM ESP images ready on runner under $(pwd)/build/release/"
+          echo "Local tri-RAM (12/16/24GB) ESP images ready on runner under $(pwd)/build/release/"
 
       - name: Upload checksum summary only (no proprietary binaries)
         if: ${{ inputs.build_target != 'kdk-and-preflight' }}

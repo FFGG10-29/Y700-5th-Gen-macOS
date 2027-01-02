@@ -53,6 +53,15 @@ diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
 index 528d2d7..b03d2f6 100644
 --- a/osfmk/arm64/sm8750_pm.c
 +++ b/osfmk/arm64/sm8750_pm.c
+@@ -321,7 +321,7 @@ sm8750_rpmh_ensure_init(void)
+ 	sm8750_gcc_disp_ahb = (volatile uint8_t *)ml_io_map(SM8750_GCC_DISP_AHB_PA, SM8750_GCC_DISP_AHB_SIZE);
+ 	sm8750_dispcc_gate = (volatile uint8_t *)ml_io_map(SM8750_DISPCC_GATE_PA, SM8750_DISPCC_GATE_SIZE);
+ 	sm8750_disp_rsc = (volatile uint8_t *)ml_io_map(SM8750_DISP_RSC_PA, SM8750_DISP_RSC_SIZE);
+-	sm8750_soccp_dstate_reg = (volatile uint32_t *)ml_io_map(SM8750_SOCCP_DSTATE_PA, 0x1000);
++	sm8750_soccp_dstate_reg = NULL; /* Baldur SM8850: do not touch SM8750 TCSR 0x01FDA000 */
+ 	/* Linux drivers/soc/qcom/cmd-db.c: MEMREMAP_WC on aop-cmd-db@81c60000; map RO unmappable once, then release. */
+ 	const void *cmddb = (const void *)io_map(SM8750_CMD_DB_PA, SM8750_CMD_DB_SIZE, VM_WIMG_WCOMB, VM_PROT_READ, true);
+ 	if (cmddb != NULL) {
 @@ -3135,11 +3135,11 @@ sm8750_sleep_format(char *buf, size_t len)
  static void
  sm8750_sleep_init(void)

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * BaldurBootGui.efi — Freestanding AArch64 UEFI Graphical Dual-Boot Picker
  * Target: Lenovo Legion Tab Y700 5th Gen (TB-323FU / baldur)
@@ -780,11 +781,31 @@ static void try_direct_boot_macos(EFI_HANDLE img, EFI_SYSTEM_TABLE *st) {
         build_esp_path16(initrd_a, initrd_w, 256);
         EFI_FILE_PROTOCOL *rf = NULL;
         if (root->Open && !EFI_ERROR(root->Open(root, &rf, initrd_w, EFI_FILE_MODE_READ, 0)) && rf) {
-            UINTN cap = 65536;
-            if (!EFI_ERROR(bs->AllocatePool(2U, cap, &ramdisk_buf)) && ramdisk_buf) {
-                UINTN rsz = cap;
-                if (rf->Read && !EFI_ERROR(rf->Read(rf, &rsz, ramdisk_buf)) && rsz > 0) {
-                    ramdisk_sz = rsz;
+            UINTN cap = 0;
+            uint64_t file_sz = 0;
+            if (rf->SetPosition && rf->GetPosition &&
+                !EFI_ERROR(rf->SetPosition(rf, ~0ULL)) &&
+                !EFI_ERROR(rf->GetPosition(rf, &file_sz)) &&
+                !EFI_ERROR(rf->SetPosition(rf, 0)) &&
+                file_sz > 0 && file_sz <= (64ULL * 1024ULL * 1024ULL)) {
+                cap = (UINTN)file_sz;
+            } else if (!rf->SetPosition || !rf->GetPosition) {
+                cap = 65536;
+            }
+            if (cap > 0 && !EFI_ERROR(bs->AllocatePool(2U, cap, &ramdisk_buf)) && ramdisk_buf) {
+                UINTN got = 0;
+                int ok = 1;
+                while (got < cap) {
+                    UINTN chunk = cap - got;
+                    if (!rf->Read || EFI_ERROR(rf->Read(rf, &chunk, (uint8_t *)ramdisk_buf + got))) {
+                        ok = 0;
+                        break;
+                    }
+                    if (chunk == 0) break;
+                    got += chunk;
+                }
+                if (ok && got > 0 && (file_sz == 0 || got == cap)) {
+                    ramdisk_sz = got;
                 } else {
                     if (bs->FreePool) bs->FreePool(ramdisk_buf);
                     ramdisk_buf = NULL;
@@ -912,6 +933,7 @@ static int is_va_mapped_el1(uint64_t addr) {
 #define SPMI_OWNER      0x0C42A000ULL
 #define SPMI_OBSERVER   0x0C4C0000ULL
 #define SPMI_CHANNELS   0x0C900000ULL
+#define SPMI_BUS0_MAX_APIDS 2048U
 #define SPMI_MAX_APIDS  8192U
 #define SDAM2_PPID      0x071U
 #define SDAM2_PREF      0xB8U
@@ -946,20 +968,25 @@ static int spmi_read_pair(uint64_t base, unsigned reg, EFI_BOOT_SERVICES *bs, ui
 static int sdam_channels(EFI_BOOT_SERVICES *bs, uint64_t *observer, uint64_t *channel) {
     if (!is_va_mapped_el1(SPMI_CORE) || (mmio_rd32(SPMI_CORE) >> 28) != 8) return 0;
     uint32_t count = mmio_rd32(SPMI_CORE + 4) & 0x1FFFU;
-    if (!count || count > SPMI_MAX_APIDS) return 0;
+    uint32_t bus1 = mmio_rd32(SPMI_CORE + 8) & 0x1FFFU;
+    if (!count || count > SPMI_BUS0_MAX_APIDS || count + bus1 > SPMI_MAX_APIDS) return 0;
     for (uint32_t i = 0; i < count; i++) {
         uint64_t map = SPMI_MAP + 4ULL * i;
         if ((map & 0xFFFU) == 0 && !is_va_mapped_el1(map)) return 0;
-        if ((mmio_rd32(map) & 0xFFFU) != SDAM2_PPID) continue;
+        if ((mmio_rd32(map) & 0x1FFFU) != SDAM2_PPID) continue;
         uint64_t owner = SPMI_OWNER + 4ULL * i;
         if (!is_va_mapped_el1(owner) || (mmio_rd32(owner) & 7U) != 0) continue;
-        *observer = SPMI_OBSERVER + 0x20ULL * i;
-        *channel = SPMI_CHANNELS + 0x200ULL * i;
-        if (!is_va_mapped_el1(*observer) || !is_va_mapped_el1(*channel)) return 0;
+        uint64_t obs = SPMI_OBSERVER + 0x20ULL * i;
+        uint64_t chn = SPMI_CHANNELS + 0x200ULL * i;
+        if (!is_va_mapped_el1(obs) || !is_va_mapped_el1(chn)) continue;
         uint16_t kind, checked, header;
-        return spmi_read_pair(*observer, 0x04, bs, &kind) && (kind & 0xFFU) && kind != 0xFFFFU &&
-               spmi_read_pair(*channel, 0x04, bs, &checked) && checked == kind &&
-               spmi_read_pair(*observer, 0x44, bs, &header) && (header & 0xFFU) == 4;
+        if (spmi_read_pair(obs, 0x04, bs, &kind) && (kind & 0xFFU) && kind != 0xFFFFU &&
+            spmi_read_pair(chn, 0x04, bs, &checked) && checked == kind &&
+            spmi_read_pair(obs, 0x44, bs, &header) && (header & 0xFFU) == 4) {
+            *observer = obs;
+            *channel = chn;
+            return 1;
+        }
     }
     return 0;
 }

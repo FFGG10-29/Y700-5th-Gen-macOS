@@ -11,6 +11,7 @@
 //   sm8750-dpu-cadence=S   a "cadence N:" line every S s of flips: latched-flip intervals, the clean, the latch wait (default 0: off)
 //   sm8750-dpu-watch=S     the fault/underrun check while a surface is on the panel (default 10, 0 off; nothing wakes while the boot
 //                         framebuffer is)
+//   sm8750-dpu-fault-recover=1  clear transient display SMMU faults within budget (DpuFaultRun.h; default 0: revert on first fault)
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
@@ -780,7 +781,8 @@ int cleanSkipSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
 }
 
 void publishWatchProperties(uint64_t timeouts, uint64_t late, uint64_t underruns, uint64_t refusedStores,
-                            bool curReady, uint64_t curFlips, uint64_t curOnly, uint64_t curMaps)
+                            bool curReady, uint64_t curFlips, uint64_t curOnly, uint64_t curMaps,
+                            uint64_t faults, uint64_t faultsRecovered)
 {
   if (!gOwner) return;
   gOwner->setProperty("sm8750-dpu-latch-timeouts", timeouts, 64);
@@ -791,6 +793,8 @@ void publishWatchProperties(uint64_t timeouts, uint64_t late, uint64_t underruns
   gOwner->setProperty("sm8750-dpu-cursor-flips", curFlips, 64);
   gOwner->setProperty("sm8750-dpu-cursor-only-flips", curOnly, 64);
   gOwner->setProperty("sm8750-dpu-cursor-maps", curMaps, 64);
+  gOwner->setProperty("sm8750-dpu-faults", faults, 64);
+  gOwner->setProperty("sm8750-dpu-faults-recovered", faultsRecovered, 64);
 }
 
 int misrSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -830,10 +834,11 @@ int misrSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   const uint32_t ms = uint32_t((nowUs() - t0) / 1000);
   const uint64_t timeouts = gFlipper.st.latchTimeouts, late = gFlipper.st.lateLatches, underruns = gFlipper.st.underruns;
   const uint64_t curFlips = gFlipper.st.cursorFlips, curOnly = gFlipper.st.cursorOnlyFlips, curMaps = gFlipper.st.cursorMaps;
+  const uint64_t faults = gFlipper.st.faults, faultsRecovered = gFlipper.st.faultsRecovered;
   const uint64_t refusedStores = gHw.refusedStores;
   const bool curReady = gFlipper.cursorReady;
   IOLockUnlock(lock);
-  publishWatchProperties(timeouts, late, underruns, refusedStores, curReady, curFlips, curOnly, curMaps);
+  publishWatchProperties(timeouts, late, underruns, refusedStores, curReady, curFlips, curOnly, curMaps, faults, faultsRecovered);
   char out[192];
   snprintf(out, sizeof out,
            "ok=%u lm0=%08x lm1=%08x lm2=%08x lm3=%08x ctrl=%08x,%08x,%08x,%08x ms=%u",
@@ -883,9 +888,10 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   if (cfg.watchS > 3600) cfg.watchS = 3600;
   cfg.cadenceS = bootArg("sm8750-dpu-cadence", 0);
   if (cfg.cadenceS > 3600) cfg.cadenceS = 3600;
+  cfg.faultRecover = bootArg("sm8750-dpu-fault-recover", 0) != 0;
   stage(6, "B1b: zero-copy flips (docs/drivers/dpu.md section 8)");
-  note("B1b: sm8750-dpu-flip=%u irq=%u flush=%#x underrun-stops-ladder=%u latch=%u ms watch=%u s smmu=%u cadence=%u s", cfg.level,
-       cfg.irq, cfg.flush, cfg.underrun, cfg.latchMs, cfg.watchS, smmuLevel, cfg.cadenceS);
+  note("B1b: sm8750-dpu-flip=%u irq=%u flush=%#x underrun-stops-ladder=%u latch=%u ms watch=%u s smmu=%u cadence=%u s fault-recover=%u",
+       cfg.level, cfg.irq, cfg.flush, cfg.underrun, cfg.latchMs, cfg.watchS, smmuLevel, cfg.cadenceS, cfg.faultRecover ? 1u : 0u);
   IOMemoryMap *mdss = mapIo(kMdss, kMdp + kMdpBytes - kMdss);
   if (!mdss) {
     stage(-6, "B1b: the MDSS/DPU block does not map");
@@ -951,10 +957,11 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
     if (failed) __atomic_store_n(&gServing, false, __ATOMIC_RELEASE);
     const uint64_t timeouts = gFlipper.st.latchTimeouts, late = gFlipper.st.lateLatches, underruns = gFlipper.st.underruns;
     const uint64_t curFlips = gFlipper.st.cursorFlips, curOnly = gFlipper.st.cursorOnlyFlips, curMaps = gFlipper.st.cursorMaps;
+    const uint64_t faults = gFlipper.st.faults, faultsRecovered = gFlipper.st.faultsRecovered;
     const uint64_t refusedStores = gHw.refusedStores;
     const bool curReady = gFlipper.cursorReady;
     IOLockUnlock(lock);
-    publishWatchProperties(timeouts, late, underruns, refusedStores, curReady, curFlips, curOnly, curMaps);
+    publishWatchProperties(timeouts, late, underruns, refusedStores, curReady, curFlips, curOnly, curMaps, faults, faultsRecovered);
     if (failed) {
       IOLockLock(lock);
       gFlipper.summary(true);

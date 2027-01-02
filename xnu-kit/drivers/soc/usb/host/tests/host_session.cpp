@@ -228,6 +228,96 @@ void testNoUcsi()
   }
 }
 
+void testSettledObservation()
+{
+  using baldurpower::UsbcWakeKey;
+  using baldurpower::UsbcWakeTracker;
+
+  Power p;
+  p.link(true);
+  p.c.cap_connectors = 2;
+  p.c.other_connector = 2;
+  p.status(kUfp);
+  // Seed port 2 with an empty committed status.
+  p.c.stage = Sm8750ContractOtherStatus;
+  p.frame(SM8750_CONTRACT_READ, (1u << 31) | (9u << 8), 0, true);
+  p.frame(SM8750_CONTRACT_READ, 1u << 29, 0, true);
+
+  auto makeKey = [](const Sm8750UsbcObservation &o) {
+    UsbcWakeKey k{};
+    k.ready = o.ready != 0;
+    k.valid = o.valid != 0;
+    k.pd = 1;
+    k.generation = o.generation;
+    k.ucsiVersion = o.ucsi_version;
+    k.connector = o.connector;
+    k.statusBytes = o.status_bytes;
+    for (unsigned i = 0; i < 16; ++i) k.status[i] = o.status[i];
+    return k;
+  };
+
+  UsbcWakeTracker t1, t2;
+  Sm8750UsbcObservation s1 = sm8750_usbc_observe_settled(&p.c, 1, 1, p.now);
+  Sm8750UsbcObservation s2 = sm8750_usbc_observe_other_settled(&p.c, 1, 1, p.now);
+  check(s1.valid && s2.valid, "settled observation starts valid on both ports");
+  check(t1.observe(makeKey(s1)) && t2.observe(makeKey(s2)), "initial settled observations wake once");
+
+  // Routine 5 s poll in flight: notify_pending arrives across Status/Ack/OtherStatus/Ack.
+  // Raw observe() drops valid for PD current safety, while settled view stays valid and wake tracker stays silent.
+  p.now += 5000;
+  const uint8_t stages[] = {uint8_t(Sm8750ContractStatus), uint8_t(Sm8750ContractAck),
+                            uint8_t(Sm8750ContractOtherStatus), uint8_t(Sm8750ContractNotifyRead)};
+  for (uint8_t st : stages) {
+    p.c.stage = st;
+    p.c.notify_pending = 1;
+    check(!sm8750_usbc_observe(&p.c, 1, 1, p.now).valid, "raw observe still invalidates on notify_pending");
+    s1 = sm8750_usbc_observe_settled(&p.c, 1, 1, p.now);
+    s2 = sm8750_usbc_observe_other_settled(&p.c, 1, 1, p.now);
+    check(s1.valid && s2.valid, "settled observation stays valid during routine in-flight notify");
+    check(!t1.observe(makeKey(s1)) && !t2.observe(makeKey(s2)), "no spurious wake during routine poll notify");
+  }
+  p.c.notify_pending = 0;
+  p.c.stage = Sm8750ContractIdle;
+
+  // Real connector 1 change event invalidates port 1 immediately without disturbing port 2.
+  p.c.stage = Sm8750ContractStatus;
+  p.c.notify_pending = 1;
+  p.c.connector_event = 1;
+  s1 = sm8750_usbc_observe_settled(&p.c, 1, 1, p.now);
+  s2 = sm8750_usbc_observe_other_settled(&p.c, 1, 1, p.now);
+  check(!s1.valid && s2.valid, "port1 connector_event invalidates port1 only");
+  check(t1.observe(makeKey(s1)) && !t2.observe(makeKey(s2)), "port1 connector_event wakes port1 only");
+  p.c.connector_event = 0;
+  p.c.notify_pending = 0;
+  t1.observe(makeKey(sm8750_usbc_observe_settled(&p.c, 1, 1, p.now)));
+
+  // Real connector 2 change event invalidates port 2 immediately without disturbing port 1.
+  p.c.stage = Sm8750ContractOtherStatus;
+  p.c.notify_pending = 1;
+  p.c.other_event = 1;
+  s1 = sm8750_usbc_observe_settled(&p.c, 1, 1, p.now);
+  s2 = sm8750_usbc_observe_other_settled(&p.c, 1, 1, p.now);
+  check(s1.valid && !s2.valid, "port2 other_event invalidates port2 only");
+  check(!t1.observe(makeKey(s1)) && t2.observe(makeKey(s2)), "port2 other_event wakes port2 only");
+  p.c.other_event = 0;
+  p.c.notify_pending = 0;
+  t2.observe(makeKey(sm8750_usbc_observe_other_settled(&p.c, 1, 1, p.now)));
+
+  // Expiry invalidates even while notify_pending is set.
+  p.c.stage = Sm8750ContractStatus;
+  p.c.notify_pending = 1;
+  const uint64_t expired = p.c.updated_ms + SM8750_CONTRACT_FRESH_MS + 1;
+  check(!sm8750_usbc_observe_settled(&p.c, 1, 1, expired).valid, "expired snapshot invalidates even during notify_pending");
+  check(!sm8750_usbc_observe_other_settled(&p.c, 1, 1, expired).valid, "expired sibling invalidates even during notify_pending");
+
+  // Link down and quarantine invalidate immediately.
+  check(!sm8750_usbc_observe_settled(&p.c, 1, 0, p.now).valid, "link down invalidates port1");
+  check(!sm8750_usbc_observe_other_settled(&p.c, 1, 0, p.now).valid, "link down invalidates port2");
+  sm8750_contract_timeout(&p.c, p.now);
+  check(!sm8750_usbc_observe_settled(&p.c, 1, 1, p.now).valid, "timeout/quarantine invalidates port1");
+  check(!sm8750_usbc_observe_other_settled(&p.c, 1, 1, p.now).valid, "timeout/quarantine invalidates port2");
+}
+
 }  // namespace
 
 int main()
@@ -236,6 +326,7 @@ int main()
   testDetach();
   testRole();
   testNoUcsi();
+  testSettledObservation();
   if (gFailures) return 1;
   std::printf("usb-host-session: ok\n");
   return 0;

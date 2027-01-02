@@ -2,16 +2,69 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // Copyright (c) 2026 Leo Zhang.
 #include "Sm8750VideoVTContract.h"
+#include "EncHostFixture.h"
 #include "HEVCFixture.h"
 #include "../VideoZeroCopy.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <tuple>
 #include <vector>
 using namespace sm8750video;
 static int failures;
 #define CHECK(x) do { if(!(x)){std::printf("FAIL line %d: %s\n",__LINE__,#x); ++failures;} } while(0)
+
+namespace {
+uint64_t fakeClockUs;
+void fakeUptime(uint64_t *ticks) { *ticks = fakeClockUs * 1000; }
+bool copyToDescriptor(const native::Frame &, const vtcontract::Surface &, IOMemoryDescriptor *, uint64_t);
+}
+
+namespace baldur_log {
+void logf(const char *, const char *, ...) {}
+}
+
+namespace sm8750video {
+namespace vtenc {
+struct HostCallbacks {
+  void *transport;
+  bool (*send)(void *, const uint8_t *, uint32_t);
+  task_t task;
+  int pid;
+};
+bool isEncoderMessage(uint32_t) { return false; }
+}
+namespace vtsurface {
+constexpr uint32_t kLockWrite = 0;
+struct Caller {
+  IOMemoryDescriptor *memory = nullptr;
+  uint64_t offset = 0;
+  vtcontract::Surface layout;
+  bool locked = false;
+};
+bool resolve(task_t, uint32_t, Caller &);
+bool lock(Caller &, uint32_t);
+void unlock(Caller &);
+void release(Caller &);
+void releaseSurfaceRoot() {}
+}
+}
+
+extern "C" {
+unsigned sm8750_video_vtenc_inventory(vtwire::Plist *, int *, unsigned) { return 0; }
+int sm8750_video_vtenc_message(void **, const vtenc::HostCallbacks *, const uint8_t *, uint32_t,
+                              const uint32_t *, unsigned) { return -1; }
+void sm8750_video_vtenc_destroy(void **) {}
+}
+
+// Compile the production worker and message entry point with host platform calls.
+#define SM8750_VIDEO_VT_HOST_TEST
+#define clock_get_uptime fakeUptime
+#include "../vt/Sm8750VideoVTHost.cpp"
+#undef clock_get_uptime
+#undef SM8750_VIDEO_VT_HOST_TEST
+
 // Our synthesized headers isolate each admission boundary; actual Apple wire
 // serialization and every compressed packet are also checked by video-v6 --self-test.
 struct BitWriter {
@@ -53,9 +106,10 @@ static void appendNal(std::vector<uint8_t> &out,const std::vector<uint8_t> &nal)
 static void appendAtom(std::vector<uint8_t> &out,uint32_t kind,const void *p,uint32_t n) {
   const auto at=out.size();out.resize(at+8+n);vtwire::put32(out.data()+at,8+n);vtwire::put32(out.data()+at+4,kind);if(n)memcpy(out.data()+at+8,p,n);
 }
-static std::vector<uint8_t> frameRequest(const std::vector<uint8_t> &sample,uint32_t flags=1,unsigned count=1,unsigned sizeDelta=0,unsigned timingBytes=72,const std::vector<uint8_t> *format=nullptr) {
+static std::vector<uint8_t> frameRequest(const std::vector<uint8_t> &sample,uint32_t flags=1,unsigned count=1,unsigned sizeDelta=0,unsigned timingBytes=72,const std::vector<uint8_t> *format=nullptr,
+                                         const vtwire::Header &header={vtwire::cc("dfrm"),vtwire::FlagRequest,{},23},int64_t token=124) {
   using namespace vtwire;
-  uint8_t uuid[16]={},head[256]={};Writer w(head,sizeof head);w.header(cc("dfrm"),FlagRequest,uuid,23);w.s64(cc(",frm"),124);w.u32(cc(",dfl"),flags);
+  uint8_t head[256]={};Writer w(head,sizeof head);w.header(header.type,header.flags,header.uuid,header.request);w.s64(cc(",frm"),token);w.u32(cc(",dfl"),flags);
   std::vector<uint8_t> body;uint32_t bytes=uint32_t(sample.size())+sizeDelta;uint8_t timing[80]={};
   uint32_t scale=90000,valid=1;memcpy(timing+24+8,&scale,4);memcpy(timing+24+12,&valid,4);
   appendAtom(body,cc("nsmp"),&count,4);appendAtom(body,cc("ssiz"),&bytes,4);appendAtom(body,cc("stia"),timing,timingBytes);if(format)appendAtom(body,cc("fdsc"),format->data(),uint32_t(format->size()));appendAtom(body,cc("sdat"),sample.data(),uint32_t(sample.size()));
@@ -546,7 +600,1023 @@ static void chromiumAndSafariSampleTests() {
     CHECK(!vtcontract::inputRequest(req.data(), uint32_t(req.size()), r, &avcCfg) && !strcmp(r.decision, "protected-sample"));
   }
 }
+
+namespace {
+using namespace vtcontract;
+using vtwire::cc;
+constexpr uint32_t kSurfaceA = 101, kSurfaceB = 102;
+
+// Drive the worker decisions with fake time, transport and native RAW slots.
+struct DbufTrace {
+  WorkerInput inputs[stream::Credits];
+  struct Raw {
+    bool queued = false, loaned = false, active = false, direct = false;
+    uint32_t surfaceID = 0;
+  } raw[4];
+  stream::Ledger frames;
+  stream::Guest guest;
+  DbufWorker worker;
+  uint8_t session[16] = {1};
+  uint64_t nowUs = 0, nextId = 100;
+  unsigned rawQueued = 0, rawReleased = 0, surfacesAcquired = 0, surfacesReleased = 0;
+  std::vector<uint64_t> completed;
+
+  stream::Record &accept(uint64_t token, uint32_t flags = 1, bool published = true) {
+    auto *f = frames.accept(token, flags, published);
+    CHECK(f);
+    if (!f) return frames.frames[0];
+    const auto slot = unsigned(f - frames.frames);
+    f->completion.begin(flags, token + 200, nowUs / 1000);
+    worker.reset(slot);
+    inputs[slot] = {};
+    return *f;
+  }
+
+  vtwire::Header begin(const DbufChoice &owner, DbufAction action, uint64_t token) {
+    CHECK(owner.action == action && owner.token == token);
+    const auto id = owner.request;
+    CHECK(id + 1 == nextId && guest.begin(id, cc("Dbuf"), nowUs / 1000));
+    vtwire::Header reply{cc("Dbuf"), vtwire::FlagGuestReply, {}, id};
+    memcpy(reply.uuid, session, sizeof session);
+    return reply;
+  }
+
+  bool receive(const vtwire::Header &reply) {
+    return guestReplyMatches(guest, session, reply, nowUs / 1000) &&
+           guest.reply(reply.request, reply.type);
+  }
+
+  DbufReply consume(const vtwire::Header &reply, const uint32_t *surfaceID = nullptr) {
+    CHECK(receive(reply));
+    CHECK(!receive(reply));
+    const auto result = worker.consume(frames, guest, surfaceID, raw);
+    CHECK(worker.consume(frames, guest, surfaceID, raw) == DbufReply::Invalid);
+    guest.clear();
+    return result;
+  }
+
+  void requeue(unsigned index, const uint32_t *surfaceID = nullptr, bool direct = true) {
+    CHECK(!raw[index].queued);
+    raw[index] = {true, false, surfaceID != nullptr, surfaceID && direct, surfaceID ? *surfaceID : 0u};
+    ++rawQueued;
+    if (surfaceID) ++surfacesAcquired;
+  }
+
+  DbufChoice observe(uint64_t token, unsigned index, bool noOutput = false) {
+    native::Frame frame;
+    frame.token = token;
+    frame.index = index;
+    frame.noOutput = noOutput;
+    if (index != ~0u && raw[index].direct) frame.zeroCopySlot = int(index);
+    return worker.output(frames, frame, index != ~0u && raw[index].active, nextId);
+  }
+
+  DbufChoice output(uint64_t token, unsigned index, bool noOutput = false) {
+    if (index != ~0u) {
+      CHECK(raw[index].queued && !raw[index].loaned);
+      raw[index].loaned = true;
+    }
+    return observe(token, index, noOutput);
+  }
+
+  void release(unsigned index) {
+    CHECK(raw[index].queued);
+    if (raw[index].active) ++surfacesReleased;
+    raw[index] = {};
+    ++rawReleased;
+  }
+
+  void submit(uint64_t token, bool layoutReady = true) {
+    const auto decode = worker.nextDecode(frames, inputs, layoutReady, false, false);
+    CHECK(decode.action == DecodeAction::Submit && frames.frames[decode.slot].token == token);
+    const int input = frames.freeInput();
+    CHECK(input >= 0 && frames.submit(token, unsigned(input)));
+    uint64_t inputToken = ~token;
+    CHECK(input >= 0 && frames.ebd(unsigned(input), &inputToken) && inputToken == token);
+  }
+
+  void finish(uint64_t token, bool image, int error = 0) {
+    auto *f = frames.find(token);
+    CHECK(f && f->phase == stream::Phase::Delivering);
+    if (!f) return;
+    CHECK(completionInfo(f->flags, image, error) == (image && !error ? 1u : 3u));
+    CHECK(f->completion.claimEmit());
+    const uint64_t id = nextId++;
+    CHECK(guest.begin(id, cc("Demt"), nowUs / 1000));
+    f->completion.sent(true);
+    f->phase = stream::Phase::Emitted;
+    CHECK(!guest.reply(id - 1, cc("Dbuf")) && !guest.reply(id, cc("Dbuf")));
+    CHECK(guest.reply(id, cc("Demt")) && !guest.reply(id, cc("Demt")));
+    CHECK(!f->completion.claimEmit() && f->completion.ack() && !f->completion.ack());
+    CHECK(frames.retire(token) && !frames.retire(token));
+    guest.clear();
+    completed.push_back(token);
+  }
+
+  void cancel() {
+    guest.cancel();
+    worker.cancel();
+    frames.cancel();
+    for (unsigned index = 0; index < sizeof raw / sizeof raw[0]; ++index)
+      if (raw[index].queued) release(index);
+  }
+
+  void balanced() const {
+    CHECK(!frames.pending && frames.accepted == frames.retired + frames.cancelled && frames.inputsEmpty());
+    CHECK(rawQueued == rawReleased && surfacesAcquired == surfacesReleased);
+  }
+};
+
+void prefetch(DbufTrace &t, uint64_t token, unsigned raw, const uint32_t *surfaceID = nullptr, bool direct = true) {
+  const auto owner = t.worker.prefetch(t.frames, t.inputs, t.nextId);
+  const auto reply = t.begin(owner, DbufAction::Prefetch, token);
+  const auto result = t.consume(reply, surfaceID);
+  CHECK(result == (surfaceID ? DbufReply::PrefetchSurface : DbufReply::PrefetchRefused));
+  t.requeue(raw, result == DbufReply::PrefetchSurface ? surfaceID : nullptr, direct);
+}
+
+void copyOutput(DbufTrace &t, uint64_t token, unsigned raw, const uint32_t *surfaceID = nullptr) {
+  const auto choice = t.output(token, raw);
+  CHECK(choice.action == DbufAction::Copy);
+  const auto reply = t.begin(choice, DbufAction::Copy, token);
+  CHECK(t.observe(token, raw).action == DbufAction::None);
+  const auto result = t.consume(reply, surfaceID);
+  CHECK(result == (surfaceID ? DbufReply::CopySurface : DbufReply::CopyRefused));
+  CHECK(t.observe(token, raw).action == DbufAction::None);
+  if (result == DbufReply::CopySurface) {
+    CHECK(!t.raw[raw].active && t.raw[raw].loaned && surfaceID);
+    t.raw[raw].active = true;
+    t.raw[raw].surfaceID = surfaceID ? *surfaceID : 0u;
+    ++t.surfacesAcquired;
+  }
+  t.release(raw);
+  t.finish(token, result == DbufReply::CopySurface, result == DbufReply::CopyRefused ? -12911 : 0);
+}
+
+void dbufWorkerTests() {
+  // Both Dbuf requests can be refused even with no other outstanding frame.
+  // A native busy turn after refusal leaves the next decode choice intact.
+  {
+    DbufTrace t;
+    const auto &frame = t.accept(0);
+    CHECK(t.worker.nextDecode(t.frames, t.inputs, true, false, false).action == DecodeAction::Wait);
+    const auto owner = t.worker.prefetch(t.frames, t.inputs, t.nextId);
+    CHECK(owner.slot == unsigned(&frame - t.frames.frames) && owner.serial == frame.serial);
+    const auto reply = t.begin(owner, DbufAction::Prefetch, 0);
+    CHECK(t.worker.prefetchPending());
+    CHECK(t.worker.nextDecode(t.frames, t.inputs, true, false, false).action == DecodeAction::Wait);
+    CHECK(t.worker.prefetch(t.frames, t.inputs, t.nextId).action == DbufAction::None);
+    CHECK(t.receive(reply));
+    auto stale = t.frames;
+    ++stale.frames[owner.slot].serial;
+    CHECK(t.worker.consume(stale, t.guest, nullptr, t.raw) == DbufReply::Invalid);
+    stale = t.frames;
+    ++stale.frames[owner.slot].token;
+    CHECK(t.worker.consume(stale, t.guest, nullptr, t.raw) == DbufReply::Invalid);
+    CHECK(t.worker.consume(t.frames, t.guest, nullptr, t.raw) == DbufReply::PrefetchRefused);
+    t.guest.clear();
+    t.requeue(0);
+    CHECK(t.worker.nextDecode(t.frames, t.inputs, true, false, false).action == DecodeAction::Submit);
+    // The stub's first submit is busy, so it leaves the credit queued.
+    CHECK(frame.phase == stream::Phase::Queued);
+    CHECK(!t.worker.prefetchPending() && t.worker.prefetch(t.frames, t.inputs, t.nextId).action == DbufAction::None);
+    t.submit(0);
+    copyOutput(t, 0, 0);
+    CHECK(t.completed == std::vector<uint64_t>{0});
+    t.balanced();
+  }
+  // Refuse every prefetch. A's copy leaves B eligible for its own prefetch,
+  // and native output can then reorder C ahead of B.
+  {
+    DbufTrace t;
+    for (auto token : {11u, 22u, 33u}) t.accept(token);
+    prefetch(t, 11, 0);
+    t.submit(11);
+    copyOutput(t, 11, 0);
+    prefetch(t, 22, 0);
+    const auto owner = t.worker.prefetch(t.frames, t.inputs, t.nextId);
+    const auto reply = t.begin(owner, DbufAction::Prefetch, 33);
+    t.submit(22);
+    CHECK(t.consume(reply) == DbufReply::PrefetchRefused);
+    t.requeue(1);
+    t.submit(33);
+    CHECK(t.worker.prefetch(t.frames, t.inputs, t.nextId).action == DbufAction::None);
+    copyOutput(t, 33, 0, &kSurfaceA);
+    copyOutput(t, 22, 1);
+    CHECK(t.completed == (std::vector<uint64_t>{11, 33, 22}));
+    t.balanced();
+  }
+  // B completes from the RAW slot carrying A's reservation. A completes
+  // later from ordinary RAW and owns its copy request despite its prefetch.
+  {
+    DbufTrace t;
+    t.accept(11);
+    t.submit(11, false);
+    t.accept(22);
+    prefetch(t, 11, 0, &kSurfaceA);
+    prefetch(t, 22, 1);
+    t.submit(22);
+    CHECK(t.output(22, 0).action == DbufAction::Reserved);
+    t.release(0);
+    t.finish(22, true);
+    copyOutput(t, 11, 1, &kSurfaceA);
+    CHECK(t.completed == (std::vector<uint64_t>{22, 11}));
+    t.balanced();
+  }
+  // AV1 hidden output and a native no-output report never need copy Dbuf.
+  // An initial HEVC RASL frame takes the software drop path without a RAW loan.
+  {
+    DbufTrace t;
+    t.accept(11, 1 | stream::kFlagNoShow);
+    const auto raw = t.worker.prefetch(t.frames, t.inputs, t.nextId);
+    CHECK(raw.action == DbufAction::OrdinaryRaw && raw.token == 11);
+    t.requeue(0);
+    t.submit(11);
+    const auto hidden = t.output(11, 0);
+    CHECK(hidden.action == DbufAction::NoOutput && !hidden.recycleRaw);
+    t.release(0);
+    t.finish(11, false);
+    t.accept(22);
+    t.submit(22, false);
+    CHECK(t.output(22, ~0u, true).action == DbufAction::NoOutput);
+    t.finish(22, false);
+    auto &rasl = t.accept(33);
+    const auto slot = unsigned(&rasl - t.frames.frames);
+    t.inputs[slot].dropNoOutput = true;
+    CHECK(t.worker.prefetch(t.frames, t.inputs, t.nextId).action == DbufAction::None);
+    CHECK(t.worker.nextDecode(t.frames, t.inputs, true, false, true).action == DecodeAction::Wait);
+    const auto drop = t.worker.nextDecode(t.frames, t.inputs, true, false, false);
+    CHECK(drop.action == DecodeAction::Drop && drop.slot == slot);
+    t.finish(33, false);
+    CHECK(t.completed == (std::vector<uint64_t>{11, 22, 33}) && t.nextId == 103);
+    t.balanced();
+  }
+  // While A owns a copy loan, the only other RAW was queued for B. A
+  // hidden picture can return that RAW before B, so the worker must reuse it.
+  {
+    DbufTrace t;
+    t.accept(11);
+    t.accept(22);
+    t.accept(33, 1 | stream::kFlagNoShow);
+    prefetch(t, 11, 0);
+    t.submit(11);
+    prefetch(t, 22, 1);
+    t.submit(22);
+    const auto reply = t.begin(t.output(11, 0), DbufAction::Copy, 11);
+    CHECK(t.worker.nextDecode(t.frames, t.inputs, true, true, true).action == DecodeAction::Submit);
+    t.submit(33);
+    CHECK(t.consume(reply) == DbufReply::CopyRefused);
+    t.release(0);
+    t.finish(11, false, -12911);
+    const auto hidden = t.output(33, 1);
+    CHECK(hidden.action == DbufAction::NoOutput && hidden.recycleRaw);
+    t.release(1);
+    if (hidden.recycleRaw) t.requeue(1);
+    t.finish(33, false);
+    copyOutput(t, 22, 1, &kSurfaceA);
+    CHECK(t.completed == (std::vector<uint64_t>{11, 33, 22}));
+    t.balanced();
+  }
+}
+
+void dbufRetainedRawTests() {
+  // EBD-only completion leaves each supplied RAW in the full native queue.
+  for (unsigned count : {2u, 4u}) {
+    for (bool hidden : {false, true}) {
+      DbufTrace t;
+      for (unsigned i = 0; i <= count; ++i) {
+        const uint64_t token = 40 + i;
+        const bool noShow = hidden || i == count;
+        t.accept(token, 1 | (noShow ? stream::kFlagNoShow : 0));
+        if (i < count) {
+          if (noShow) {
+            const auto raw = t.worker.prefetch(t.frames, t.inputs, t.nextId);
+            CHECK(raw.action == DbufAction::OrdinaryRaw && raw.token == token);
+            t.requeue(i);
+          } else {
+            prefetch(t, token, i);
+          }
+        }
+        t.submit(token);
+        const auto output = t.output(token, ~0u, true);
+        CHECK(output.action == DbufAction::NoOutput && !output.recycleRaw);
+        t.finish(token, false);
+      }
+      CHECK(t.nextId == 101 + count * (hidden ? 1 : 2) && t.frames.retired == count + 1);
+      CHECK(t.rawQueued == count && !t.rawReleased);
+
+      for (unsigned i = 0; i < count; ++i) {
+        const uint64_t token = 50 + i;
+        const auto &frame = t.accept(token);
+        if (!i) {
+          const auto decode = t.worker.nextDecode(t.frames, t.inputs, true, false, false);
+          CHECK(decode.action == DecodeAction::Submit && &t.frames.frames[decode.slot] == &frame);
+          // Native busy leaves the credit queued. Retry must use the same claim.
+          CHECK(frame.phase == stream::Phase::Queued);
+          CHECK(t.worker.prefetch(t.frames, t.inputs, t.nextId).action == DbufAction::None);
+        }
+        t.submit(token);
+      }
+      const auto beforeCopy = t.nextId;
+      CHECK(t.worker.prefetch(t.frames, t.inputs, t.nextId).action == DbufAction::None);
+      for (unsigned i = count; i > 0; --i) {
+        const uint32_t surfaceID = 200 + i;
+        copyOutput(t, 50 + i - 1, i - 1, &surfaceID);
+        CHECK(t.rawReleased == count - i + 1 && t.completed.back() == 50 + i - 1);
+        CHECK(t.worker.prefetch(t.frames, t.inputs, t.nextId).action == DbufAction::None);
+      }
+      CHECK(t.nextId == beforeCopy + 2 * count && t.frames.retired == 2 * count + 1);
+      t.balanced();
+      t.accept(60);
+      CHECK(t.worker.nextDecode(t.frames, t.inputs, true, false, false).action == DecodeAction::Wait);
+      t.cancel();
+      t.balanced();
+    }
+  }
+
+  // Without supplied backing, a first-AU EBD and a released RAW give no claim.
+  {
+    DbufTrace t;
+    t.accept(11);
+    t.submit(11, false);
+    const auto ebd = t.output(11, ~0u, true);
+    CHECK(ebd.action == DbufAction::NoOutput && !ebd.recycleRaw);
+    CHECK(t.rawQueued == 0 && t.rawReleased == 0);
+    t.finish(11, false);
+    t.accept(22);
+    CHECK(t.worker.nextDecode(t.frames, t.inputs, true, false, false).action == DecodeAction::Wait);
+    prefetch(t, 22, 0);
+    t.submit(22);
+    const auto returned = t.output(22, 0, true);
+    CHECK(returned.action == DbufAction::NoOutput && !returned.recycleRaw);
+    t.release(0);
+    t.finish(22, false);
+    t.accept(33);
+    CHECK(t.worker.nextDecode(t.frames, t.inputs, true, false, false).action == DecodeAction::Wait);
+    t.cancel();
+    t.balanced();
+  }
+
+  // A reserved RAW returned with no image keeps its surface when requeued.
+  {
+    DbufTrace t;
+    t.accept(11);
+    prefetch(t, 11, 0, &kSurfaceA);
+    t.submit(11);
+    const auto returned = t.output(11, 0, true);
+    CHECK(returned.action == DbufAction::NoOutput && !returned.recycleRaw);
+    CHECK(t.raw[0].active && t.raw[0].loaned);
+    t.raw[0].loaned = false;
+    t.finish(11, false);
+    t.accept(22);
+    t.submit(22);
+    CHECK(t.worker.prefetch(t.frames, t.inputs, t.nextId).action == DbufAction::None);
+    CHECK(t.output(22, 0).action == DbufAction::Reserved);
+    t.release(0);
+    t.finish(22, true);
+    CHECK(t.rawReleased == 1 && t.surfacesReleased == 1);
+    t.balanced();
+  }
+
+  // Cancel with an outstanding busy claim and another retained RAW still free to claim.
+  {
+    DbufTrace t;
+    for (unsigned i = 0; i < 2; ++i) {
+      t.accept(11 + i);
+      prefetch(t, 11 + i, i);
+      t.submit(11 + i);
+      CHECK(t.output(11 + i, ~0u, true).action == DbufAction::NoOutput);
+      t.finish(11 + i, false);
+    }
+    t.accept(22);
+    CHECK(t.worker.nextDecode(t.frames, t.inputs, true, false, false).action == DecodeAction::Submit);
+    t.cancel();
+    CHECK(t.frames.cancelled == 1 && t.rawReleased == 2);
+    t.balanced();
+
+    t.frames = {};
+    t.guest = {};
+    t.accept(22);
+    CHECK(t.worker.nextDecode(t.frames, t.inputs, true, false, false).action == DecodeAction::Wait);
+    t.cancel();
+    t.balanced();
+  }
+}
+
+void dbufSurfaceTests() {
+  for (bool direct : {false, true}) {
+    for (bool duplicate : {false, true}) {
+      DbufTrace t;
+      t.accept(11);
+      t.accept(22);
+      prefetch(t, 11, 0, &kSurfaceA, direct);
+      t.submit(11);
+      prefetch(t, 22, 1);
+      t.submit(22);
+      // Output for the prefetched token arrives on the ordinary RAW. The
+      // original reservation stays with its RAW until it delivers token 22.
+      if (duplicate) {
+        const auto reply = t.begin(t.output(11, 1), DbufAction::Copy, 11);
+        CHECK(t.consume(reply, &kSurfaceA) == DbufReply::CopyRefused);
+        CHECK(t.observe(11, 1).action == DbufAction::None);
+        t.release(1);
+        t.finish(11, false, -12911);
+        CHECK(t.observe(11, 1).action == DbufAction::None);
+      } else {
+        copyOutput(t, 11, 1, &kSurfaceB);
+      }
+      CHECK(t.completed == std::vector<uint64_t>{11} && t.rawReleased == 1);
+      CHECK(t.raw[0].active && t.raw[0].direct == direct && t.raw[0].surfaceID == kSurfaceA && !t.raw[0].loaned);
+      CHECK(t.surfacesAcquired == (duplicate ? 1u : 2u) && t.surfacesReleased == (duplicate ? 0u : 1u));
+      CHECK(t.output(22, 0).action == DbufAction::Reserved);
+      t.release(0);
+      t.finish(22, true);
+      CHECK(t.completed == (std::vector<uint64_t>{11, 22}) && t.rawReleased == 2);
+      t.balanced();
+    }
+
+    DbufTrace t;
+    t.accept(11);
+    t.accept(22);
+    prefetch(t, 11, 0, &kSurfaceA, direct);
+    t.submit(11);
+    const auto reply = t.begin(t.worker.prefetch(t.frames, t.inputs, t.nextId), DbufAction::Prefetch, 22);
+    CHECK(t.consume(reply, &kSurfaceA) == DbufReply::PrefetchConflict);
+    CHECK(!t.worker.prefetchPending());
+    CHECK(t.rawQueued == 1 && t.raw[0].active && t.raw[0].surfaceID == kSurfaceA && !t.raw[1].queued);
+    t.cancel();
+    CHECK(t.completed.empty() && t.rawReleased == 1 && t.surfacesReleased == 1);
+    t.balanced();
+  }
+}
+
+vtwire::Header pendingDbuf(DbufTrace &t, bool copy) {
+  t.accept(11);
+  prefetch(t, 11, 0, &kSurfaceA);
+  t.submit(11);
+  t.accept(22);
+  if (!copy) {
+    const auto owner = t.worker.prefetch(t.frames, t.inputs, t.nextId);
+    return t.begin(owner, DbufAction::Prefetch, 22);
+  }
+  prefetch(t, 22, 1);
+  t.submit(22);
+  const auto choice = t.output(22, 1);
+  CHECK(choice.action == DbufAction::Copy);
+  return t.begin(choice, DbufAction::Copy, 22);
+}
+
+void dbufSessionTests() {
+  for (bool copy : {false, true}) {
+    DbufTrace old;
+    const auto previous = pendingDbuf(old, copy);
+    old.cancel();
+    CHECK(!old.receive(previous) && old.completed.empty() && old.frames.cancelled == 2);
+    old.balanced();
+
+    DbufTrace current;
+    current.session[0] = 2;
+    const auto reply = pendingDbuf(current, copy);
+    CHECK(previous.request == reply.request);
+    CHECK(!current.receive(previous)); // same slot, frame token and request ID in a new session
+    auto wrong = reply;
+    ++wrong.request;
+    CHECK(!current.receive(wrong));
+    wrong = reply;
+    wrong.type = cc("Demt");
+    CHECK(!current.receive(wrong));
+    wrong = reply;
+    wrong.flags = vtwire::FlagReply;
+    CHECK(!current.receive(wrong) && current.frames.pending == 2 && !current.guest.replied);
+    CHECK(current.consume(reply) == (copy ? DbufReply::CopyRefused : DbufReply::PrefetchRefused));
+    current.cancel();
+    current.balanced();
+
+    // Reopening on the same client can reuse the session UUID, but the
+    // request sequence survives the joined decoder worker.
+    DbufTrace reopened;
+    reopened.nextId = old.nextId;
+    const auto fresh = pendingDbuf(reopened, copy);
+    CHECK(previous.request != fresh.request && !reopened.receive(previous));
+    CHECK(reopened.consume(fresh) == (copy ? DbufReply::CopyRefused : DbufReply::PrefetchRefused));
+    reopened.cancel();
+    reopened.balanced();
+  }
+}
+
+struct WireEvent {
+  vtwire::Header header;
+  int64_t token = -1;
+  int32_t error = 0, info = 0;
+  bool image = false, sent = true;
+};
+
+constexpr uint64_t kHeldToken = 90, kInvalidateId = 32;
+constexpr uint32_t kNativeSession = 1;
+
+void workerGuard(bool ok, const char *reason) {
+  if (ok) return;
+  std::fprintf(stderr, "FAIL worker fixture: %s\n", reason);
+  std::exit(EXIT_FAILURE);
+}
+
+// Run the worker inline so its wait callback can advance uptime and deliver guest
+// events outside the session lock. Only dinv needs a second thread to join it.
+struct DecoderTrace {
+  Client *client;
+  Session *decoder;
+  uint8_t uuid[16] = {17, 37};
+  std::vector<uint8_t> sample;
+  std::vector<WireEvent> wire;
+  std::vector<uint64_t> submitted;
+  std::function<int(uint32_t, uint64_t)> onWait;
+  uint64_t nativeDeadline = UINT64_MAX, rejectReply = UINT64_MAX;
+  unsigned passes = 0, nativeTimeouts = 0, closes = 0, cancels = 0;
+  unsigned rawQueued = 0, rawReleased = 0, rawDiscarded = 0, outputs = 0;
+  unsigned acquired = 0, released = 0, copies = 0;
+  bool outputReady = true, surfaceHeld = false, surfaceLocked = false;
+  enum class Raw { Free, Queued, Loaned } raw = Raw::Free;
+  native::Layout layout;
+  IOMemoryDescriptor rawMemory, surfaceMemory;
+  uint8_t rawByte = 0;
+  std::mutex eventLock;
+  std::condition_variable wakeup;
+  uint32_t eventSeq = 0;
+  std::thread invalidator;
+
+  DecoderTrace();
+  ~DecoderTrace() { droidvm_vthost_client_close(client); }
+
+  static bool capture(void *transport, const uint8_t *data, uint32_t size) {
+    auto &t = *static_cast<DecoderTrace *>(transport);
+    WireEvent e;
+    CHECK(vtwire::header(data, size, e.header));
+    CHECK(!memcmp(e.header.uuid, t.uuid, sizeof t.uuid));
+    const auto type = e.header.type;
+    if (type == cc("Dbuf") || type == cc("Demt")) {
+      CHECK(e.header.flags == vtwire::FlagHostRequest && e.header.request != 0);
+      CHECK(vtwire::paramS64(data, size, cc(",frm"), e.token));
+    } else {
+      CHECK(e.header.flags == vtwire::FlagReply);
+    }
+    if (type != cc("Dbuf")) CHECK(vtwire::paramS32(data, size, cc(",err"), e.error));
+    if (type == cc("dfrm") || type == cc("Demt")) CHECK(vtwire::paramS32(data, size, cc(",inf"), e.info));
+    vtwire::Param surface;
+    e.image = vtwire::param(data, size, cc(",uui"), surface);
+    e.sent = type != cc("dfrm") || e.header.request != t.rejectReply;
+    t.wire.push_back(e);
+    return e.sent;
+  }
+
+  void frame(uint64_t id, uint64_t token, uint32_t flags = 1) {
+    vtwire::Header h{cc("dfrm"), vtwire::FlagRequest, {}, id};
+    memcpy(h.uuid, uuid, sizeof uuid);
+    const auto m = frameRequest(sample, flags, 1, 0, 72, nullptr, h, int64_t(token));
+    CHECK(droidvm_vthost_message(client, m.data(), uint32_t(m.size()), nullptr, 0) == 0);
+  }
+
+  int ack(const WireEvent &e, int error = 0, bool surface = false) {
+    uint8_t m[128];
+    vtwire::Writer w(m, sizeof m);
+    w.header(e.header.type, vtwire::FlagGuestReply, e.header.uuid, e.header.request);
+    w.s32(cc(",err"), error);
+    if (surface) {
+      const uint8_t image[16] = {4, 2};
+      w.uuid(cc(",uui"), image);
+    }
+    CHECK(w.ok());
+    return droidvm_vthost_message(client, m, w.size(), surface ? &kSurfaceA : nullptr, unsigned(surface));
+  }
+
+  void invalidate(uint32_t seen) {
+    workerGuard(!invalidator.joinable(), "worker tried to wait again after dinv");
+    invalidator = std::thread([this] {
+      uint8_t m[vtwire::HeaderBytes];
+      vtwire::Writer w(m, sizeof m);
+      w.header(cc("dinv"), vtwire::FlagRequest, uuid, kInvalidateId);
+      CHECK(droidvm_vthost_message(client, m, w.size(), nullptr, 0) == 0);
+    });
+    std::unique_lock<std::mutex> lock(eventLock);
+    workerGuard(wakeup.wait_for(lock, std::chrono::seconds(2), [&] { return eventSeq != seen; }),
+                "dinv did not wake the worker");
+  }
+
+  void run(unsigned accepted, unsigned retired) {
+    decoder->workerRunning = true;
+    worker(decoder, 0);
+    if (invalidator.joinable()) invalidator.join();
+    CHECK(!decoder->workerRunning && !decoder->native && cancels == 1 && closes == 1);
+    const auto &frames = decoder->frames;
+    CHECK(!frames.pending && !frames.published() && frames.inputsEmpty() && frames.loansEmpty());
+    CHECK(frames.accepted == accepted && frames.retired == retired && frames.cancelled == accepted - retired);
+    CHECK(!decoder->guest.type && !decoder->dbuf.prefetchPending());
+    for (const auto &in : decoder->inputs) CHECK(!in.bytes && !in.admissionPending());
+    for (const auto &zr : decoder->zcRaw) CHECK(!zr.active && !zr.surface.memory);
+    CHECK(raw == Raw::Free && rawQueued == rawReleased + rawDiscarded);
+    CHECK(!surfaceHeld && !surfaceLocked && acquired == released);
+  }
+
+  unsigned replyCount(uint64_t id, int error, int info, bool sent = true) const {
+    unsigned count = 0;
+    for (const auto &e : wire) if (e.header.type == cc("dfrm") && e.header.request == id && e.sent == sent) {
+      CHECK(e.error == error && e.info == info);
+      ++count;
+    }
+    return count;
+  }
+
+  unsigned wireCount(uint32_t type) const {
+    unsigned count = 0;
+    for (const auto &e : wire) if (e.header.type == type) ++count;
+    return count;
+  }
+
+  WireEvent pendingGuest() const {
+    const auto &guest = decoder->guest;
+    for (auto it = wire.rbegin(); it != wire.rend(); ++it)
+      if (it->header.type == guest.type && it->header.request == guest.request) return *it;
+    workerGuard(false, "pending guest request was not sent");
+    return {};
+  }
+
+  void checkDemts(const std::vector<uint64_t> &tokens, int error, int info, bool image) const {
+    std::vector<uint64_t> actual;
+    for (const auto &e : wire) if (e.header.type == cc("Demt") && e.error == error) {
+      CHECK(e.info == info && e.image == image && e.sent);
+      actual.push_back(uint64_t(e.token));
+    }
+    CHECK(actual == tokens);
+  }
+
+  void rejectLate(const WireEvent &e) {
+    const auto count = wire.size();
+    CHECK(ack(e, 0, e.header.type == cc("Dbuf")) == -1);
+    CHECK(wire.size() == count);
+  }
+};
+
+DecoderTrace *activeTrace;
+
+DecoderTrace::DecoderTrace() {
+  activeTrace = this;
+  fakeClockUs = 0;
+  client = static_cast<Client *>(droidvm_vthost_client_open(this, capture, this, 42));
+  uint8_t m[96];
+  vtwire::Writer w(m, sizeof m);
+  w.header(cc("+dec"), vtwire::FlagRequest, uuid, 31);
+  w.u32(cc(",cod"), cc("avc1"));
+  CHECK(droidvm_vthost_message(client, m, w.size(), nullptr, 0) == 0);
+  decoder = client->session;
+  workerGuard(decoder, "could not create decoder session");
+  const auto config = avcc(makeSps(), makePps());
+  CHECK(codec::parseAvc(config.data(), uint32_t(config.size()), decoder->config));
+  appendNal(sample, picture(decoder->config.avc, 2, 0, 0, 0, true));
+  // The fake native decoder starts after PSC, with a known layout and one RAW.
+  decoder->started = decoder->zcReady = true;
+  decoder->native = kNativeSession;
+  rawMemory.len = surfaceMemory.len = layout.bytes;
+  wire.clear();
+  droidvm_vthost_errors = 0;
+  droidvm_vthost_error_stage = 0;
+  droidvm_vthost_error_value = 0;
+}
+
+bool copyToDescriptor(const Frame &, const contract::Surface &, IOMemoryDescriptor *memory, uint64_t offset) {
+  auto &t = *activeTrace;
+  CHECK(memory == &t.surfaceMemory && offset == 0 && t.surfaceHeld && t.surfaceLocked);
+  ++t.copies;
+  return true;
+}
+} // namespace
+
+namespace sm8750video::vtsurface {
+bool resolve(task_t task, uint32_t id, Caller &c) {
+  auto &t = *activeTrace;
+  CHECK(task == &t && id == kSurfaceA && !t.surfaceHeld);
+  if (task != &t || id != kSurfaceA || t.surfaceHeld) return false;
+  t.surfaceHeld = true;
+  ++t.acquired;
+  c.memory = &t.surfaceMemory;
+  c.layout.id = id;
+  c.layout.format = t.layout.format;
+  c.layout.size = t.layout.bytes;
+  c.layout.planes = 2;
+  c.layout.plane[0] = {t.layout.width, t.layout.scanlines, 0, t.layout.stride, 0};
+  c.layout.plane[1] = {t.layout.width / 2, t.layout.scanlines / 2, t.layout.uvOffset, t.layout.stride, 0};
+  return true;
+}
+bool lock(Caller &c, uint32_t options) {
+  auto &t = *activeTrace;
+  CHECK(options == kLockWrite && c.memory == &t.surfaceMemory && t.surfaceHeld && !t.surfaceLocked);
+  c.locked = t.surfaceLocked = true;
+  return true;
+}
+void unlock(Caller &c) {
+  CHECK(c.locked && activeTrace->surfaceLocked);
+  c.locked = activeTrace->surfaceLocked = false;
+}
+void release(Caller &c) {
+  if (!c.memory) return;
+  if (c.locked) unlock(c);
+  auto &t = *activeTrace;
+  CHECK(c.memory == &t.surfaceMemory && t.surfaceHeld && !t.surfaceLocked);
+  t.surfaceHeld = false;
+  ++t.released;
+  c = {};
+}
+} // namespace sm8750video::vtsurface
+
+extern "C" {
+bool sm8750_video_native_ready() { return true; }
+int sm8750_video_native_open(uint32_t *sid) { *sid = kNativeSession; return 0; }
+int sm8750_video_native_prepare(uint32_t, const codec::Config *) { return 0; }
+int sm8750_video_native_submit(uint32_t sid, const uint8_t *bytes, uint32_t size, uint64_t token,
+                              const codec::Config *cfg) {
+  auto &t = *activeTrace;
+  CHECK(sid == kNativeSession && bytes && size && cfg && t.raw == DecoderTrace::Raw::Queued);
+  t.submitted.push_back(token);
+  return 0;
+}
+int sm8750_video_native_poll(uint32_t sid, native::Frame *frame) {
+  auto &t = *activeTrace;
+  CHECK(sid == kNativeSession);
+  if (fakeClockUs >= t.nativeDeadline) {
+    ++t.nativeTimeouts;
+    return kErrStalled;
+  }
+  if (!t.outputReady || t.raw != DecoderTrace::Raw::Queued || t.outputs == t.submitted.size()) return 1;
+  CHECK(!frame->hasFrame());
+  frame->layout = t.layout;
+  frame->memory = &t.rawMemory;
+  frame->cpu = &t.rawByte;
+  frame->length = t.layout.bytes;
+  frame->index = 0;
+  frame->token = t.submitted[t.outputs++];
+  t.raw = DecoderTrace::Raw::Loaned;
+  return 0;
+}
+int sm8750_video_native_frame_release_ext(uint32_t sid, native::Frame *frame, uint32_t iova, int slot, bool requeue) {
+  auto &t = *activeTrace;
+  CHECK(sid == kNativeSession && frame->index == 0 && frame->hasFrame() && !iova && slot == -1 && !requeue);
+  CHECK(t.raw == DecoderTrace::Raw::Loaned);
+  t.raw = DecoderTrace::Raw::Free;
+  ++t.rawReleased;
+  *frame = {};
+  return 0;
+}
+int sm8750_video_native_frame_release(uint32_t sid, native::Frame *frame) {
+  // Cancellation returns the outstanding loan without queuing another RAW.
+  CHECK(activeTrace->cancels == 1 && activeTrace->closes == 0);
+  return sm8750_video_native_frame_release_ext(sid, frame, 0, -1, false);
+}
+bool sm8750_video_native_layout(uint32_t, native::Layout *out) { *out = activeTrace->layout; return true; }
+bool sm8750_video_native_zerocopy_init(uint32_t) { return true; }
+int sm8750_video_native_zerocopy_bind(uint32_t, IOMemoryDescriptor *, uint64_t, uint32_t, uint32_t *, int *) {
+  return 1; // Keep the reservation and use the worker's copy fallback.
+}
+void sm8750_video_native_zerocopy_release_inflight(uint32_t, int) { CHECK(false); }
+int sm8750_video_native_raw_free_index(uint32_t) { return activeTrace->raw == DecoderTrace::Raw::Free ? 0 : -1; }
+int sm8750_video_native_raw_requeue(uint32_t sid, uint32_t index, uint32_t iova, int slot) {
+  auto &t = *activeTrace;
+  CHECK(sid == kNativeSession && index == 0 && !iova && slot == -1 && t.raw == DecoderTrace::Raw::Free);
+  t.raw = DecoderTrace::Raw::Queued;
+  ++t.rawQueued;
+  return 0;
+}
+void sm8750_video_native_cancel(uint32_t sid) { CHECK(sid == kNativeSession); ++activeTrace->cancels; }
+int sm8750_video_native_close(uint32_t sid) {
+  auto &t = *activeTrace;
+  CHECK(sid == kNativeSession && t.raw != DecoderTrace::Raw::Loaned);
+  if (t.raw == DecoderTrace::Raw::Queued) ++t.rawDiscarded;
+  t.raw = DecoderTrace::Raw::Free;
+  ++t.closes;
+  return 0;
+}
+uint32_t sm8750_video_native_event_seq() {
+  auto &t = *activeTrace;
+  workerGuard(++t.passes <= 128, "worker did not exit within 128 passes");
+  std::lock_guard<std::mutex> lock(t.eventLock);
+  return t.eventSeq;
+}
+void sm8750_video_native_wake() {
+  auto &t = *activeTrace;
+  std::lock_guard<std::mutex> lock(t.eventLock);
+  ++t.eventSeq;
+  t.wakeup.notify_all();
+}
+int sm8750_video_native_wait(uint32_t seen, uint64_t deadlineUs) {
+  auto &t = *activeTrace;
+  {
+    std::lock_guard<std::mutex> lock(t.eventLock);
+    if (seen != t.eventSeq) return 0;
+  }
+  return t.onWait(seen, deadlineUs);
+}
+uint64_t sm8750_video_native_deadline_us(uint32_t) { return activeTrace->nativeDeadline; }
+uint64_t sm8750_video_native_irq_count() { return 0; }
+}
+
+namespace {
+std::vector<uint64_t> fillWindow(DecoderTrace &t, uint64_t firstToken) {
+  std::vector<uint64_t> tokens;
+  for (uint64_t token = firstToken; token < firstToken + stream::PublishedWindow; ++token) {
+    t.frame(token + 200, token);
+    CHECK(t.replyCount(token + 200, 0, 1) == 1);
+    tokens.push_back(token);
+  }
+  CHECK(!t.decoder->frames.replyReady());
+  return tokens;
+}
+
+void dbufDeadlineTests() {
+  enum class First { Guest, Async, Sync, Native };
+  for (bool copy : {false, true}) for (auto first : {First::Guest, First::Async, First::Sync, First::Native}) {
+    for (uint64_t id : {0u, 901u}) {
+      DecoderTrace t;
+      const bool sync = first == First::Sync || first == First::Native;
+      const bool held = first == First::Async || first == First::Native;
+      const uint64_t syncId = held ? 701 : id;
+      if (sync) {
+        fakeClockUs = 2600000;
+        t.frame(syncId, 70, 0);
+        CHECK(t.wire.empty());
+      }
+      fakeClockUs = 9500000;
+      std::vector<uint64_t> asyncTokens;
+      if (held) {
+        asyncTokens = fillWindow(t, sync ? 80 : 70);
+        const auto count = t.wire.size();
+        t.frame(id, kHeldToken);
+        CHECK(t.wire.size() == count);
+        asyncTokens.push_back(kHeldToken);
+      } else if (!sync) {
+        t.frame(id, 70);
+        CHECK(t.replyCount(id, 0, 1) == 1);
+        asyncTokens.push_back(70);
+      }
+      fakeClockUs = 10000000;
+      if (first == First::Native) t.nativeDeadline = 10250625;
+      const uint64_t expected = first == First::Guest ? 12000000 :
+                                first == First::Async ? 10400000 :
+                                first == First::Sync ? 10600000 : t.nativeDeadline;
+      unsigned wakes = 0;
+      WireEvent lost;
+      t.onWait = [&](uint32_t, uint64_t deadline) {
+        const auto e = t.pendingGuest();
+        CHECK(e.header.type == cc("Dbuf") && e.token == 70);
+        if (copy && t.submitted.empty()) {
+          CHECK(t.decoder->dbuf.prefetchPending() && t.ack(e, kDecodeError) == 0);
+          return 1;
+        }
+        workerGuard(wakes < 2 && deadline != UINT64_MAX, "worker kept waiting for a lost Dbuf reply");
+        CHECK(t.decoder->dbuf.prefetchPending() == !copy && t.decoder->guest.deadline == 12000);
+        CHECK(deadline == expected && droidvm_vthost_errors == 0);
+        CHECK(t.raw == (copy ? DecoderTrace::Raw::Loaned : DecoderTrace::Raw::Free));
+        if (wakes++ == 0) {
+          lost = e;
+          fakeClockUs = deadline - 1;
+          sm8750_video_native_wake();
+          return 1;
+        }
+        CHECK(e.header.request == lost.header.request && fakeClockUs == expected - 1);
+        fakeClockUs = deadline;
+        if (first == First::Guest) t.rejectLate(e);
+        return 2;
+      };
+      t.run(unsigned(asyncTokens.size()) + unsigned(sync), 0);
+      CHECK(wakes == 2 && fakeClockUs == expected && droidvm_vthost_errors == 1);
+      CHECK(droidvm_vthost_error_stage == (first == First::Guest ? 30u : first == First::Native ? 70u : 77u));
+      CHECK(droidvm_vthost_error_value == (first == First::Native ? int(kErrStalled) : kDecodeError));
+      CHECK(t.nativeTimeouts == unsigned(first == First::Native));
+      CHECK(t.rawQueued == unsigned(copy) && t.rawReleased == unsigned(copy) && !t.rawDiscarded && !t.acquired);
+      CHECK(t.wireCount(cc("Dbuf")) == 1 + unsigned(copy));
+      CHECK(t.wireCount(cc("dfrm")) == asyncTokens.size() + unsigned(sync));
+      CHECK(t.wireCount(cc("Demt")) == asyncTokens.size());
+      if (held) CHECK(t.replyCount(id, 0, 1) == 1);
+      if (sync) CHECK(t.replyCount(syncId, kDecodeError, 0) == 1);
+      t.checkDemts(asyncTokens, kDecodeError, 3, false);
+      t.checkDemts({}, 0, 1, true);
+      if (held) {
+        bool admitted = false;
+        for (const auto &e : t.wire) {
+          if (e.header.type == cc("dfrm") && e.header.request == id) admitted = true;
+          if (e.header.type == cc("Demt") && e.token == int64_t(kHeldToken)) CHECK(admitted);
+        }
+      }
+      t.rejectLate(lost);
+    }
+  }
+}
+
+void deferredAdmissionTests() {
+  enum class End { Publish, Invalidate, TransportFailure };
+  for (auto end : {End::Publish, End::Invalidate, End::TransportFailure}) for (uint64_t id : {0u, 901u}) {
+    DecoderTrace t;
+    fakeClockUs = 9500000;
+    auto tokens = fillWindow(t, 70);
+    const auto count = t.wire.size();
+    t.frame(id, kHeldToken);
+    CHECK(t.wire.size() == count);
+    t.outputReady = end != End::Invalidate;
+    if (end == End::TransportFailure) t.rejectReply = id;
+    WireEvent late;
+    t.onWait = [&](uint32_t seen, uint64_t deadline) {
+      if (t.decoder->guest.type) {
+        late = t.pendingGuest();
+        workerGuard(t.ack(late, 0, late.header.type == cc("Dbuf")) == 0, "guest ACK was rejected");
+        return 1;
+      }
+      if (end == End::Invalidate) {
+        CHECK(deadline == 10400000 && t.surfaceHeld && t.raw == DecoderTrace::Raw::Queued);
+        CHECK(!t.replyCount(id, 0, 1));
+      } else {
+        CHECK(end == End::Publish && deadline == UINT64_MAX && t.decoder->frames.pending == 0);
+      }
+      t.invalidate(seen);
+      return 1;
+    };
+    const unsigned accepted = stream::PublishedWindow + 1;
+    t.run(accepted, end == End::Publish ? accepted : unsigned(end == End::TransportFailure));
+    if (end == End::Publish) {
+      tokens.push_back(kHeldToken);
+      CHECK(t.replyCount(id, 0, 1) == 1 && t.wireCount(cc("dfrm")) == accepted);
+      CHECK(t.wireCount(cc("Demt")) == accepted);
+      CHECK(t.rawReleased == accepted && t.acquired == accepted && t.copies == accepted && !t.rawDiscarded);
+      CHECK(!droidvm_vthost_errors);
+      t.checkDemts(tokens, 0, 1, true);
+      t.checkDemts({}, kDecodeError, 3, false);
+    } else if (end == End::Invalidate) {
+      CHECK(t.replyCount(id, kDecodeError, 0) == 1 && t.wireCount(cc("dfrm")) == accepted);
+      CHECK(t.wireCount(cc("Demt")) == 0);
+      CHECK(t.acquired == 1 && t.rawDiscarded == 1 && !t.rawReleased && !droidvm_vthost_errors);
+      t.checkDemts({}, 0, 1, true);
+      t.checkDemts({}, kDecodeError, 3, false);
+    } else {
+      CHECK(!t.replyCount(id, 0, 1) && t.replyCount(id, 0, 1, false) == 2);
+      CHECK(t.wireCount(cc("dfrm")) == accepted + 1 && t.wireCount(cc("Demt")) == accepted - 1);
+      CHECK(t.rawReleased == 1 && t.acquired == 1 && !t.rawDiscarded);
+      CHECK(droidvm_vthost_errors == 2 && droidvm_vthost_error_stage == 20);
+      t.checkDemts({tokens.front()}, 0, 1, true);
+      tokens.erase(tokens.begin());
+      t.checkDemts(tokens, kDecodeError, 3, false);
+    }
+    if (end != End::TransportFailure) {
+      const auto &inv = t.wire.back();
+      CHECK(inv.header.type == cc("dinv") && inv.header.request == kInvalidateId && inv.error == 0);
+      CHECK(t.wireCount(cc("dinv")) == 1);
+    }
+    t.rejectLate(late);
+  }
+}
+
+void synchronousReplyTests() {
+  constexpr uint64_t token = 70;
+  for (uint64_t id : {0u, 901u}) for (bool image : {false, true}) {
+    DecoderTrace t;
+    fakeClockUs = 9500000;
+    t.frame(id, token, 0);
+    CHECK(t.wire.empty());
+    const int error = image ? 0 : kDecodeError;
+    WireEvent completion;
+    t.onWait = [&](uint32_t seen, uint64_t deadline) {
+      if (!t.decoder->guest.type) {
+        CHECK(deadline == UINT64_MAX && t.decoder->frames.pending == 0);
+        CHECK(t.replyCount(id, error, 0) == 1);
+        t.invalidate(seen);
+        return 1;
+      }
+      const auto e = t.pendingGuest();
+      CHECK(e.token == int64_t(token) && !t.wireCount(cc("dfrm")));
+      if (e.header.type == cc("Dbuf")) {
+        const bool prefetch = t.decoder->dbuf.prefetchPending();
+        CHECK(t.raw == (prefetch ? DecoderTrace::Raw::Free : DecoderTrace::Raw::Loaned));
+        const bool supply = !prefetch && image;
+        workerGuard(t.ack(e, supply ? 0 : kDecodeError, supply) == 0, "synchronous Dbuf ACK was rejected");
+      } else {
+        CHECK(e.header.type == cc("Demt") && t.rawReleased == 1);
+        completion = e;
+        workerGuard(t.ack(e) == 0, "synchronous Demt ACK was rejected");
+      }
+      return 1;
+    };
+    t.run(1, 1);
+    CHECK(t.wireCount(cc("Dbuf")) == 2 && t.wireCount(cc("Demt")) == 1 && t.wireCount(cc("dfrm")) == 1);
+    t.checkDemts({token}, error, image ? 0 : 2, image);
+    CHECK(t.rawReleased == 1 && t.acquired == unsigned(image) && t.copies == unsigned(image));
+    CHECK(!droidvm_vthost_errors);
+    t.rejectLate(completion);
+  }
+}
+} // namespace
+
 int main() {
+  dbufWorkerTests();
+  dbufRetainedRawTests();
+  dbufSurfaceTests();
+  dbufSessionTests();
+  dbufDeadlineTests();
+  deferredAdmissionTests();
+  synchronousReplyTests();
   avcGapTests();
   streamTests();hevcContractTests();chromiumAndSafariSampleTests();capabilitiesTests();vp9AndAv1ContractTests();
   uint8_t sample[252], au[287];
@@ -1172,5 +2242,5 @@ int main() {
       CHECK(codec::parseAvc(cUnr.data(), uint32_t(cUnr.size()), cfgUnr) && cfgUnr.dpbFrames() == 9u);
     }
   }
-  if(failures)return 1;std::puts("Sm8750Video V9 contract: AVC regression HEVC fdsc index112/string profiles metadata sync flags protection DRC layout PASS");return 0;
+  if(failures)return 1;std::puts("Sm8750Video V9 contract: AVC regression HEVC fdsc index112/string profiles metadata sync flags protection DRC layout and Dbuf traces PASS");return 0;
 }

@@ -13,10 +13,7 @@
 #import <CoreImage/CoreImage.h>
 #include <dlfcn.h>
 #include <stdlib.h>
-#include <sys/socket.h>
-#include <sys/un.h>
 #include <time.h>
-#include <unistd.h>
 
 // -----------------------------------------------------------------------------
 // Dynamic OpenDirectory Protocols (zero extra -framework link flags required)
@@ -37,14 +34,14 @@
 + (id)defaultSession;
 @end
 
-static inline BOOL baldurVerifySystemPasswordSync(NSString *password, NSString * __autoreleasing *errOut) {
+static inline BOOL baldurVerifySystemPasswordForUserSync(NSString *user, NSString *password,
+                                                         NSString * __autoreleasing *errOut) {
     if (!password) {
         if (errOut) *errOut = @"密码不能为空";
         return NO;
     }
-    NSString *user = NSUserName();
     if (!user.length) {
-        if (errOut) *errOut = @"无法获取当前用户名";
+        if (errOut) *errOut = @"无法获取目标用户名";
         return NO;
     }
 
@@ -81,21 +78,14 @@ static inline BOOL baldurVerifySystemPasswordSync(NSString *password, NSString *
         }
     }
 
-    // Safe fallback if OpenDirectory is unavailable in a minimal session
-    NSTask *task = [[NSTask alloc] init];
-    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/dscl"];
-    task.arguments = @[ @"/Local/Default", @"-authonly", user, password ];
-    task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
-    task.standardError = [NSFileHandle fileHandleWithNullDevice];
-    NSError *launchErr = nil;
-    if (![task launchAndReturnError:&launchErr]) {
-        if (errOut) *errOut = @"系统验证服务不可用";
-        return NO;
-    }
-    [task waitUntilExit];
-    BOOL ok = (task.terminationStatus == 0);
-    if (!ok && errOut) *errOut = @"系统密码不正确";
-    return ok;
+    // Never pass plaintext login passwords on the command line (e.g. `dscl -authonly` exposes
+    // argv in the system process table). Fail closed if OpenDirectory is unavailable.
+    if (errOut) *errOut = @"系统验证服务不可用";
+    return NO;
+}
+
+static inline BOOL baldurVerifySystemPasswordSync(NSString *password, NSString * __autoreleasing *errOut) {
+    return baldurVerifySystemPasswordForUserSync(NSUserName(), password, errOut);
 }
 
 // -----------------------------------------------------------------------------
@@ -124,6 +114,7 @@ static const uint32_t kBaldurPbkdf2Iterations = 100000u;
 - (BOOL)verifyPin:(NSString *)pin decisionOut:(BaldurLockoutDecision *)dOut;
 - (BOOL)verifyPatternString:(NSString *)pattern decisionOut:(BaldurLockoutDecision *)dOut;
 - (void)verifySystemPassword:(NSString *)password completion:(void (^)(BOOL ok, NSString *errMsg))completion;
+- (void)cancelSystemPasswordVerification;
 @end
 
 @implementation BaldurUnlockStore {
@@ -132,6 +123,7 @@ static const uint32_t kBaldurPbkdf2Iterations = 100000u;
     NSString *_patternSaltHex;
     NSString *_patternHashHex;
     BaldurLockoutState _lockout;
+    uint64_t _verificationSequence;
 }
 
 - (instancetype)init {
@@ -369,6 +361,7 @@ static const uint32_t kBaldurPbkdf2Iterations = 100000u;
 }
 
 - (void)verifySystemPassword:(NSString *)password completion:(void (^)(BOOL ok, NSString *errMsg))completion {
+    uint64_t request = ++_verificationSequence;
     NSString *pwCopy = [password copy] ?: @"";
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -376,13 +369,18 @@ static const uint32_t kBaldurPbkdf2Iterations = 100000u;
         BOOL ok = baldurVerifySystemPasswordSync(pwCopy, &err);
         dispatch_async(dispatch_get_main_queue(), ^{
             BaldurUnlockStore *s = weakSelf;
-            if (ok && s) {
+            if (!s || request != s->_verificationSequence) return;
+            if (ok) {
                 baldur_lockout_record_success(&s->_lockout);
                 [s save];
             }
             if (completion) completion(ok, err);
         });
     });
+}
+
+- (void)cancelSystemPasswordVerification {
+    ++_verificationSequence;
 }
 @end
 
@@ -1060,6 +1058,7 @@ typedef struct {
 - (BOOL)hasActiveTouch { return _activeTouchId != nil; }
 
 - (void)clearBuffer {
+    _revealText = NO;
     [_buffer setString:@""];
     _errorHighlight = NO;
     [self setNeedsDisplay:YES];
@@ -1654,6 +1653,8 @@ typedef struct {
 @property (nonatomic, copy) void (^onLockStateChanged)(BOOL locked);
 - (instancetype)initWithStore:(BaldurUnlockStore *)store;
 - (void)lockNow;
+- (void)resetPendingInput;
+- (void)restoreAfterWake;
 - (void)relayoutForScreenChange;
 @end
 
@@ -1667,8 +1668,6 @@ typedef struct {
     NSTimer *_clockTimer;
     NSString *_activeMode; // @"pin", @"pattern", @"password"
     NSMutableString *_pinBuffer;
-    int _faceUnlockFd;
-    uint64_t _faceUnlockGen;
 }
 
 - (instancetype)initWithStore:(BaldurUnlockStore *)store {
@@ -1676,12 +1675,12 @@ typedef struct {
     if (self) {
         _store = store;
         _pinBuffer = [NSMutableString string];
-        _faceUnlockFd = -1;
     }
     return self;
 }
 
-- (BOOL)locked { return _win != nil && _win.isVisible; }
+// The native lock space can hide our window without authenticating the user.
+- (BOOL)locked { return _win != nil; }
 
 - (NSString *)initialModeForStore {
     BaldurLockoutDecision d = [_store currentLockoutDecision];
@@ -1802,95 +1801,50 @@ typedef struct {
     [self layoutSubviewsForBounds:_win.contentView.bounds];
 }
 
-- (void)cancelFaceUnlock {
-    _faceUnlockGen++;
-    if (_faceUnlockFd >= 0) {
-        close(_faceUnlockFd);
-        _faceUnlockFd = -1;
-    }
+- (void)resetPendingInput {
+    if (!_win) return;
+    [_store cancelSystemPasswordVerification];
+    [_pinBuffer setString:@""];
+    _pinView.enteredLength = 0;
+    [_pinView setNeedsDisplay:YES];
+    [_patternView resetVisuals];
+    _sysPassView.verifying = NO;
+    _sysPassView.statusText = nil;
+    [_sysPassView clearBuffer];
 }
 
-- (void)startFaceUnlockIfAvailable {
-    BaldurLockoutDecision d = [_store currentLockoutDecision];
-    if (d.forceNativePassword) return;
-    static const char *kFaceSock = "/var/run/baldur-faceid.sock";
-    if (access(kFaceSock, F_OK) != 0) return;
-
-    [self cancelFaceUnlock];
-    const uint64_t gen = _faceUnlockGen;
-    __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_UTILITY, 0), ^{
-        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-        if (fd < 0) return;
-        struct sockaddr_un addr;
-        memset(&addr, 0, sizeof(addr));
-        addr.sun_family = AF_UNIX;
-        strlcpy(addr.sun_path, kFaceSock, sizeof(addr.sun_path));
-        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-            close(fd);
-            return;
-        }
-        struct timeval rtv = { .tv_sec = 4, .tv_usec = 0 };
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
-        __block BOOL active = NO;
-        dispatch_sync(dispatch_get_main_queue(), ^{
-            BaldurLockScreenController *s = weakSelf;
-            if (!s || !s.locked || s->_faceUnlockGen != gen) {
-                close(fd);
-                return;
-            }
-            s->_faceUnlockFd = fd;
-            active = YES;
-        });
-        if (!active) return;
-        if (write(fd, "VERIFY\n", 7) != 7) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                BaldurLockScreenController *s = weakSelf;
-                if (s && s->_faceUnlockFd == fd) { close(fd); s->_faceUnlockFd = -1; }
-            });
-            return;
-        }
-        char resp[32];
-        memset(resp, 0, sizeof(resp));
-        ssize_t n = read(fd, resp, sizeof(resp) - 1);
-        const BOOL matched = (n >= 2 && strncmp(resp, "OK", 2) == 0);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            BaldurLockScreenController *s = weakSelf;
-            if (!s) return;
-            if (s->_faceUnlockFd == fd) {
-                close(fd);
-                s->_faceUnlockFd = -1;
-            }
-            if (matched && s.locked && s->_faceUnlockGen == gen) {
-                oskLog("BaldurLockScreen: unlocked via BaldurFaceID");
-                [s unlockSuccess];
-            }
-        });
-    });
+- (void)restoreAfterWake {
+    if (!_win) return;
+    [self relayoutForScreenChange];
+    // A fade started just before display sleep may not have completed.
+    _win.alphaValue = 1.0;
+    [NSApp activateIgnoringOtherApps:YES];
+    [_win makeKeyAndOrderFront:nil];
 }
 
 - (void)unlockSuccess {
-    [self cancelFaceUnlock];
     oskLog("BaldurLockScreen: unlocked cleanly");
     [_clockTimer invalidate];
     _clockTimer = nil;
-    [_pinBuffer setString:@""];
-    [_sysPassView clearBuffer];
+    [self resetPendingInput];
 
+    // Detach the old window now. Its fade must never tear down a new lock.
     BaldurLockWindow *w = _win;
+    w.ignoresMouseEvents = YES;
+    w.onKeyDown = nil;
+    _win = nil;
+    _pinView = nil;
+    _patternView = nil;
+    _sysPassView = nil;
+    _barView = nil;
+    _backdrop = nil;
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
         ctx.duration = 0.18;
         w.animator.alphaValue = 0.0;
     } completionHandler:^{
         [w orderOut:nil];
-        self->_pinView = nil;
-        self->_patternView = nil;
-        self->_sysPassView = nil;
-        self->_barView = nil;
-        self->_backdrop = nil;
-        self->_win = nil; // Torn down completely -> 0% idle CPU & RAM when unlocked
-        if (self.onLockStateChanged) self.onLockStateChanged(NO);
     }];
+    if (self.onLockStateChanged) self.onLockStateChanged(NO);
 }
 
 - (void)handlePinDigit:(NSString *)digit {
@@ -2125,12 +2079,12 @@ typedef struct {
     [_clockTimer invalidate];
     _clockTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
         (void)t;
+        if (CGDisplayIsAsleep(CGMainDisplayID())) return;
         [weakSelf updateClockAndLockout];
     }];
 
     oskLog("BaldurLockScreen: locked (mode=%s)", _activeMode.UTF8String);
     if (self.onLockStateChanged) self.onLockStateChanged(YES);
-    [self startFaceUnlockIfAvailable];
 }
 @end
 
@@ -2140,11 +2094,14 @@ typedef struct {
 // -----------------------------------------------------------------------------
 @interface BaldurUnlockSetupController : NSObject <NSWindowDelegate>
 @property (nonatomic, strong) BaldurUnlockStore *store;
+@property (nonatomic, assign) BOOL nativeScreenLockOn;
 @property (nonatomic, copy) void (^onConfigChanged)(void);
 @property (nonatomic, copy) void (^onTestLockRequested)(void);
+@property (nonatomic, copy) void (^onDisableNativeScreenLockRequested)(void);
 - (instancetype)initWithStore:(BaldurUnlockStore *)store;
 - (void)show;
 - (void)close;
+- (void)updateNativeScreenLockStatus:(BOOL)isOn;
 @end
 
 @implementation BaldurUnlockSetupController {
@@ -2160,6 +2117,8 @@ typedef struct {
     NSTextField *_stageHintLbl;
     BaldurPinPadView *_pinSetupPad;
     BaldurPatternGridView *_patSetupGrid;
+    NSButton *_testBtn;
+    NSButton *_disableNativeLockBtn;
     int _enrollMode; // 0=overview, 1=pin-enter, 2=pin-confirm, 3=pat-enter, 4=pat-confirm
     NSString *_firstSecret;
     NSMutableString *_pinDraft;
@@ -2185,6 +2144,32 @@ typedef struct {
     return tf;
 }
 
+- (void)updateNativeScreenLockStatus:(BOOL)isOn {
+    _nativeScreenLockOn = isOn;
+    if (!_win) return;
+    BOOL inPin = (_enrollMode == 1 || _enrollMode == 2);
+    BOOL inPat = (_enrollMode == 3 || _enrollMode == 4);
+    BOOL showNativeWarn = _nativeScreenLockOn &&
+        baldur_touch_unlock_wants_native_screenlock_off(_store.enabled, _store.hasConfiguredUnlock, _store.lockOnWake);
+    _disableNativeLockBtn.hidden = !showNativeWarn;
+    CGFloat w = _win.frame.size.width;
+    if (showNativeWarn) {
+        _disableNativeLockBtn.frame = NSMakeRect(round(w * 0.5 - 156.0), 14.0, 148.0, 28.0);
+        _testBtn.frame = NSMakeRect(round(w * 0.5 + 8.0), 14.0, 148.0, 28.0);
+    } else {
+        _testBtn.frame = NSMakeRect(round((w - 144.0) * 0.5), 14.0, 144.0, 28.0);
+    }
+    if (!inPin && !inPat) {
+        if (showNativeWarn) {
+            _stageHintLbl.textColor = [NSColor colorWithSRGBRed:1.0 green:0.78 blue:0.35 alpha:0.96];
+            _stageHintLbl.stringValue = @"系统原生锁屏仍开启，请关闭以在唤醒时直接进入 PIN 解锁";
+        } else {
+            _stageHintLbl.textColor = [NSColor colorWithWhite:1.0 alpha:0.78];
+            _stageHintLbl.stringValue = @"密码使用 PBKDF2-SHA256 本地加盐存储，随时可用系统密码解锁";
+        }
+    }
+}
+
 - (void)refreshState {
     if (!_win) return;
     _enableSwitch.state = _store.enabled ? NSControlStateValueOn : NSControlStateValueOff;
@@ -2199,16 +2184,34 @@ typedef struct {
 
     BOOL inPin = (_enrollMode == 1 || _enrollMode == 2);
     BOOL inPat = (_enrollMode == 3 || _enrollMode == 4);
+    BOOL showNativeWarn = _nativeScreenLockOn &&
+        baldur_touch_unlock_wants_native_screenlock_off(_store.enabled, _store.hasConfiguredUnlock, _store.lockOnWake);
     _pinSetupPad.hidden = !inPin;
     _patSetupGrid.hidden = !inPat;
+    _disableNativeLockBtn.hidden = !showNativeWarn;
+    if (_win) {
+        CGFloat w = _win.frame.size.width;
+        if (showNativeWarn) {
+            _disableNativeLockBtn.frame = NSMakeRect(round(w * 0.5 - 156.0), 14.0, 148.0, 28.0);
+            _testBtn.frame = NSMakeRect(round(w * 0.5 + 8.0), 14.0, 148.0, 28.0);
+        } else {
+            _testBtn.frame = NSMakeRect(round((w - 144.0) * 0.5), 14.0, 144.0, 28.0);
+        }
+    }
     if (inPin) {
+        _stageHintLbl.textColor = [NSColor colorWithWhite:1.0 alpha:0.78];
         _stageHintLbl.stringValue = (_enrollMode == 1) ? @"请输入新的 4 位 PIN" : @"请再次输入 4 位 PIN 以确认";
         _pinSetupPad.promptText = _stageHintLbl.stringValue;
         _pinSetupPad.enteredLength = (NSInteger)_pinDraft.length;
         [_pinSetupPad setNeedsDisplay:YES];
     } else if (inPat) {
+        _stageHintLbl.textColor = [NSColor colorWithWhite:1.0 alpha:0.78];
         _stageHintLbl.stringValue = (_enrollMode == 3) ? @"请绘制 9 点解锁手势（至少连接 4 点）" : @"请再次绘制相同手势以确认";
+    } else if (showNativeWarn) {
+        _stageHintLbl.textColor = [NSColor colorWithSRGBRed:1.0 green:0.78 blue:0.35 alpha:0.96];
+        _stageHintLbl.stringValue = @"系统原生锁屏仍开启，请关闭以在唤醒时直接进入 PIN 解锁";
     } else {
+        _stageHintLbl.textColor = [NSColor colorWithWhite:1.0 alpha:0.78];
         _stageHintLbl.stringValue = @"密码使用 PBKDF2-SHA256 本地加盐存储，随时可用系统密码解锁";
     }
     if (self.onConfigChanged) self.onConfigChanged();
@@ -2351,11 +2354,17 @@ typedef struct {
     _patSetupGrid.onPatternCompleted = ^(NSString *pat, int cnt) { [weakSelf onEnrollPattern:pat count:cnt]; };
     [cv addSubview:_patSetupGrid];
 
-    // Bottom Test Lock button
-    NSButton *testBtn = [NSButton buttonWithTitle:@"立即锁屏测试" target:self action:@selector(testLockAction:)];
-    testBtn.bezelStyle = NSBezelStyleRounded;
-    testBtn.frame = NSMakeRect(round((w - 144.0) * 0.5), 14.0, 144.0, 28.0);
-    [cv addSubview:testBtn];
+    // Bottom action buttons (optional "关闭系统锁屏" + "立即锁屏测试")
+    _disableNativeLockBtn = [NSButton buttonWithTitle:@"关闭系统锁屏" target:self action:@selector(disableNativeLockAction:)];
+    _disableNativeLockBtn.bezelStyle = NSBezelStyleRounded;
+    _disableNativeLockBtn.frame = NSMakeRect(round(w * 0.5 - 156.0), 14.0, 148.0, 28.0);
+    _disableNativeLockBtn.hidden = YES;
+    [cv addSubview:_disableNativeLockBtn];
+
+    _testBtn = [NSButton buttonWithTitle:@"立即锁屏测试" target:self action:@selector(testLockAction:)];
+    _testBtn.bezelStyle = NSBezelStyleRounded;
+    _testBtn.frame = NSMakeRect(round((w - 144.0) * 0.5), 14.0, 144.0, 28.0);
+    [cv addSubview:_testBtn];
 
     [self refreshState];
     [NSApp activateIgnoringOtherApps:YES];
@@ -2477,6 +2486,11 @@ typedef struct {
     }
 }
 
+- (void)disableNativeLockAction:(id)sender {
+    (void)sender;
+    if (self.onDisableNativeScreenLockRequested) self.onDisableNativeScreenLockRequested();
+}
+
 - (void)testLockAction:(id)sender {
     (void)sender;
     [self close];
@@ -2490,6 +2504,8 @@ typedef struct {
     _win.delegate = nil;
     _pinSetupPad = nil;
     _patSetupGrid = nil;
+    _testBtn = nil;
+    _disableNativeLockBtn = nil;
     _container = nil;
     _glass = nil;
     _win = nil;

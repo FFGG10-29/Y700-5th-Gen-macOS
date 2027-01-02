@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -5,6 +6,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
+#include <limits.h>
+#include <sys/stat.h>
 
 #define SECTOR 4096
 
@@ -41,11 +44,70 @@ static int pread_all(int fd, uint8_t *buf, size_t n, off_t off) {
     size_t got = 0;
     while (got < n) {
         ssize_t r = pread(fd, buf + got, n - got, off + (off_t)got);
+        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) return -1;
         got += (size_t)r;
     }
     return 0;
 }
+
+/* Check before IBootControl changes the active slot. The tries counter is
+ * consumed by ABL, which a factory-empty B slot may never reach. */
+static int check_b_firmware(void) {
+    static const char *const names[] = {
+        "xbl_b", "xbl_config_b", "uefi_b", "abl_b", "tz_b", "init_boot_b"
+    };
+    static uint8_t sample[1024 * 1024];
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        char path[PATH_MAX];
+        snprintf(path, sizeof(path), "/dev/block/by-name/%s", names[i]);
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) { perror(path); return -1; }
+        struct stat st;
+        if (fstat(fd, &st) || !S_ISBLK(st.st_mode)) {
+            fprintf(stderr, "REFUSING: %s is not a block device\n", path);
+            close(fd);
+            return -1;
+        }
+        off_t size = lseek(fd, 0, SEEK_END);
+        size_t n = size > (off_t)sizeof(sample) ? sizeof(sample) : (size_t)size;
+        if (size < SECTOR || pread_all(fd, sample, n, 0) != 0) {
+            fprintf(stderr, "REFUSING: %s too small or unreadable\n", path);
+            close(fd);
+            return -1;
+        }
+        close(fd);
+        /* Detect a blank prefix, not firmware authenticity or compatibility. */
+        size_t j = 1;
+        while (j < n && sample[j] == sample[0]) j++;
+        if (j == n && (sample[0] == 0 || sample[0] == 0xff)) {
+            fprintf(stderr, "REFUSING: %s first %zu bytes are blank\n", path, n);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* The boot LUN can be enumerated differently across boots. Only print it
+ * once both distinct by-name links and their common parent are verified. */
+static int boot_lun(char *lun) {
+    const char *prefix = "/dev/block/sd";
+    char b[PATH_MAX];
+    struct stat sa, sb, parent;
+    if (!realpath("/dev/block/by-name/boot_a", lun) ||
+        !realpath("/dev/block/by-name/boot_b", b) ||
+        stat(lun, &sa) || stat(b, &sb) || !S_ISBLK(sa.st_mode) || !S_ISBLK(sb.st_mode) ||
+        sa.st_rdev == sb.st_rdev) return -1;
+    size_t n = strlen(prefix);
+    if (strncmp(lun, prefix, n) || lun[n] < 'a' || lun[n] > 'z') return -1;
+    n++;
+    if (strncmp(lun, b, n) || !lun[n] || !b[n] ||
+        strspn(lun + n, "0123456789") != strlen(lun + n) ||
+        strspn(b + n, "0123456789") != strlen(b + n)) return -1;
+    lun[n] = '\0';
+    return stat(lun, &parent) == 0 && S_ISBLK(parent.st_mode) ? 0 : -1;
+}
+
 static int pwrite_all(int fd, const uint8_t *buf, size_t n, off_t off) {
     size_t put = 0;
     while (put < n) {
@@ -57,8 +119,33 @@ static int pwrite_all(int fd, const uint8_t *buf, size_t n, off_t off) {
 }
 
 int main(int argc, char **argv) {
-    const char *dev = (argc > 1) ? argv[1] : "/dev/block/sde";
-    int dry = (argc > 2 && strcmp(argv[2], "--dry") == 0);
+    /* Older guards accept only --check-b-slot and ignore fsync/close errors
+     * on write. Let callers require the checked writer before changing slots.
+     * Write error checks themselves are unconditional. */
+    int check = (argc == 2 || (argc == 3 && strcmp(argv[2], "--require-sync") == 0)) &&
+                strcmp(argv[1], "--check-b-slot") == 0;
+    int dry = argc == 3 && strcmp(argv[2], "--dry") == 0;
+    if (!check && ((argc != 2 && !dry) || argv[1][0] == '-')) {
+        fprintf(stderr, "Usage: %s --check-b-slot [--require-sync] | DEVICE [--dry]\n", argv[0]);
+        return 1;
+    }
+
+    /* Also refuse direct writes to an unexpected LUN or a blank slot.
+     * A dry run can still inspect an offline GPT image. */
+    if (!dry) {
+        char lun[PATH_MAX];
+        if (boot_lun(lun) != 0) {
+            fprintf(stderr, "REFUSING: invalid boot_a/boot_b partition pair\n");
+            return 2;
+        }
+        if (!check && strcmp(argv[1], lun)) {
+            fprintf(stderr, "REFUSING: expected boot LUN %s, got %s\n", lun, argv[1]);
+            return 2;
+        }
+        if (check_b_firmware() != 0) return 2;
+        if (check) return puts(lun) < 0 ? 1 : 0;
+    }
+    const char *dev = argv[1];
 
     int fd = open(dev, dry ? O_RDONLY : O_RDWR);
     if (fd < 0) { perror("open"); return 1; }
@@ -165,8 +252,17 @@ int main(int argc, char **argv) {
         perror("write GPT");
         return 1;
     }
-    fsync(fd);
-    close(fd);
+    /* Delayed write errors can surface at either step. Always close once. */
+    int failed = 0;
+    if (fsync(fd) != 0) {
+        perror("fsync GPT");
+        failed = 1;
+    }
+    if (close(fd) != 0) {
+        perror("close GPT");
+        failed = 1;
+    }
+    if (failed) return 1;
     printf("SET_TRIES1_OK! Next boot -> Slot B (once), following reboot -> auto fallback to Slot A!\n");
     return 0;
 }

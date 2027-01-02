@@ -136,9 +136,9 @@ static void testDcvsAndBwDcvsOnSm8850() {
     uint32_t mhz[kBaldurGpuOppMaxCount + 1u] = {};
     for (uint32_t i = 0; i < kBaldurGpuOppMaxCount; ++i) mhz[i + 1u] = kBaldurGpuOppsAll[i].mhz;
     const uint32_t maxOpp = kBaldurGpuOppMaxCount;
-    const uint32_t uiFloor = gpuOppForMhz(mhz, maxOpp, 578u);
+    const uint32_t uiFloor = gpuOppForMhz(mhz, maxOpp, kBaldurGpuUiFloorMhz);
     const uint32_t bwFloor = gpuOppForMhz(mhz, maxOpp, 826u);
-    assert(uiFloor == 10u && mhz[uiFloor] == 578u);
+    assert(uiFloor == 6u && mhz[uiFloor] == 382u);
     assert(bwFloor == 13u && mhz[bwFloor] == 826u);
 
     GpuDcvsState st = {};
@@ -155,10 +155,15 @@ static void testDcvsAndBwDcvsOnSm8850() {
     }
     assert(opp == 1u && mhz[opp] == 160u);
 
-    // 2. Touch/UI active -> jumps immediately to 578 MHz UI floor (OPP 10, NOT 342 MHz OPP 5!)
+    // 2. Touch/UI active -> jumps immediately to 382 MHz UI floor (OPP 6), and light 35% UI load stays at 382 MHz with 75% target util
     nowMs += 16ULL;
-    opp = gpuDcvsStep(mhz, st, 1000000ULL, span, true, true, 480, false, 0u, nowMs, 50u, 850, 750, caps);
-    assert(opp == uiFloor && mhz[opp] == 578u);
+    opp = gpuDcvsStep(mhz, st, 1000000ULL, span, true, true, 480, false, 0u, nowMs, kBaldurGpuUiUtilPct, 850, 750, caps);
+    assert(opp == uiFloor && mhz[opp] == 382u);
+    for (int i = 0; i < 4; ++i) {
+        nowMs += 16ULL;
+        opp = gpuDcvsStep(mhz, st, (span * 35ULL) / 100ULL, span, true, true, 480, false, 0u, nowMs, kBaldurGpuUiUtilPct, 850, 750, caps);
+        assert(opp == uiFloor && mhz[opp] == 382u);
+    }
 
     // 3. Sustained 98% GPU load (4 ticks = 64ms >= 50ms) -> boosts all the way to 1300 MHz (OPP 19)
     for (int i = 0; i < 4; ++i) {
@@ -167,19 +172,46 @@ static void testDcvsAndBwDcvsOnSm8850() {
     }
     assert(opp == maxOpp && mhz[opp] == 1300u);
 
-    // 4. Thermal protection: at 88 C (pressure 1, passive >= 85 C), GPU caps <= 826 MHz!
+    // 4. External ceiling ("sm8750-gpu-ceiling"): multi-client slot arbitration + persistent DCVS cap until lifted
+    GpuCeilingSlots slots = {};
+    bool changed = false;
+    assert(!slots.set(kGpuCeilingClients, 607000u, &changed) && !changed); // out-of-range client rejected
+    assert(slots.set(1u, 607000u, &changed) && changed && slots.effectiveKhz == 607000u); // Sm8750Policy LPM 607 MHz
+    assert(slots.set(0u, 902000u, &changed) && !changed && slots.effectiveKhz == 607000u); // Thermal higher cap keeps 607 MHz
+    st.externalCapOpp = gpuCapOppForKhz(mhz, maxOpp, slots.effectiveKhz);
+    assert(st.externalCapOpp == 10u && mhz[st.externalCapOpp] == 578u); // <= 607 MHz
+    for (int i = 0; i < 4; ++i) {
+        nowMs += 16ULL;
+        opp = gpuDcvsStep(mhz, st, (span * 98ULL) / 100ULL, span, true, false, 600, false, 0u, nowMs, 85u, 850, 750, caps);
+        assert(opp <= st.externalCapOpp && mhz[opp] <= 607u);
+    }
+    // Lifting policy slot leaves thermal 902 MHz slot active
+    assert(slots.set(1u, 0u, &changed) && changed && slots.effectiveKhz == 902000u);
+    st.externalCapOpp = gpuCapOppForKhz(mhz, maxOpp, slots.effectiveKhz);
+    nowMs += 16ULL;
+    opp = gpuDcvsStep(mhz, st, (span * 98ULL) / 100ULL, span, true, false, 600, false, 0u, nowMs, 85u, 850, 750, caps);
+    assert(opp == 14u && mhz[opp] == 902u);
+    // Lifting thermal slot restores full 1300 MHz
+    assert(slots.set(0u, 0u, &changed) && changed && slots.effectiveKhz == 0u);
+    st.externalCapOpp = gpuCapOppForKhz(mhz, maxOpp, slots.effectiveKhz);
+    assert(st.externalCapOpp == 0u);
+    nowMs += 16ULL;
+    opp = gpuDcvsStep(mhz, st, (span * 98ULL) / 100ULL, span, true, false, 600, false, 0u, nowMs, 85u, 850, 750, caps);
+    assert(opp == maxOpp && mhz[opp] == 1300u);
+
+    // 5. Thermal protection: at 88 C (pressure 1, passive >= 85 C), GPU caps <= 826 MHz!
     nowMs += 100ULL;
     opp = gpuDcvsStep(mhz, st, (span * 98ULL) / 100ULL, span, true, false, 880, true,
                       baldurGpuThermalPressure(880), nowMs, 85u, 850, 750, caps);
     assert(mhz[opp] <= 826u);
 
-    // 5. Critical 115 C -> immediate emergency floor to 160 MHz (OPP 1)
+    // 6. Critical 115 C -> immediate emergency floor to 160 MHz (OPP 1)
     nowMs += 100ULL;
     opp = gpuDcvsStep(mhz, st, (span * 98ULL) / 100ULL, span, true, false, 1150, true,
                       baldurGpuThermalPressure(1150), nowMs, 85u, 850, 750, caps);
     assert(opp == 1u && mhz[opp] == 160u);
 
-    // 6. BW-DCVS sustained memory-bound workload caps GX to bwFloor (826 MHz) while keeping max DDR bus (11)
+    // 7. BW-DCVS sustained memory-bound workload caps GX to bwFloor (826 MHz) while keeping max DDR bus (11)
     GpuBwDcvsState bst = {};
     bst.init();
     uint32_t outCap = maxOpp, outBw = 0u, outAb = 0u;
@@ -319,12 +351,17 @@ static void testHangRecoveryGuard() {
     const uint32_t genBefore = g.snapshotHfiGen();
     const uint32_t genDuring = g.beginRecovery(&apiUp);
     assert(!apiUp);
+    assert(g.isRecovering());
+    assert(g.statusEffectivelyUp(apiUp));
     assert(genDuring == genBefore + 1u);
     assert(!g.effectiveIfpcWant(&ifpcWant));
     assert(ifpcWant == 1u); // user/policy desire preserved, only suppressed
     // Policy disables IFPC mid-recovery; endRecovery() must honor that disable.
     __atomic_store_n(&ifpcWant, 0u, __ATOMIC_RELEASE);
     g.endRecovery(true);
+    assert(!g.isRecovering());
+    assert(!g.statusEffectivelyUp(false));
+    assert(g.statusEffectivelyUp(true));
     assert(!g.gateClosed());
     assert(!g.effectiveIfpcWant(&ifpcWant));
     assert(ifpcWant == 0u);
@@ -548,6 +585,46 @@ static void testGpuIdleBackoffAndUchePolicy() {
     assert(submitNeedsUcheFlush(1u, true));
     assert(!submitNeedsUcheFlush(0u, false));
     assert(submitNeedsUcheFlush(0u, true));
+
+    // 7. Zero HFI MINBW ping-pong under gpu-ifpc=1 (fast), gpu-minbw=0 while idle >= 80 ms
+    uint32_t mhz[kBaldurGpuOppMaxCount + 1u] = {};
+    for (uint32_t i = 0; i < kBaldurGpuOppMaxCount; ++i) mhz[i + 1u] = kBaldurGpuOppsAll[i].mhz;
+    GpuDcvsState dcvs = {};
+    dcvs.init(1u, kBaldurGpuOppMaxCount, gpuOppForMhz(mhz, kBaldurGpuOppMaxCount, kBaldurGpuUiFloorMhz));
+    const uint64_t span = 16000000ULL;
+    uint64_t nowMs = 2000ULL;
+    bool minbwActive = false;
+    uint32_t transitions = 0u;
+    for (int tick = 0; tick < 200; ++tick) {
+        nowMs += 16ULL;
+        const uint32_t prevOpp = dcvs.curOpp;
+        const uint32_t nextOpp = gpuDcvsStep(mhz, dcvs, 0ULL, span, false, false, 450, false, 0u, nowMs);
+        // Simulate gpuIfpcTick() entering MINBW once idle >= 80 ms
+        if (!minbwActive && dcvs.idleMs >= 80ULL) {
+            minbwActive = true;
+            dcvs.curOpp = 1u;
+            transitions++;
+        }
+        const MinBwTransitionInput mbwIn = {
+            minbwActive, false /* gpu-minbw=0 */, true /* gpu-ifpc=1 */, true /* fast */,
+            nextOpp == prevOpp, false, false, dcvs.idleMs,
+        };
+        const bool effMinBw = computeEffectiveMinBw(mbwIn);
+        if (effMinBw != minbwActive) {
+            minbwActive = effMinBw;
+            transitions++;
+        }
+        assert(!minbwActive || effMinBw);
+    }
+    // Exactly 1 transition (entering MINBW at 80 ms) and zero ping-pong over 200 idle ticks!
+    assert(minbwActive && transitions == 1u);
+
+    // Exiting idle (fence moved, UI active, non-zero busy -> idleMs==0, or IFPC disabled) clears MINBW cleanly
+    assert(!computeEffectiveMinBw({true, false, true, true, true, true, false, 160ULL}));
+    assert(!computeEffectiveMinBw({true, false, true, true, true, false, true, 160ULL}));
+    assert(!computeEffectiveMinBw({true, false, true, true, true, false, false, 0ULL}));
+    assert(!computeEffectiveMinBw({true, false, false, true, true, false, false, 160ULL}));
+    assert(!computeEffectiveMinBw({true, false, true, true, false, false, false, 160ULL}));
 }
 
 int main() {

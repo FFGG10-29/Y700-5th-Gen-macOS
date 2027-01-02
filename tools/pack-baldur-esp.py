@@ -4,6 +4,7 @@
 
 Stages:
   - EFI/UniXNU/unixnu.toml
+  - EFI/UniXNU/Drivers/ (buttons and bilingual picker with RGB assets for full images)
   - EFI/UniXNU/Payloads/kernel.macho             (prelinked macOS 27.3 mac17j kernelcollection.bin)
   - EFI/UniXNU/Payloads/kernel.macho.adt         (SM8850 baldur ADT with UFS 4.1, GOP, APFS UUIDs, TrustCache, asmb)
   - EFI/UniXNU/Payloads/kernel.macho.trustcache  (Apple Static + Cryptex TrustCache)
@@ -37,6 +38,16 @@ LOW_2G_OUTSIDE_SPANS: tuple[tuple[int, int], ...] = (
     (0xC2200000, 0x15600000),  # 342 MiB (above ramoops 0xC2000000..0xC20C0000 with guard)
     (0xDFE00000, 0x0E200000),  # 226 MiB (0xEE000000..0xF0000000 reserved for 32 MiB ext DP scanout)
 )
+# Verified 2 MiB-aligned free HLOS RAM spans below 4 GiB from live-fdt-24gb.dtb (baldur-memory-24gb.json,
+# SM8850P_24+1024_13): splits 0xC2200000..0xD7800000 around Gunyah hypervisor_extended_heap_region@0xc3dd0000
+# (0xC3DD0000..0xC4800000, no-map), adopting 622 MiB total into XNU VM.
+LOW_2G_OUTSIDE_SPANS_24GB: tuple[tuple[int, int], ...] = (
+    (0x9D000000, 0x02C00000),  # 44 MiB
+    (0xA5A00000, 0x01600000),  # 22 MiB
+    (0xC2200000, 0x01A00000),  # 26 MiB (above ramoops 0xC2000000..0xC20C0000, below hyp_ext_heap 0xC3DD0000)
+    (0xC4800000, 0x13000000),  # 304 MiB (above hyp_ext_heap 0xC3DD0000..0xC4800000, below xbl_ramdump 0xD7800000)
+    (0xDFE00000, 0x0E200000),  # 226 MiB (0xEE000000..0xF0000000 reserved for 32 MiB ext DP scanout)
+)
 LOW_2G_OUTSIDE_SPANS_NO_EXT_DP: tuple[tuple[int, int], ...] = (
     (0x9D000000, 0x02C00000),  # 44 MiB
     (0xA5A00000, 0x01600000),  # 22 MiB
@@ -47,6 +58,20 @@ EXT_DP_SCANOUT_BASE = 0xEE000000
 EXT_DP_SCANOUT_SIZE = 0x02000000  # 32 MiB: fits 3072x1920x4 (22.5 MiB) & 3840x2160x4 (31.6 MiB)
 
 RAM_PROFILES: dict[int, dict[str, object]] = {
+    24: {
+        # 24 GB TB-323FU (24+1024): low 2 GiB (0x80000000..0x100000000) + high 22 GiB (0x880000000..0xE00000000).
+        # Clean contiguous high-DDR bank above 0x8C0000000 is 21 GiB (0x540000000);
+        # 20.9375 GiB (0x53C000000) managed window leaves 64 MiB top-down headroom for UEFI DXE,
+        # plus 622 MiB adopted from low 2 GiB via darwinboot-memory-outside (~21.54 GiB usable).
+        # Requires matching 24 GB UEFI boot_b (RAM_High_21G @ 0x8C0000000 + 0x540000000, DarwinWindowSizeValid <= 24 GiB).
+        "dts_reg": "<0x8 0xc0000000 0x5 0x40000000>",
+        "dram_size": 0x540000000,
+        "total_dram_size": 0x600000000,
+        "dram_banks": [(0x80000000, 0x80000000), (0x880000000, 0x580000000)],
+        "owned_memory_size": 0x53C000000,
+        "outside": LOW_2G_OUTSIDE_SPANS_24GB,
+        "outside_kept": [(0xC3DD0000, 0x00A30000), (0x8C0000000, 0x140000000), (0xA00000000, 0x400000000)],
+    },
     16: {
         # 16 GB TB-323FU: low 2 GiB (0x80000000..0x100000000) + high 14 GiB (0x880000000..0xC00000000).
         # Clean contiguous high-DDR bank above 0x8C0000000 is 13 GiB (0x340000000);
@@ -88,41 +113,37 @@ def main() -> None:
     ap.add_argument("--volumes-dir", type=Path, default=ROOT / "build/macos-volumes/volumes")
     ap.add_argument("--output", type=Path, default=None)
     ap.add_argument("--ram-gb", type=int, choices=sorted(RAM_PROFILES), default=16,
-                    help="Target TB-323FU RAM variant in GiB (16 = 12.75 GiB window, 12 = 8.75 GiB window)")
+                    help="Target TB-323FU RAM variant in GiB (12 = 8.94 GiB, 16 = 12.94 GiB, 24 = 20.94 GiB main window + low-2G outside)")
     ap.add_argument("--unique-chip-id", default="0000000042414C44")
     ap.add_argument("--reset-after", type=int, default=0, help="Auto-reset seconds (0 = continuous)")
-    ap.add_argument("--macos-only", action="store_true",
-                    help="Single-OS macOS boot: default timeout=0 and omit Android menu entry")
-    ap.add_argument("--boot-timeout", type=int, default=None,
-                    help="UniXNU boot menu timeout in seconds (default: 0 with --macos-only, else 5)")
     ap.add_argument("--power-profile", choices=("stock", "balanced", "aggressive"), default="balanced",
                     help="Power-saving preset: balanced (default: ufs-suspend/panel-sleep/wifi-link + ufs-ahit=10), stock (upstream defaults), aggressive (+ buttons-sleep/wifi-sleepoff/gpu-minbw)")
     ap.add_argument("--with", dest="with_drivers", action="append", default=[],
-                    choices=("torch", "camera", "camera-no-reserve", "panel-sleep", "dpu-flip", "wifi-link", "ufs-suspend", "buttons-sleep", "wifi-sleepoff", "gpu-minbw", "gpu-abq", "cpuidle-cluster", "cpuidle-usb-guard", "awdl"),
-                    help="Turn on this opt-in driver or power feature, off by default (repeatable)")
-    ap.add_argument("--ufs-ahit", type=int, default=None,
-                    help="Opt-in UFS auto-hibernate idle timer in ms (native-ufs-ahit=MS, 1..100000; 0 = off)")
-    ap.add_argument("--charge-limit", type=int, default=80,
-                    help="Bypass charge limit percentage (baldur-charge-limit=N, 55..100; 0 = off; default: 80)")
+                    choices=("torch", "camera", "camera-no-reserve", "panel-sleep", "wifi-link", "ufs-suspend", "buttons-sleep",
+                             "wifi-sleepoff", "touch-dt2w", "dpu-flip", "gpu-minbw", "gpu-abq", "cpuidle-cluster",
+                             "cpuidle-usb-guard", "awdl"),
+                    help="Turn on this opt-in driver or power feature (repeatable; awdl re-enables AWDL VDEV 1)")
+    ap.add_argument("--ufs-ahit", type=int, default=5,
+                    help="UFS auto-hibernate idle timer in ms (native-ufs-ahit=MS, 1..100000; default 5, 0 = off)")
     ap.add_argument("--vm-compressor", type=int, choices=(2, 4), default=4,
                     help="XNU vm_compressor mode: 4 = RAM compression + encrypted swap (default), 2 = RAM compression only (no swap)")
     ap.add_argument("--panic-on-crash-disabled", action="store_true",
                     help="Append panic_on_crash_disabled=1 (dev/debug only; omitted by default for daily use)")
-    ap.add_argument("--without", action="append", default=[], choices=("sdhc", "sdhc-write", "sdhc-200mhz", "gpu-ifpc", "ext-dp", "restart-menu"),
-                    help="Leave out this boot argument, so it stays off (repeatable)")
+    ap.add_argument("--charge-limit", type=int, default=80,
+                    help="Bypass charge limit percentage (baldur-charge-limit=N, 55..100; 0 = off; default: 80)")
+    ap.add_argument("--without", action="append", default=[],
+                    choices=("sdhc", "sdhc-rw", "sdhc-write", "sdhc-200mhz", "gpu-ifpc", "gpu-minbw", "panel-sleep",
+                             "dp-rgb10", "dp-audio", "backlight-auto", "audio-idle-quiesce", "haptics", "ring",
+                             "boot-gui", "menu-memory", "ext-dp", "restart-menu"),
+                    help="Disable a default feature (repeatable). boot-gui restores UniXNU. "
+                         "menu-memory omits the TB323FU SDAM2 preference marker. "
+                         "restart-menu omits baldur-menu=1; ext-dp reclaims 32 MiB ext DP scanout.")
     ap.add_argument("--trustcache", type=Path, default=None, help="Override trustcache path")
     ap.add_argument("--project-image", type=Path, default=None, help="Packed APFS project image appended to scratch-disk.img")
     ap.add_argument("--usb-mode", choices=("dual-role", "host", "device"), default="dual-role",
                     help="USB controller policy: dual-role (DWC3 CDC-NCM + AppleUSBXHCI handoff), host (standalone), or device (CDC-NCM only)")
     args = ap.parse_args()
 
-    if args.boot_timeout is None:
-        args.boot_timeout = 0 if args.macos_only else 5
-    if args.boot_timeout < 0:
-        raise SystemExit("--boot-timeout must be >= 0")
-
-    if args.ufs_ahit is None:
-        args.ufs_ahit = 10 if args.power_profile in ("balanced", "aggressive") else 0
     if args.ufs_ahit != 0 and not (1 <= args.ufs_ahit <= 100000):
         raise SystemExit("--ufs-ahit must be 0 (off) or in 1..100000 ms")
     if args.charge_limit != 0 and not (55 <= args.charge_limit <= 100):
@@ -144,6 +165,20 @@ def main() -> None:
     for p in (args.kernel, disk_json, trustcache, scratch):
         if not p.is_file():
             raise SystemExit(f"Missing required input: {p}")
+
+    buttons_efi = ROOT / "build/uefi/BaldurButtonsDxe.efi"
+    gui_dir = ROOT / "tools/baldur-boot-gui"
+    picker_efi = gui_dir / "BaldurBootGui.efi"
+    picker_assets = gui_dir / "src/menu_assets.rgb"
+    # Keep minimal, kernel-only images on the original UniXNU path.
+    use_gui = project_image is not None and "boot-gui" not in args.without
+    if use_gui:
+        for driver in (buttons_efi, picker_efi):
+            if not driver.is_file() or driver.stat().st_size == 0:
+                raise SystemExit(f"Missing or empty boot driver: {driver} (use --without boot-gui for UniXNU)")
+        # Match deploy_picker.sh's RGB888 layout check before building either RAM variant.
+        if not picker_assets.is_file() or picker_assets.stat().st_size != 24_206_562:
+            raise SystemExit(f"Missing or invalid menu assets: {picker_assets}")
 
     meta = json.loads(disk_json.read_text(encoding="utf-8"))
     vols = {v["name"]: v for v in meta["main"]["volumes"]}
@@ -181,8 +216,9 @@ def main() -> None:
     gop = tomllib.loads((ROOT / "boards/baldur/gop.toml").read_text(encoding="utf-8"))
 
     # Match target RAM variant clean high-DDR span above 0x8C0000000:
-    # - 16 GB: 13 GiB (0x340000000) bank, 12.75 GiB (0x330000000) managed window
-    # - 12 GB:  9 GiB (0x240000000) bank,  8.75 GiB (0x230000000) managed window
+    # - 24 GB: 21 GiB (0x540000000) bank, 20.9375 GiB (0x53C000000) managed window
+    # - 16 GB: 13 GiB (0x340000000) bank, 12.9375 GiB (0x33C000000) managed window
+    # - 12 GB:  9 GiB (0x240000000) bank,  8.9375 GiB (0x23C000000) managed window
     dram_size = int(ram_cfg["dram_size"])
     owned_size = int(ram_cfg["owned_memory_size"])
     board.setdefault("payload", {})["dram_size"] = hex(dram_size)
@@ -220,8 +256,9 @@ def main() -> None:
     cpuidle_level = 2 if "cpuidle-cluster" in with_set else 1
     buttons_sleep_val = 1 if "buttons-sleep" in with_set else 0
     wifi_sleepoff_val = 1 if "wifi-sleepoff" in with_set else 2
+    touch_dt2w_val = 1 if "touch-dt2w" in with_set else 0
     ext_dp_enabled = "ext-dp" not in args.without
-    outside_spans = LOW_2G_OUTSIDE_SPANS if ext_dp_enabled else LOW_2G_OUTSIDE_SPANS_NO_EXT_DP
+    outside_spans = (LOW_2G_OUTSIDE_SPANS if ext_dp_enabled else LOW_2G_OUTSIDE_SPANS_NO_EXT_DP) if args.ram_gb != 24 else ram_cfg["outside"]
 
     adt = board.setdefault("adt", {})
     adt.setdefault("root", {}).setdefault("string", {}).update({
@@ -242,7 +279,7 @@ def main() -> None:
         "baldur-boot-args": (
             f"vm_compressor={args.vm_compressor} droidvm-timebase-hz=24000000 "
             + ("panic_on_crash_disabled=1 " if args.panic_on_crash_disabled else "")
-            + "native-gop-display-status=1 native-gop-display-builtin=1 native-gop-display-copy=3 native-gop-display-hz=165"
+            + "native-gop-display-status=1 native-gop-display-builtin=1 native-gop-display-copy=3 native-gop-display-hz=165 stdio-log=WindowServer"
             + (
                 " project-image=1 gpuprobe=0xf7 iceagx_client=1 baldur-touch=1"
                 " baldur-adsp=1 baldur-battery=1 sm8750-sensors=4 sm8750-sensors-axes=a-x+y+z sm8750-rotate=3"
@@ -251,7 +288,7 @@ def main() -> None:
                 + ("" if "awdl" in with_set else " sm8750-wifi-awdl=0")
                 + " baldur-bt=1 sm8750-bt=1"
                 " sm8750-rtc=1 baldur-thermal=1 baldur-cpufreq=1"
-                f" baldur-cpuidle={cpuidle_level} baldur-s2idle=1 baldur-s2idle-state=1 baldur-buttons-sleep={buttons_sleep_val} sm8750-wifi-sleepoff={wifi_sleepoff_val}"
+                f" baldur-cpuidle={cpuidle_level} baldur-s2idle=1 baldur-s2idle-state=1 baldur-buttons-sleep={buttons_sleep_val} sm8750-wifi-sleepoff={wifi_sleepoff_val} baldur-touch-dt2w={touch_dt2w_val}"
                 + (f" baldur-charge-limit={args.charge_limit}" if args.charge_limit > 0 else "")
                 + " baldur-port-events=1"
                 + (
@@ -275,9 +312,15 @@ def main() -> None:
                     ("cpuidle-cluster", "baldur-cpuidle-allow-cluster=2"),
                     ("cpuidle-usb-guard", "baldur-cpuidle-usb-guard=1"),
                 ) if name in with_set)
+                + ("" if "dp-rgb10" in args.without else " baldur-dp-rgb10=1")
+                + ("" if "dp-audio" in args.without else " baldur-dp-audio=1")
+                + ("" if "backlight-auto" in args.without else " baldur-backlight-auto=1")
+                + ("" if "audio-idle-quiesce" in args.without else " baldur-audio-idle-quiesce=1")
+                + ("" if "haptics" in args.without else " baldur-haptics=2")
+                + ("" if "ring" in args.without else " baldur-ring=2")
                 + (f" native-ufs-ahit={args.ufs_ahit}" if args.ufs_ahit > 0 else "")
-                + ("" if "sdhc" in args.without else " baldur-sdhc=1")
-                + (" baldur-sdhc-ro=1" if "sdhc-write" in args.without else "")
+                + ("" if "sdhc" in args.without else
+                   (" baldur-sdhc=1" + ("" if ("sdhc-rw" in args.without or "sdhc-write" in args.without) else " baldur-sdhc-rw=1")))
                 + (" baldur-sdhc-200mhz=0" if "sdhc-200mhz" in args.without else "")
                 + usb_mode_args
                 # The GMU takes the power off the GPU core between two frames, as Android's kernel lets it.
@@ -399,16 +442,26 @@ def main() -> None:
         darwin_dir.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(sensors_pack, darwin_dir / "baldur-sensors.pack")
 
-    buttons_efi = ROOT / "build/uefi/BaldurButtonsDxe.efi"
+    drv_dir = stage_dir / "EFI/UniXNU/Drivers"
     driver_toml = ""
     if buttons_efi.is_file():
-        drv_dir = stage_dir / "EFI/UniXNU/Drivers"
         drv_dir.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(buttons_efi, drv_dir / "BaldurButtonsDxe.efi")
         driver_toml = (
             '[[driver]]\n'
             'path = "Drivers/BaldurButtonsDxe.efi"\n'
             'connect = true\n'
+        )
+
+    if use_gui:
+        shutil.copyfile(picker_efi, drv_dir / picker_efi.name)
+        shutil.copyfile(picker_assets, drv_dir / picker_assets.name)
+        if "menu-memory" not in args.without:
+            (stage_dir / "EFI/UniXNU/baldur_pref.cfg").write_bytes(b"TB323FU-SDAM2-v1\n")
+        driver_toml += (
+            '[[driver]]\n'
+            'path = "Drivers/BaldurBootGui.efi"\n'
+            'connect = false\n'
         )
 
     # Keep unixnu.toml args strictly under 255 bytes (UniXNU parser limit);
@@ -435,62 +488,35 @@ def main() -> None:
                 f"(end={idx + len(flag) if idx >= 0 else -1}, total={len(merged_boot_args)})"
             )
 
-    debug_boot_args = boot_args + " stdio-log=WindowServer -v"
-    assert len(debug_boot_args) < 250, f"unixnu.toml debug_boot_args too long ({len(debug_boot_args)} B)"
-
-    android_entry = "" if args.macos_only else (
-        '\n[[entry]]\n'
-        'id = "android"\n'
-        'title = "Android (Slot A)"\n'
-        'type = "action"\n'
-        'action = "android"\n'
-    )
     unixnu_toml = (
         'version = 1\n'
-        '\n[boot]\n'
+        '[boot]\n'
+        f'timeout = {0 if use_gui else 5}\n'
         'default = "macos"\n'
-        f'timeout = {args.boot_timeout}\n'
-        'fallback_timeout = 15\n'
-        'connect_all = true\n'
-        '\n[ui]\n'
-        'title = "Lenovo Legion Tab Y700 5th Gen"\n'
-        'console = "graphics"\n'
-        'layout = "auto"\n'
-        '\n[kits]\n'
+        '[kits]\n'
         'autoload = false\n'
-        + (('\n' + driver_toml) if driver_toml else '') +
-        '\n[[entry]]\n'
+        + driver_toml +
+        '[[entry]]\n'
         'id = "macos"\n'
         'title = "macOS 27.3 (Y700 5th Gen)"\n'
         'type = "xnu"\n'
         'path = "Payloads/kernel.macho"\n'
         'initrd = "Payloads/scratch-disk.img"\n'
         f'args = "{boot_args}"\n'
-        '\n[[entry]]\n'
-        'id = "macos-debug"\n'
-        'title = "macOS 27.3 (Debug / Verbose)"\n'
-        'type = "xnu"\n'
-        'path = "Payloads/kernel.macho"\n'
-        'initrd = "Payloads/scratch-disk.img"\n'
-        f'args = "{debug_boot_args}"\n'
-        + android_entry +
-        '\n[[entry]]\n'
-        'id = "reset"\n'
-        'title = "Restart"\n'
-        'type = "action"\n'
-        'action = "reset"\n'
-        '\n[[entry]]\n'
-        'id = "shutdown"\n'
-        'title = "Power off"\n'
-        'type = "action"\n'
-        'action = "shutdown"\n'
-        '\n[[entry]]\n'
-        'id = "fastboot"\n'
-        'title = "Fastboot"\n'
-        'type = "action"\n'
-        'action = "fastboot"\n'
     )
-    tomllib.loads(unixnu_toml)
+    if not use_gui:
+        unixnu_toml += (
+            '[[entry]]\n'
+            'id = "android"\n'
+            'title = "Restart to Android"\n'
+            'type = "action"\n'
+            'action = "reset"\n'
+            '[[entry]]\n'
+            'id = "shutdown"\n'
+            'title = "Shutdown"\n'
+            'type = "action"\n'
+            'action = "shutdown"\n'
+        )
     (stage_dir / "EFI/UniXNU/unixnu.toml").write_text(unixnu_toml, encoding="utf-8")
 
     # 4. Build 1 GiB FAT32 image with 4096-byte sectors (exact match for UFS LUN0 sda15)

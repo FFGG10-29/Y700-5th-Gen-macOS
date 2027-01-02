@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.baldur.pen-bridge</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/opt/baldur/libexec/baldur-pen-bridge</string>
+    </array>
+    <key>StandardOutPath</key>
+    <string>/var/log/baldur-pen-bridge.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/baldur-pen-bridge.log</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>3</integer>
+</dict>
+</plist>

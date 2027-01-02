@@ -1,0 +1,28 @@
+{
+  "copyright": "Copyright © 2026 Y700 macOS contributors",
+  "name": "BaldurRing",
+  "bundle": "org.baldur.driver.BaldurRing",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/BaldurRing/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "org.baldur.driver.Sm8750Gpu": "1.0.0",
+    "org.baldur.driver.Sm8750Dp": "1.0.0",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0"
+  },
+  "personalities": {
+    "BaldurRing": {
+      "CFBundleIdentifier": "org.baldur.driver.BaldurRing",
+      "IOClass": "BaldurRing",
+      "IOProviderClass": "IOResources",
+      "IOProbeScore": 100,
+      "IOMatchCategory": "BaldurRing"
+    }
+  }
+}

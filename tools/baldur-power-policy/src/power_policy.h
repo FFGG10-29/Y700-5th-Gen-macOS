@@ -29,6 +29,8 @@ typedef struct BaldurPowerConfig {
   int acSkinPerfEnterMc;
   int acSkinQuietEnterMc;
   int acSkinQuietExitMc;
+  int acPerfCpuBusyPct;
+  int acPerfGpuBusyPct;
   unsigned acPollSec;
   unsigned batPollSec;
   unsigned wifiFixSec;
@@ -45,6 +47,8 @@ typedef struct BaldurPowerInput {
   int skinMc; // millidegrees C (0 if unavailable or not sampled)
   BaldurPowerMode prevMode;
   bool prevHotInputSuspended;
+  int cpuBusyPct; // 0..100 system CPU busy % over last poll
+  int gpuBusyPct; // 0..100 GPU utilization % over last poll
 } BaldurPowerInput;
 
 typedef struct BaldurPowerDecision {
@@ -79,13 +83,15 @@ static inline const char *baldurPowerModeName(BaldurPowerMode m) {
 }
 
 static inline void baldurPowerPolicyDefaults(BaldurPowerConfig *cfg) {
-  cfg->lpmCap0Khz = 1113600;
-  cfg->lpmCap1Khz = 1382400;
+  cfg->lpmCap0Khz = 1900800;
+  cfg->lpmCap1Khz = 1958400;
   cfg->acThermalAdaptive = true;
   cfg->acSkinPerfExitMc = 45000;
   cfg->acSkinPerfEnterMc = 43000;
   cfg->acSkinQuietEnterMc = 50000;
   cfg->acSkinQuietExitMc = 47000;
+  cfg->acPerfCpuBusyPct = 40;
+  cfg->acPerfGpuBusyPct = 50;
   cfg->acPollSec = 2u;
   cfg->batPollSec = 5u;
   cfg->wifiFixSec = 15u;
@@ -126,6 +132,14 @@ static inline bool baldurPowerPolicyApplyKV(BaldurPowerConfig *cfg,
     cfg->acSkinQuietExitMc = baldurPwrClampInt(atoi(val), 25000, 75000);
     return true;
   }
+  if (strcmp(key, "AC_PERF_CPU_PCT") == 0) {
+    cfg->acPerfCpuBusyPct = baldurPwrClampInt(atoi(val), 10, 100);
+    return true;
+  }
+  if (strcmp(key, "AC_PERF_GPU_PCT") == 0) {
+    cfg->acPerfGpuBusyPct = baldurPwrClampInt(atoi(val), 10, 100);
+    return true;
+  }
   if (strcmp(key, "POLL_INTERVAL") == 0) {
     cfg->acPollSec = baldurPwrClampUint((unsigned)atoi(val), 1u, 60u);
     return true;
@@ -164,27 +178,36 @@ static inline bool baldurPowerNeedsSkinSample(const BaldurPowerConfig *cfg,
   return false;
 }
 
+static inline bool baldurAcWorkloadHeavy(const BaldurPowerConfig *cfg,
+                                         int cpuBusyPct,
+                                         int gpuBusyPct) {
+  if (!cfg) return false;
+  return (cpuBusyPct >= cfg->acPerfCpuBusyPct) || (gpuBusyPct >= cfg->acPerfGpuBusyPct);
+}
+
 static inline BaldurPowerMode baldurPickAcMode(const BaldurPowerConfig *cfg,
                                                int skinMc,
+                                               bool heavyLoad,
                                                BaldurPowerMode prev) {
-  if (!cfg->acThermalAdaptive) return BALDUR_MODE_AC_BAL;
+  if (!cfg->acThermalAdaptive || skinMc <= 0) return BALDUR_MODE_AC_BAL;
   switch (prev) {
     case BALDUR_MODE_AC_PERF:
       if (skinMc >= cfg->acSkinQuietEnterMc) return BALDUR_MODE_AC_QUIET;
-      if (skinMc >= cfg->acSkinPerfExitMc) return BALDUR_MODE_AC_BAL;
+      if (!heavyLoad || skinMc >= cfg->acSkinPerfExitMc) return BALDUR_MODE_AC_BAL;
       return BALDUR_MODE_AC_PERF;
     case BALDUR_MODE_AC_BAL:
       if (skinMc >= cfg->acSkinQuietEnterMc) return BALDUR_MODE_AC_QUIET;
-      if (skinMc < cfg->acSkinPerfEnterMc) return BALDUR_MODE_AC_PERF;
+      if (heavyLoad && skinMc < cfg->acSkinPerfEnterMc) return BALDUR_MODE_AC_PERF;
       return BALDUR_MODE_AC_BAL;
     case BALDUR_MODE_AC_QUIET:
-      if (skinMc < cfg->acSkinPerfEnterMc) return BALDUR_MODE_AC_PERF;
-      if (skinMc < cfg->acSkinQuietExitMc) return BALDUR_MODE_AC_BAL;
+      if (skinMc < cfg->acSkinQuietExitMc) {
+        return (heavyLoad && skinMc < cfg->acSkinPerfEnterMc) ? BALDUR_MODE_AC_PERF : BALDUR_MODE_AC_BAL;
+      }
       return BALDUR_MODE_AC_QUIET;
     default:
       if (skinMc >= cfg->acSkinQuietEnterMc) return BALDUR_MODE_AC_QUIET;
-      if (skinMc >= cfg->acSkinPerfExitMc) return BALDUR_MODE_AC_BAL;
-      return BALDUR_MODE_AC_PERF;
+      if (heavyLoad && skinMc < cfg->acSkinPerfEnterMc) return BALDUR_MODE_AC_PERF;
+      return BALDUR_MODE_AC_BAL;
   }
 }
 
@@ -212,7 +235,8 @@ static inline BaldurPowerDecision baldurPowerPolicyDecide(const BaldurPowerConfi
     d.cap1Khz = cfg->lpmCap1Khz;
     d.batDisplaySleepMin = 2;
   } else if (in->externalPower) {
-    d.mode = baldurPickAcMode(cfg, in->skinMc, in->prevMode);
+    const bool heavy = baldurAcWorkloadHeavy(cfg, in->cpuBusyPct, in->gpuBusyPct);
+    d.mode = baldurPickAcMode(cfg, in->skinMc, heavy, in->prevMode);
     d.thermalProfile = (d.mode == BALDUR_MODE_AC_PERF) ? 1 : (d.mode == BALDUR_MODE_AC_QUIET ? 2 : 0);
     d.cap0Khz = 0;
     d.cap1Khz = 0;
@@ -240,6 +264,21 @@ static inline BaldurPowerDecision baldurPowerPolicyDecide(const BaldurPowerConfi
   }
 
   return d;
+}
+
+// While the display is asleep, still release an active thermal input-suspend once the
+// device cools below the resume threshold, external power is removed, or the knob is disabled.
+static inline bool baldurPowerShouldReleaseHotInputSuspendOnSleep(const BaldurPowerConfig *cfg,
+                                                                  bool externalPower,
+                                                                  int skinMc,
+                                                                  bool prevHotInputSuspended) {
+  if (!prevHotInputSuspended) return false;
+  if (!cfg || cfg->acHotInputSuspendMc <= 0 || !externalPower) return true;
+  if (skinMc <= 0) return false;
+  const int resumeMc = (cfg->acHotInputResumeMc < cfg->acHotInputSuspendMc)
+                           ? cfg->acHotInputResumeMc
+                           : (cfg->acHotInputSuspendMc - 3000);
+  return skinMc <= resumeMc;
 }
 
 #ifdef __cplusplus

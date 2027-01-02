@@ -1111,7 +1111,17 @@ static void recoveryAcrossDetach(bool quiet)
   h.portEmpty = false;
   step(g);
   CHECK(wedgeRecover() && !g.wedged() && !g.recoveryGaveUp && h.softResets == G::kRecoveryTries + 1);
-  std::printf("controller recovery: given up on one partner, tried again after a detach\n");
+  for (unsigned i = 0; i <= G::kRecoveryTries; ++i) {
+    g.markWedged("exhausted before port switch", i);
+    (void)wedgeRecover();
+  }
+  CHECK(g.wedged() && g.recoveryGaveUp && !g.recoveryAllowed());
+  h.detaches = 7;
+  g.resetPortWatch(h.detaches);
+  CHECK(g.recoveryRow == 0 && !g.recoveryGaveUp && g.recoveryAllowed());
+  step(g);
+  CHECK(wedgeRecover() && !g.wedged() && !g.recoveryGaveUp);
+  std::printf("controller recovery: given up on one partner, tried again after a detach and port switch\n");
 }
 
 // EP0 left the controller's way and the controller recovery (USB-WEDGE.md), against the FakeHal's model of the core's control state

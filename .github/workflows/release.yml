@@ -35,6 +35,7 @@ jobs:
           dtc -q -I dts -O dtb -o dist/baldur-adt.dtb boards/baldur/baldur-adt.dts
           cp -f tools/baldur-partition.sh dist/baldur-partition.sh
           chmod 755 dist/baldur-partition.sh
+          cp tools/baldur-boot-gui/ksu_module/dualboot_bootmenu/baldur-arm-once.sh dist/
           aarch64-linux-gnu-gcc -O2 -static -Wall -Wextra -o dist/baldur-set-tries1 tools/baldur-set-tries1.c
           gcc -O2 -Wall -Wextra -o dist/baldur-pack-sensors-linux-x86_64 tools/baldur-pack-sensors.c
           aarch64-linux-gnu-gcc -O2 -static -Wall -Wextra -o dist/baldur-pack-sensors-android-arm64 tools/baldur-pack-sensors.c

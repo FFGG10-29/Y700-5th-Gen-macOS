@@ -11,7 +11,8 @@
    - 严禁 12GB / 16GB 内存版本的 UEFI 与 `macos_esp` 混刷；
    - 重打包 `boot_b` 的 SM8850 UEFI 镜像必须以**当前现役 Android 系统（ZUI 或 ColorOS）现场备份的 `boot_a`** 为底座，禁止跨系统/跨版本复用旧 `boot_a` 备份；
    - 分区采用 `tools/baldur-partition.sh --android-gb 128 --apply`（保留 128 GiB 给槽位 A Android `userdata`，剩余空间分配给 `macos` + `macos_esp` + `macos_nvram`）；
-   - 日常更新仅通过 Android Root 写入 `macos_esp`；双系统选单采用**双端自动续期**机制，实现每次开机/正常重启进入 `macos_esp` 图形选单（`BaldurBootGui.efi`）：
+   - 日常更新仅通过 Android Root 写入 `macos_esp`：通过 `adb shell -T` 将压缩镜像送入 `baldur-arm-once.sh --update-esp-stdin`，由脚本统一执行固件预检、单次启动设置和失败回退；只有成功退出且输出 `ARMED_OK` 才允许重启，详见 [刷机指南](docs/FLASHING_AND_DUALBOOT.md)。
+   - 双系统选单采用**双端自动续期**机制，实现每次开机/正常重启进入 `macos_esp` 图形选单（`BaldurBootGui.efi`）：
      - **Android 端**：安装 `tools/baldur-boot-gui/deploy_dualboot_gui.sh install --remember`，由 KernelSU 模块 `dualboot_bootmenu` 每次进 Android 自动预置下一次启动进入槽位 B 选单（`IBootControl` + `baldur-set-tries1`，`tries=1, successful=0`）；
      - **macOS 端**：`unixnu.toml` 默认携带 `baldur-menu=1`（`tools/pack-baldur-esp.py` 默认开启，可用 `--without restart-menu` 关闭），正常重启且 Data 同步完成后由 `NativeRamBlock` 自动为 `boot_b` 续期一次以再次进入选单；崩溃或强制长按重启仍自动回退槽位 A Android，严禁在锁 BL 下将 `boot_b` 写死为永久 `successful=1`。
 3. **SPMI v8 写操作必须满足 XPU 安全门控**：

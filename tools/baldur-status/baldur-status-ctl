@@ -1,7 +1,8 @@
 #!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # Restricted root helper for BaldurStatus (SwiftBar) menu bar controls.
 # Intended to be granted via /etc/sudoers.d/baldur-status (NOPASSWD) to avoid GUI password popups on acm_fastsim=1.
-set -e
+set -eu
 case "${1:-}" in
   profile)
     case "${2:-}" in

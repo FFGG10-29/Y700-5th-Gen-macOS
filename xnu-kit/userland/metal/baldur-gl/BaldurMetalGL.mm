@@ -112,6 +112,12 @@ static NSData *extractContiguousData(id obj) {
     if ([obj isKindOfClass:[NSData class]]) {
         NSData *d = static_cast<NSData *>(obj);
         if (d.length == 0u) return d;
+        // Immutable NSData (excluding NSMutableData and OS_dispatch_data) can be retained in O(1) via -copy.
+        if (![d isKindOfClass:[NSMutableData class]] &&
+            !object_isClass(d) &&
+            strncmp(class_getName(object_getClass(d)), "OS_dispatch_data", 16) != 0) {
+            return [d copy];
+        }
         return [NSData dataWithBytes:d.bytes length:d.length];
     }
     // dispatch_data_t bridges to OS_dispatch_data.
@@ -190,28 +196,82 @@ static baldur_metal_gl::LlvmMetadataOps makeLlvmMetadataOps(const GlirCodegenAPI
     return ops;
 }
 
-static void *glirStackTrampoline(void *arg) {
-    @autoreleasepool {
-        ((__bridge void (^)(void))arg)();
+// Persistent 16 MiB-stack worker thread for GLIR->AIR LLVM codegen so shader cache misses do not
+// pay per-shader pthread_create / 16 MiB stack mmap / pthread_join / munmap overhead.
+struct GlirLargeStackWorker {
+    pthread_mutex_t callMu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cvReq = PTHREAD_COND_INITIALIZER;
+    pthread_cond_t cvDone = PTHREAD_COND_INITIALIZER;
+    void (^pendingBody)(void) = nil;
+    bool hasWork = false;
+    bool ready = false;
+    pthread_t thread{};
+
+    static void *entry(void *arg) {
+        auto *self = static_cast<GlirLargeStackWorker *>(arg);
+        pthread_setname_np("baldur-glir-codegen");
+        pthread_mutex_lock(&self->mu);
+        for (;;) {
+            while (!self->hasWork) {
+                pthread_cond_wait(&self->cvReq, &self->mu);
+            }
+            void (^body)(void) = self->pendingBody;
+            self->pendingBody = nil;
+            pthread_mutex_unlock(&self->mu);
+            @autoreleasepool {
+                if (body) body();
+            }
+            pthread_mutex_lock(&self->mu);
+            self->hasWork = false;
+            pthread_cond_signal(&self->cvDone);
+        }
+        return nullptr;
     }
-    return nullptr;
-}
+
+    bool ensureStarted() {
+        static dispatch_once_t sOnce;
+        dispatch_once(&sOnce, ^{
+            pthread_attr_t attr;
+            if (pthread_attr_init(&attr) == 0) {
+                if (pthread_attr_setstacksize(&attr, 16u << 20) == 0 &&
+                    pthread_create(&thread, &attr, &GlirLargeStackWorker::entry, this) == 0) {
+                    pthread_detach(thread);
+                    ready = true;
+                }
+                pthread_attr_destroy(&attr);
+            }
+        });
+        return ready;
+    }
+
+    void run(void (^body)(void)) {
+        if (!body) return;
+        if (!ensureStarted()) {
+            body();
+            return;
+        }
+        // Serialize callers so at most one thread waits on cvDone (prevents lost wakeup with pthread_cond_signal).
+        pthread_mutex_lock(&callMu);
+        pthread_mutex_lock(&mu);
+        pendingBody = body;
+        hasWork = true;
+        pthread_cond_signal(&cvReq);
+        while (hasWork) {
+            pthread_cond_wait(&cvDone, &mu);
+        }
+        pthread_mutex_unlock(&mu);
+        pthread_mutex_unlock(&callMu);
+    }
+};
 
 static void runOnLargeStack(void (^body)(void)) {
-    pthread_attr_t attr;
-    pthread_t th;
-    if (pthread_attr_init(&attr) != 0) {
-        body();
-        return;
-    }
-    const bool made = (pthread_attr_setstacksize(&attr, 16u << 20) == 0) &&
-                      (pthread_create(&th, &attr, glirStackTrampoline, (__bridge void *)body) == 0);
-    pthread_attr_destroy(&attr);
-    if (made) {
-        pthread_join(th, nullptr);
-    } else {
-        body();
-    }
+    static GlirLargeStackWorker *sWorker = nullptr;
+    static dispatch_once_t sInit;
+    dispatch_once(&sInit, ^{
+        sWorker = new GlirLargeStackWorker();
+    });
+    sWorker->run(body);
 }
 
 static const GlirCodegenAPI &glirCodegenAPI() {
@@ -462,7 +522,7 @@ static id<MTLFunction> createNbFunctionFromAir(id<MTLDevice> device,
     return fn;
 }
 
-static std::string makeGlirCacheKey(NSData *glirData, NSData *pluginData, uint8_t bitcodeType, MTLFunctionType fnType) {
+static std::string makeGlirCacheKey(NSData *glirData, NSData *pluginData, uint8_t bitcodeType, MTLFunctionType fnType, NSString *fnName) {
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
     const uint32_t hdr[2] = { static_cast<uint32_t>(bitcodeType), static_cast<uint32_t>(fnType) };
@@ -473,6 +533,10 @@ static std::string makeGlirCacheKey(NSData *glirData, NSData *pluginData, uint8_
     if (glLen > 0ULL) CC_SHA256_Update(&ctx, glirData.bytes, static_cast<CC_LONG>(glLen));
     CC_SHA256_Update(&ctx, &plLen, sizeof(plLen));
     if (plLen > 0ULL) CC_SHA256_Update(&ctx, pluginData.bytes, static_cast<CC_LONG>(plLen));
+    const char *nameUtf8 = (fnName && fnName.length > 0) ? fnName.UTF8String : "";
+    const uint64_t nameLen = nameUtf8 ? static_cast<uint64_t>(strlen(nameUtf8)) : 0ULL;
+    CC_SHA256_Update(&ctx, &nameLen, sizeof(nameLen));
+    if (nameLen > 0ULL) CC_SHA256_Update(&ctx, nameUtf8, static_cast<CC_LONG>(nameLen));
     uint8_t digest[CC_SHA256_DIGEST_LENGTH] = {};
     CC_SHA256_Final(digest, &ctx);
     return std::string(reinterpret_cast<const char *>(digest), sizeof(digest));
@@ -507,7 +571,7 @@ static id<MTLFunction> compileGlirToNbFunction(id<MTLDevice> device,
     static std::deque<std::string> sCacheOrder;
     static constexpr size_t kMaxCacheEntries = 512u;
 
-    const std::string cacheKey = makeGlirCacheKey(glirData, pluginData, bitcodeType, fnType);
+    const std::string cacheKey = makeGlirCacheKey(glirData, pluginData, bitcodeType, fnType, fnName);
     {
         std::lock_guard<std::mutex> lock(sCacheLock);
         auto it = sCache.find(cacheKey);

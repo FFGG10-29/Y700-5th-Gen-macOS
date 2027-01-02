@@ -29,7 +29,7 @@
 > **常见失效原因**：平板端若已配好 `com.gesturebridge.receiver`，开机后手势仍无反应，通常是因为 **Mac 端重启后只自启了原版 `Deskflow.app`，没有自动拉起 `Deskflow+.app`**（或平板局域网 IP 变化）。
 
 ### 1. 平板端一键安装 + 无弹窗授权 + 开机自启
-在 Y700 平板终端运行 [`install_tablet_receiver.sh`](./install_tablet_receiver.sh)：
+在 Y700 平板终端运行 [`install_tablet_receiver.sh`](../tools/baldur-deskflow-bridge/install_tablet_receiver.sh)：
 ```bash
 chmod +x install_tablet_receiver.sh
 sudo ./install_tablet_receiver.sh
@@ -37,7 +37,7 @@ sudo ./install_tablet_receiver.sh
 自动完成编译 `~/gesture-bridge/gesture_receiver`、直写 `TCC.db` 辅助功能授权（规避 GUI 密码弹窗重启）、写入并加载 `~/Library/LaunchAgents/com.gesturebridge.receiver.plist`（`RunAtLoad + KeepAlive`）。
 
 ### 2. Mac 端一键安装 + 开机自启守护
-在主机 Mac 终端运行 [`install_mac_sender.sh`](./install_mac_sender.sh)（可按需指定平板局域网 IP）：
+在主机 Mac 终端运行 [`install_mac_sender.sh`](../tools/baldur-deskflow-bridge/install_mac_sender.sh)（可按需指定平板局域网 IP）：
 ```bash
 chmod +x install_mac_sender.sh
 ./install_mac_sender.sh --target 192.168.0.102

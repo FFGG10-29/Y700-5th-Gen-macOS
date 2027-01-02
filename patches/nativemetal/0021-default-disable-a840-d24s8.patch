@@ -1,0 +1,40 @@
+Default NM_A840_D24S8 to OFF on gen8 (require explicit NM_A840_D24S8=1 opt-in)
+
+Apple Silicon GPUs always return NO from isDepth24Stencil8PixelFormatSupported
+(and depth24Stencil8PixelFormatSupported), and Chromium/Electron/Skia Metal
+apps expect D32F_S8 rather than packed D24S8 on Apple ARM64 macOS. Previously
+Baldur relied on Aqua launchctl setenv NM_A840_D24S8=0, which sandboxed App
+Store / Electron helper processes (such as QQ Helper (GPU)) or early launches
+can miss.
+
+Make nm_v2_a840_d24s8_enabled() default to OFF on gen8 unless NM_A840_D24S8=1
+is explicitly set. This governs isDepth24Stencil8PixelFormatSupported,
+depth24Stencil8PixelFormatSupported, nm_v2_a840_format_allowed(), and
+X24_Stencil8 texture views uniformly. A7XX remains NO regardless of env.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1224,7 +1224,22 @@
+         if (nm_chip_is_gen8(chip_id) == 0) return NO;                                           \
+         return nm_v2_a840_##NAME##_env() != 0 ? YES : NO;                                       \
+     }
+-NM_V2_A840_FEATURE_ENV(d24s8, "NM_A840_D24S8")
++// baldur: default Depth24Stencil8 OFF on gen8 (matching Apple Silicon, where
++// isDepth24Stencil8PixelFormatSupported is always NO) so sandboxed App Store /
++// Electron helper processes (e.g. QQ Helper (GPU)) never advertise D24S8 even
++// when they miss launchctl setenv NM_A840_D24S8=0. Opt in via NM_A840_D24S8=1.
++static inline int nm_v2_a840_d24s8_env(void) {
++    static const int sEnv = []() {
++        const char *e = getenv("NM_A840_D24S8");
++        if (!e || e[0] == '\0') return -1;
++        return (e[0] != '0') ? 1 : 0;
++    }();
++    return sEnv;
++}
++static inline BOOL nm_v2_a840_d24s8_enabled(uint32_t chip_id) {
++    if (nm_chip_is_gen8(chip_id) == 0) return NO;
++    return nm_v2_a840_d24s8_env() == 1 ? YES : NO;
++}
+ NM_V2_A840_FEATURE_ENV(astc, "NM_A840_ASTC")
+ NM_V2_A840_FEATURE_ENV(etc2, "NM_A840_ETC2")
+ NM_V2_A840_FEATURE_ENV(xr10, "NM_A840_XR10")

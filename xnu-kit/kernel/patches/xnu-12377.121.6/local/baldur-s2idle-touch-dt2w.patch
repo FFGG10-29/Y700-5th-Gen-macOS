@@ -1,0 +1,690 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: baldur-port <baldur@y700-5th-macos>
+Date: Fri, 1 Jan 2027 01:25:00 +0800
+Subject: [PATCH] baldur (SM8850): add NT36536 double-tap-to-wake (DT2W) in
+ s2idle via PDC pin 104
+
+Support double-tap-to-wake from real system suspend-to-idle (s2idle) on Lenovo
+Legion Tab Y700 5th Gen (TB-323FU / baldur / SM8850):
+
+- Add osfmk/arm64/baldur_touch_dt2w.h with pure, host-testable NT36536 65-byte
+  gesture packet verification (negated checksum, 6x 0x77 recovery filter,
+  standard and extended 0x1E/0x01 gesture IDs, Double Click 0x0F), SPI pin
+  direction checks, and a 32-IRQ per-suspend storm guard.
+- Map NT36536 IRQ GPIO 158 to SM8850 PDC pin 104 -> GIC INTID 647
+  (drivers/pinctrl/qcom/pinctrl-kaanapali.c kaanapali_pdc_map { 158, 104 },
+  qcom,pdc-ranges <0x62 0x261 0x20>: 609 + (104 - 98) + 32 = 647).
+- Export baldur_s2idle_touch_set_armed()/baldur_s2idle_touch_is_armed() so
+  sm8750_s2idle_enter() arms touch wake only when BaldurTouchHID actually
+  placed the NT36536 into host command 0x13 wakeup-gesture mode.
+- Handle INTID 647 (and TLMM INTR_STATUS backstop) inside sm8750_s2idle_loop()
+  by reading the 65-byte gesture packet in place over GPIO48..51 bit-bang SPI:
+  only a checksummed Double Click (0x0F) exits s2idle with wake reason
+  SM8750_WAKE_TOUCH ("baldur.touch"); spurious or non-double-tap interrupts
+  clear the latch and return directly to PSCI sleep without waking macOS.
+---
+diff --git a/b/osfmk/arm64/baldur_touch_dt2w.h b/osfmk/arm64/baldur_touch_dt2w.h
+new file mode 100644
+index 0000000..2cb29c8
+--- /dev/null
++++ b/osfmk/arm64/baldur_touch_dt2w.h
+@@ -0,0 +1,132 @@
++/*
++ * SPDX-License-Identifier: APSL-2.0
++ *
++ * Pure inline C protocol helpers for Lenovo Legion Tab Y700 5th Gen (TB-323FU / baldur)
++ * Novatek NT36536 double-tap-to-wake (DT2W) during s2idle. No kernel headers so host
++ * ASan/UBSan tests compile this file directly.
++ *
++ * Hardware references:
++ *   - tb323fu-linux 0248-Input-nt36536-add-double-tap-to-wake-DT2W-via-power-.patch
++ *   - drivers/pinctrl/qcom/pinctrl-kaanapali.c kaanapali_pdc_map { 158, 104 }
++ *   - boards/baldur/board.toml: SPI19 GPIO48..51 (MISO, MOSI, CLK, CS), IRQ GPIO158
++ */
++
++#ifndef _ARM64_BALDUR_TOUCH_DT2W_H_
++#define _ARM64_BALDUR_TOUCH_DT2W_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define BALDUR_NT_EVENT_BUF_ADDR     0x130900u
++#define BALDUR_NT_HOST_CMD_ADDR      0x130950u
++#define BALDUR_NT_CMD_DEEP_SLEEP     0x11u
++#define BALDUR_NT_CMD_WAKE_GESTURE   0x13u
++#define BALDUR_NT_FRAME_BYTES        65u
++#define BALDUR_NT_RECOVERY_BYTE      0x77u
++#define BALDUR_NT_RECOVERY_BYTES     6u
++#define BALDUR_NT_GID_DOUBLE_CLICK   0x0Fu
++#define BALDUR_NT_GID_EXTENDED       0x1Eu
++#define BALDUR_NT_EXT_SUBCMD         0x01u
++
++#define BALDUR_NT_SPI_MISO_GPIO      48u
++#define BALDUR_NT_SPI_MOSI_GPIO      49u
++#define BALDUR_NT_SPI_CLK_GPIO       50u
++#define BALDUR_NT_SPI_CS_GPIO        51u
++#define BALDUR_NT_IRQ_GPIO           158u
++
++#define BALDUR_NT_STORM_LIMIT        32u
++
++enum baldur_nt_gesture {
++	BALDUR_NT_GESTURE_INVALID_LEN = 0,
++	BALDUR_NT_GESTURE_RECOVERY = 1,
++	BALDUR_NT_GESTURE_BAD_CHECKSUM = 2,
++	BALDUR_NT_GESTURE_OTHER = 3,
++	BALDUR_NT_GESTURE_DOUBLE_TAP = 4,
++};
++
++struct baldur_nt_storm {
++	uint32_t ignored_streak;
++	bool     tripped;
++};
++
++static inline enum baldur_nt_gesture
++baldur_nt_classify_gesture(const uint8_t *frame, unsigned len, uint8_t *out_gid)
++{
++	if (out_gid != NULL) {
++		*out_gid = 0u;
++	}
++	if (frame == NULL || len < BALDUR_NT_FRAME_BYTES) {
++		return BALDUR_NT_GESTURE_INVALID_LEN;
++	}
++	bool all_recovery = true;
++	for (unsigned i = 0u; i < BALDUR_NT_RECOVERY_BYTES; i++) {
++		if (frame[i] != BALDUR_NT_RECOVERY_BYTE) {
++			all_recovery = false;
++			break;
++		}
++	}
++	if (all_recovery) {
++		return BALDUR_NT_GESTURE_RECOVERY;
++	}
++	uint8_t sum = 0u;
++	for (unsigned i = 0u; i < BALDUR_NT_FRAME_BYTES; i++) {
++		sum = (uint8_t)(sum + frame[i]);
++	}
++	if (sum != 0u) {
++		return BALDUR_NT_GESTURE_BAD_CHECKSUM;
++	}
++	uint8_t gid = (uint8_t)(frame[0] >> 3);
++	if (gid == BALDUR_NT_GID_EXTENDED && frame[1] == BALDUR_NT_EXT_SUBCMD) {
++		gid = frame[2];
++	}
++	if (out_gid != NULL) {
++		*out_gid = gid;
++	}
++	return gid == BALDUR_NT_GID_DOUBLE_CLICK ? BALDUR_NT_GESTURE_DOUBLE_TAP : BALDUR_NT_GESTURE_OTHER;
++}
++
++static inline bool
++baldur_nt_pin_has_dir(uint32_t ctl, bool out)
++{
++	if ((ctl & (0xfu << 2)) != 0u) {
++		return false;
++	}
++	if (((ctl & (1u << 9)) != 0u) != out) {
++		return false;
++	}
++	if ((ctl & (1u << 11)) != 0u && (ctl & (1u << 12)) == 0u) {
++		return false;
++	}
++	return true;
++}
++
++static inline bool
++baldur_nt_spi_pins_ready(uint32_t miso_ctl, uint32_t mosi_ctl, uint32_t clk_ctl, uint32_t cs_ctl)
++{
++	return baldur_nt_pin_has_dir(miso_ctl, false) &&
++	    baldur_nt_pin_has_dir(mosi_ctl, true) &&
++	    baldur_nt_pin_has_dir(clk_ctl, true) &&
++	    baldur_nt_pin_has_dir(cs_ctl, true);
++}
++
++static inline bool
++baldur_nt_storm_record(struct baldur_nt_storm *st, enum baldur_nt_gesture kind)
++{
++	if (st == NULL) {
++		return false;
++	}
++	if (kind == BALDUR_NT_GESTURE_DOUBLE_TAP) {
++		st->ignored_streak = 0u;
++		return false;
++	}
++	if (st->tripped) {
++		return true;
++	}
++	if (++st->ignored_streak >= BALDUR_NT_STORM_LIMIT) {
++		st->tripped = true;
++	}
++	return st->tripped;
++}
++
++#endif /* _ARM64_BALDUR_TOUCH_DT2W_H_ */
+diff --git a/osfmk/arm64/sm8750_pdc.h b/osfmk/arm64/sm8750_pdc.h
+index bf78d36..219822e 100644
+--- a/osfmk/arm64/sm8750_pdc.h
++++ b/osfmk/arm64/sm8750_pdc.h
+@@ -43,6 +43,9 @@
+ #define SM8750_PDC_HALL_INTID        650u          /* qcom,pdc-ranges <0x62 0x261 0x20>: 609 + (107 - 98) + 32 = 650 */
+ #define SM8750_PDC_KBD_GPIO          96u
+ #define SM8750_PDC_KBD_PIN           129u
++#define SM8750_PDC_TOUCH_GPIO        158u          /* baldur-touch.dtsi / board.toml: NT36536 IRQ gpio158 */
++#define SM8750_PDC_TOUCH_PIN         104u          /* pinctrl-kaanapali.c kaanapali_pdc_map { 158, 104 } */
++#define SM8750_PDC_TOUCH_INTID       647u          /* qcom,pdc-ranges <0x62 0x261 0x20>: 609 + (104 - 98) + 32 = 647 */
+ 
+ /* Hall switch contact bounce filter (drivers/input/keyboard/gpio_keys.c) */
+ #define BALDUR_HALL_DEBOUNCE_US      5000u
+@@ -196,6 +199,9 @@ sm8750_tlmm_gpio_to_pdc_pin(uint32_t gpio)
+ 	if (gpio == SM8750_PDC_KBD_GPIO) {
+ 		return SM8750_PDC_KBD_PIN;
+ 	}
++	if (gpio == SM8750_PDC_TOUCH_GPIO) {
++		return SM8750_PDC_TOUCH_PIN;
++	}
+ 	return 0u;
+ }
+ 
+diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
+index 4b6c85f..32250f9 100644
+--- a/osfmk/arm64/sm8750_pm.c
++++ b/osfmk/arm64/sm8750_pm.c
+@@ -64,6 +64,7 @@
+ #include <console/serial_protos.h>
+ #include <arm64/sm8750_rpmh.h>
+ #include <arm64/sm8750_pdc.h>
++#include <arm64/baldur_touch_dt2w.h>
+ #include <arm64/sm8750_ipcc.h>
+ #include <arm64/baldur_reset_cause.h>   /* the wake-reason byte's high half */
+ 
+@@ -1589,6 +1590,10 @@ static uint32_t sm8750_sleep_max_s;                /* sm8750-sleep-max: wake aft
+ static uint32_t sm8750_sleep_wdt = 1;              /* sm8750-sleep-wdt */
+ static uint32_t sm8750_sleep_test_s, sm8750_sleep_test_count = 1;
+ static uint32_t sm8750_gpio_hall = SM8750_GPIO_HALL, sm8750_gpio_kbd_status = SM8750_GPIO_KBD_STATUS;
++static uint32_t baldur_gpio_touch = SM8750_PDC_TOUCH_GPIO;
++static bool baldur_touch_dt2w_arg_seen;
++static uint32_t baldur_touch_dt2w_arg;
++static _Atomic uint32_t baldur_touch_s2idle_armed;
+ 
+ static volatile uint32_t *sm8750_spmi_core, *sm8750_spmi_map, *sm8750_spmi_cnfg, *sm8750_spmi_obsv;
+ static volatile uint32_t *sm8750_spmi_intr, *sm8750_pon_chnl, *sm8750_rtc_alarm_chnl, *sm8750_ipcc;
+@@ -1599,15 +1604,30 @@ static bool sm8750_spmi_v8;
+ static int sm8750_pon_apid = -1, sm8750_typec_apid = -1;
+ static int sm8750_rtc_read_apid = -1, sm8750_rtc_alarm_apid = -1;
+ static volatile uint32_t *baldur_hall, *sm8750_kbd_status;   /* TLMM pin pages: +0 CTL, +4 IO, +8 INTR_CFG, +0xc INTR_STATUS */
++static volatile uint32_t *baldur_touch_irq;
++static volatile uint32_t *baldur_touch_spi[4];               /* GPIO48..51: MISO, MOSI, CLK, CS */
+ static bool sm8750_sleep_hw_ready;
+ 
+ /* Unified PDC wakeup state (Linux drivers/irqchip/qcom-pdc.c, spmi-pmic-arb.c, rtc-pm8xxx.c). */
+ static uint32_t sm8750_pdc_version;
+ static bool sm8750_pdc_ok;
+-static bool sm8750_pdc_hall_attached, sm8750_pdc_spmi_attached;
+-static bool sm8750_pdc_hall_armed, sm8750_pdc_pon_armed, sm8750_pdc_rtc_armed;
++static bool sm8750_pdc_hall_attached, sm8750_pdc_spmi_attached, sm8750_pdc_touch_attached;
++static bool sm8750_pdc_hall_armed, sm8750_pdc_pon_armed, sm8750_pdc_rtc_armed, sm8750_pdc_touch_armed, baldur_touch_tlmm_armed;
+ static bool sm8750_pdc_hall_rising;
+ static uint32_t sm8750_pdc_hall_irqs, sm8750_pdc_pon_irqs, sm8750_pdc_rtc_irqs, sm8750_pdc_foreign_spmi;
++static uint32_t sm8750_pdc_touch_irqs, sm8750_pdc_touch_dt2w, sm8750_pdc_touch_ignored, sm8750_pdc_touch_storms;
++
++__attribute__((used)) void
++baldur_s2idle_touch_set_armed(bool armed)
++{
++	os_atomic_store(&baldur_touch_s2idle_armed, armed ? 1u : 0u, release);
++}
++
++__attribute__((used)) bool
++baldur_s2idle_touch_is_armed(void)
++{
++	return os_atomic_load(&baldur_touch_s2idle_armed, acquire) != 0u;
++}
+ 
+ static void
+ sm8750_pdc_spi_handler(void *ctx __unused)
+@@ -1642,7 +1662,7 @@ static uint32_t sm8750_sleep_count, sm8750_sleep_aborts, sm8750_sleep_last_irq =
+ static int sm8750_sleep_last_reason;
+ static uint64_t sm8750_sleep_last_ms, sm8750_sleep_total_ms, sm8750_sleep_last_polls, sm8750_sleep_last_spurious,
+     sm8750_sleep_last_ipis, sm8750_sleep_last_ipcc;
+-static uint64_t sm8750_sleep_reasons[10];
++static uint64_t sm8750_sleep_reasons[11];
+ static uint64_t sm8750_slept_abs;                  /* for the calendar at wake */
+ static bool sm8750_slept_pending;
+ static bool sm8750_wdt_on;
+@@ -1653,13 +1673,14 @@ static uint32_t sm8750_sleep_tests;
+ 
+ _Static_assert(SM8750_WAKE_POWER_KEY == SM8750_PM_WAKE_POWER_KEY && SM8750_WAKE_LID == SM8750_PM_WAKE_LID &&
+     SM8750_WAKE_USB == SM8750_PM_WAKE_USB && SM8750_WAKE_VOLUME_DOWN == SM8750_PM_WAKE_VOLUME_DOWN &&
+-    SM8750_WAKE_KEYBOARD == SM8750_PM_WAKE_KEYBOARD, "sm8750_pm.h and sm8750_pm_policy.h name the wake reasons alike");
++    SM8750_WAKE_KEYBOARD == SM8750_PM_WAKE_KEYBOARD && SM8750_WAKE_TOUCH == SM8750_PM_WAKE_TOUCH,
++    "sm8750_pm.h and sm8750_pm_policy.h name the wake reasons alike");
+ 
+ static const char *const sm8750_wake_names[] = {
+-	"none", "aborted", "power-key", "lid", "usb", "volume-down", "timer", "irq", "keyboard", "cancelled",
++	"none", "aborted", "power-key", "lid", "usb", "volume-down", "timer", "irq", "keyboard", "cancelled", "touch",
+ };
+-_Static_assert(sizeof(sm8750_wake_names) / sizeof(sm8750_wake_names[0]) == SM8750_WAKE_CANCELLED + 1 &&
+-    SM8750_WAKE_CANCELLED < 10, "a name and a counter (sm8750_sleep_reasons) per wake reason");
++_Static_assert(sizeof(sm8750_wake_names) / sizeof(sm8750_wake_names[0]) == SM8750_WAKE_TOUCH + 1 &&
++    SM8750_WAKE_TOUCH < 11, "a name and a counter (sm8750_sleep_reasons) per wake reason");
+ 
+ const char *
+ sm8750_s2idle_reason_name(int reason)
+@@ -1971,6 +1992,11 @@ sm8750_sleep_hw_setup(void)
+ 	}
+ 	baldur_hall = (volatile uint32_t *)ml_io_map(SM8750_TLMM + (uint64_t)sm8750_gpio_hall * 0x1000ULL, 0x1000);
+ 	sm8750_kbd_status = (volatile uint32_t *)ml_io_map(SM8750_TLMM + (uint64_t)sm8750_gpio_kbd_status * 0x1000ULL, 0x1000);
++	baldur_touch_irq = (volatile uint32_t *)ml_io_map(SM8750_TLMM + (uint64_t)baldur_gpio_touch * 0x1000ULL, 0x1000);
++	for (unsigned i = 0u; i < 4u; i++) {
++		baldur_touch_spi[i] = (volatile uint32_t *)ml_io_map(
++		    SM8750_TLMM + (uint64_t)(BALDUR_NT_SPI_MISO_GPIO + i) * 0x1000ULL, 0x1000);
++	}
+ 	sm8750_pdc_base = (volatile uint8_t *)ml_io_map(SM8750_PDC_BASE_PA, SM8750_PDC_SIZE);
+ 	sm8750_pdc_spicfg = (volatile uint32_t *)ml_io_map(SM8750_PDC_SPI_CFG_PAGE_PA, 0x1000);
+ 	sm8750_ipcc = (volatile uint32_t *)ml_io_map(SM8750_IPCC_PHYS, SM8750_IPCC_SIZE);
+@@ -1993,16 +2019,24 @@ sm8750_sleep_hw_setup(void)
+ 				sm8750_pdc_spmi_attached = true;
+ 			}
+ 		}
++		uint32_t touch_pin = sm8750_tlmm_gpio_to_pdc_pin(baldur_gpio_touch);
++		if (touch_pin != 0u && sm8750_pdc_pin_to_intid(touch_pin) == SM8750_PDC_TOUCH_INTID && baldur_touch_irq != NULL) {
++			if (armcpu_spi_attach(SM8750_PDC_TOUCH_INTID, true, sm8750_pdc_spi_handler, NULL, NULL, NULL) == KERN_SUCCESS) {
++				(void)armcpu_spi_set_enabled(SM8750_PDC_TOUCH_INTID, false);
++				sm8750_pdc_touch_attached = true;
++			}
++		}
+ 	}
+ 	/* Pre-map SPMI SDAM2 channel while VM/MMU allocation is still legal (before s2idle masks IRQs). */
+ 	(void)sm8750_sdam2_ensure_ready();
+ 	printf("sm8750-sleep: wake sources: PON APID %d (ee0 %d), RTC r/a APID %d/%d (ee0 %d), cover gpio%u IO %#x, "
+-	    "keyboard gpio%u INTR_CFG %#x, Type-C APID %d, PDC v%#x (%s, spi hall:%d spmi:%d)\n",
++	    "keyboard gpio%u INTR_CFG %#x, touch gpio%u INTR_CFG %#x, Type-C APID %d, PDC v%#x (%s, spi hall:%d spmi:%d touch:%d)\n",
+ 	    sm8750_pon_apid, sm8750_pon_chnl != NULL ? 1 : 0, sm8750_rtc_read_apid, sm8750_rtc_alarm_apid,
+ 	    sm8750_rtc_alarm_chnl != NULL ? 1 : 0, sm8750_gpio_hall, baldur_hall ? baldur_hall[1] : 0,
+-	    sm8750_gpio_kbd_status, sm8750_kbd_status ? sm8750_kbd_status[2] : 0, sm8750_typec_apid,
++	    sm8750_gpio_kbd_status, sm8750_kbd_status ? sm8750_kbd_status[2] : 0, baldur_gpio_touch,
++	    baldur_touch_irq ? baldur_touch_irq[2] : 0, sm8750_typec_apid,
+ 	    sm8750_pdc_version, sm8750_pdc_ok ? "v3.2+" : "refused",
+-	    sm8750_pdc_hall_attached ? 1 : 0, sm8750_pdc_spmi_attached ? 1 : 0);
++	    sm8750_pdc_hall_attached ? 1 : 0, sm8750_pdc_spmi_attached ? 1 : 0, sm8750_pdc_touch_attached ? 1 : 0);
+ }
+ 
+ static uint32_t sm8750_rtc_final_s;   /* the RTC second of sm8750-sleep-max's wake; 0: none */
+@@ -2039,15 +2073,55 @@ sm8750_rtc_alarm_next(uint32_t now_s)
+ 	return true;
+ }
+ 
++static void
++sm8750_pdc_disarm_touch_s2idle(void)
++{
++	if (sm8750_pdc_touch_attached) {
++		(void)armcpu_spi_set_enabled(SM8750_PDC_TOUCH_INTID, false);
++		uint32_t pin = sm8750_tlmm_gpio_to_pdc_pin(baldur_gpio_touch);
++		if (sm8750_pdc_ok && pin != 0u) {
++			uint32_t pcfg = sm8750_pdc_rd32(SM8750_PDC_IRQ_CFG_BASE + 4u * pin);
++			sm8750_pdc_wr32(SM8750_PDC_IRQ_CFG_BASE + 4u * pin, sm8750_pdc_irq_cfg_disarm(pcfg, true));
++		}
++	}
++	if (baldur_touch_irq != NULL && (sm8750_pdc_touch_armed || baldur_touch_tlmm_armed)) {
++		uint32_t cfg = baldur_touch_irq[SM8750_TLMM_INTR_CFG_OFF >> 2];
++		baldur_touch_irq[SM8750_TLMM_INTR_CFG_OFF >> 2] = sm8750_tlmm_intr_cfg_disarm(cfg);
++		baldur_touch_irq[SM8750_TLMM_INTR_STS_OFF >> 2] = 0u;
++		__builtin_arm_dsb(DSB_SY);
++	}
++	sm8750_pdc_touch_armed = false;
++	baldur_touch_tlmm_armed = false;
++}
++
+ static void
+ sm8750_pdc_arm_s2idle(const struct sm8750_pm_wake *b)
+ {
+ 	sm8750_pdc_hall_armed = false;
+ 	sm8750_pdc_pon_armed = false;
+ 	sm8750_pdc_rtc_armed = false;
++	sm8750_pdc_touch_armed = false;
++	baldur_touch_tlmm_armed = false;
++	if ((b->src & SM8750_SRC_TOUCH) != 0u && baldur_touch_irq != NULL) {
++		uint32_t cfg = baldur_touch_irq[SM8750_TLMM_INTR_CFG_OFF >> 2];
++		baldur_touch_irq[SM8750_TLMM_INTR_CFG_OFF >> 2] = sm8750_tlmm_intr_cfg_arm(cfg, true);
++		baldur_touch_irq[SM8750_TLMM_INTR_STS_OFF >> 2] = 0u;
++		__builtin_arm_dsb(DSB_SY);
++		baldur_touch_tlmm_armed = true;
++	}
+ 	if (!sm8750_pdc_ok) {
+ 		return;
+ 	}
++	if ((b->src & SM8750_SRC_TOUCH) != 0u && sm8750_pdc_touch_attached && baldur_touch_irq != NULL) {
++		uint32_t pin = sm8750_tlmm_gpio_to_pdc_pin(baldur_gpio_touch);
++		uint32_t pcfg = sm8750_pdc_rd32(SM8750_PDC_IRQ_CFG_BASE + 4u * pin);
++		sm8750_pdc_wr32(SM8750_PDC_IRQ_CFG_BASE + 4u * pin,
++		    sm8750_pdc_irq_cfg_arm(pcfg, SM8750_PDC_EDGE_RISING, true));
++		sm8750_pdc_set_spi_level(SM8750_PDC_TOUCH_INTID, false);
++		if (armcpu_spi_set_enabled(SM8750_PDC_TOUCH_INTID, true) == KERN_SUCCESS) {
++			sm8750_pdc_touch_armed = true;
++		}
++	}
+ 	if ((b->src & SM8750_SRC_LID) != 0u && sm8750_pdc_hall_attached && baldur_hall != NULL) {
+ 		sm8750_pdc_hall_rising = true; /* sm8750_pm_wake_arm keeps SM8750_SRC_LID only when closed (0). */
+ 		uint32_t cfg = baldur_hall[SM8750_TLMM_INTR_CFG_OFF >> 2];
+@@ -2147,6 +2221,7 @@ sm8750_pdc_disarm_s2idle(void)
+ 			sm8750_rtc_alarm_disarm();
+ 		}
+ 	}
++	sm8750_pdc_disarm_touch_s2idle();
+ 	sm8750_pdc_hall_armed = false;
+ 	sm8750_pdc_pon_armed = false;
+ 	sm8750_pdc_rtc_armed = false;
+@@ -2166,6 +2241,20 @@ sm8750_wake_baseline(struct sm8750_pm_wake *b)
+ 		sm8750_kbd_status[3] = 0u;
+ 		__builtin_arm_dsb(DSB_SY);
+ 	}
++	const bool touch_policy_ok = (sm8750_sleep_wake & SM8750_SRC_TOUCH) != 0u ||
++	    (!baldur_touch_dt2w_arg_seen && baldur_s2idle_touch_is_armed());
++	const bool touch_hw_ok = baldur_touch_irq != NULL &&
++	    baldur_touch_spi[0] != NULL && baldur_touch_spi[1] != NULL &&
++	    baldur_touch_spi[2] != NULL && baldur_touch_spi[3] != NULL &&
++	    baldur_nt_spi_pins_ready(baldur_touch_spi[0][0], baldur_touch_spi[1][0],
++	        baldur_touch_spi[2][0], baldur_touch_spi[3][0]);
++	if (touch_policy_ok && baldur_s2idle_touch_is_armed() && touch_hw_ok) {
++		b->src |= SM8750_SRC_TOUCH;
++		baldur_touch_irq[3] = 0u;
++		__builtin_arm_dsb(DSB_SY);
++	} else {
++		b->src &= ~(uint32_t)SM8750_SRC_TOUCH;
++	}
+ }
+ 
+ /* One look at the armed sources, interrupts masked (only those not armed in PDC are polled, and the power key always, as the
+@@ -2406,6 +2495,7 @@ sm8750_take_pending(bool *ipi)
+ {
+ 	uint32_t id = (uint32_t)(__builtin_arm_rsr64(ICC_HPPIR1_EL1) & 0xffffff);
+ 	const bool pdc_spi = (id == SM8750_PDC_HALL_INTID && sm8750_pdc_hall_armed) ||
++	    (id == SM8750_PDC_TOUCH_INTID && sm8750_pdc_touch_armed) ||
+ 	    (id == SM8750_PDC_SPMI_INTID && (sm8750_pdc_pon_armed || sm8750_pdc_rtc_armed)) ||
+ 	    (id == SM8750_IPCC_INTID && sm8750_ipcc != NULL);
+ 	if (id >= 1020 || (id != SM8750_INTID_VTIMER && !sm8750_intid_ipi(id) && !pdc_spi)) {
+@@ -2460,6 +2550,115 @@ sm8750_handle_ipcc_irq(void)
+ 	__builtin_arm_isb(ISB_SY);
+ }
+ 
++static inline void
++baldur_touch_spin_ticks(uint64_t ticks)
++{
++	__builtin_arm_dsb(DSB_SY);
++	const uint64_t start = sm8750_counter();
++	while (sm8750_counter() - start < ticks) {}
++}
++
++static uint8_t
++baldur_touch_spi_byte(uint8_t tx, uint64_t half_ticks)
++{
++	uint8_t rx = 0u;
++	for (unsigned i = 0u; i < 8u; i++) {
++		baldur_touch_spi[1][1] = (tx & 0x80u) ? 2u : 0u;
++		baldur_touch_spin_ticks(half_ticks);
++		baldur_touch_spi[2][1] = 2u;
++		baldur_touch_spin_ticks(half_ticks);
++		rx = (uint8_t)((rx << 1) | (baldur_touch_spi[0][1] & 1u));
++		baldur_touch_spi[2][1] = 0u;
++		tx = (uint8_t)(tx << 1);
++	}
++	return rx;
++}
++
++static bool
++baldur_touch_read_gesture_frame(uint8_t frame[BALDUR_NT_FRAME_BYTES])
++{
++	if (baldur_touch_spi[0] == NULL || baldur_touch_spi[1] == NULL ||
++	    baldur_touch_spi[2] == NULL || baldur_touch_spi[3] == NULL ||
++	    !baldur_nt_spi_pins_ready(baldur_touch_spi[0][0], baldur_touch_spi[1][0],
++	        baldur_touch_spi[2][0], baldur_touch_spi[3][0])) {
++		return false;
++	}
++	const uint64_t frq = __builtin_arm_rsr64("CNTFRQ_EL0");
++	/* ~100 ns half-cycle (~5 MHz SPI) + 2 us CS guard: safe immediately after PSCI exit. */
++	const uint64_t half_ticks = frq ? (frq / 10000000ULL + 1ULL) : 2ULL;
++	const uint64_t cs_ticks = frq ? (frq / 500000ULL + 1ULL) : 40ULL;
++
++	/* Select EVENT_BUF_ADDR page (0x130900). */
++	baldur_touch_spi[2][1] = 0u;
++	baldur_touch_spi[3][1] = 0u;
++	baldur_touch_spin_ticks(cs_ticks);
++	(void)baldur_touch_spi_byte(0xffu, half_ticks);
++	(void)baldur_touch_spi_byte((uint8_t)(BALDUR_NT_EVENT_BUF_ADDR >> 15), half_ticks);
++	(void)baldur_touch_spi_byte((uint8_t)(BALDUR_NT_EVENT_BUF_ADDR >> 7), half_ticks);
++	baldur_touch_spin_ticks(half_ticks);
++	baldur_touch_spi[3][1] = 2u;
++	baldur_touch_spin_ticks(cs_ticks);
++
++	/* Read 65-byte gesture event packet from offset 0x00 (+ 1 dummy byte). */
++	baldur_touch_spi[3][1] = 0u;
++	baldur_touch_spin_ticks(cs_ticks);
++	(void)baldur_touch_spi_byte((uint8_t)(BALDUR_NT_EVENT_BUF_ADDR & 0x7fu), half_ticks);
++	(void)baldur_touch_spi_byte(0x00u, half_ticks);
++	for (unsigned i = 0u; i < BALDUR_NT_FRAME_BYTES; i++) {
++		frame[i] = baldur_touch_spi_byte(0x00u, half_ticks);
++	}
++	baldur_touch_spin_ticks(half_ticks);
++	baldur_touch_spi[1][1] = 0u;
++	baldur_touch_spi[2][1] = 0u;
++	baldur_touch_spi[3][1] = 2u;
++	baldur_touch_spin_ticks(cs_ticks);
++	return true;
++}
++
++/*
++ * Verify an NT36536 wakeup-gesture interrupt in place while CPUs are frozen in s2idle:
++ * only a valid checksummed Double Click (0x0F) wakes macOS; noise, single taps, palm or
++ * bad checksums clear the latch and return to sleep without waking peripherals.
++ */
++static int
++sm8750_handle_touch_irq(struct baldur_nt_storm *storm)
++{
++	sm8750_pdc_touch_irqs++;
++	if (baldur_touch_irq != NULL) {
++		baldur_touch_irq[SM8750_TLMM_INTR_STS_OFF >> 2] = 0u;
++		__builtin_arm_dsb(DSB_SY);
++	}
++	if (sm8750_pdc_touch_armed && sm8750_pdc_ok) {
++		uint32_t pin = sm8750_tlmm_gpio_to_pdc_pin(baldur_gpio_touch);
++		if (pin != 0u) {
++			uint32_t pcfg = sm8750_pdc_rd32(SM8750_PDC_IRQ_CFG_BASE + 4u * pin);
++			sm8750_pdc_wr32(SM8750_PDC_IRQ_CFG_BASE + 4u * pin,
++			    sm8750_pdc_irq_cfg_arm(pcfg, SM8750_PDC_EDGE_RISING, true));
++		}
++	}
++	uint8_t frame[BALDUR_NT_FRAME_BYTES];
++	enum baldur_nt_gesture kind = BALDUR_NT_GESTURE_BAD_CHECKSUM;
++	uint8_t gid = 0u;
++	if (baldur_touch_read_gesture_frame(frame)) {
++		kind = baldur_nt_classify_gesture(frame, sizeof(frame), &gid);
++	}
++	if (kind == BALDUR_NT_GESTURE_DOUBLE_TAP) {
++		sm8750_pdc_touch_dt2w++;
++		(void)baldur_nt_storm_record(storm, kind);
++		return SM8750_WAKE_TOUCH;
++	}
++	sm8750_pdc_touch_ignored++;
++	if (baldur_touch_irq != NULL) {
++		baldur_touch_irq[SM8750_TLMM_INTR_STS_OFF >> 2] = 0u;
++		__builtin_arm_dsb(DSB_SY);
++	}
++	if (baldur_nt_storm_record(storm, kind)) {
++		sm8750_pdc_touch_storms++;
++		sm8750_pdc_disarm_touch_s2idle();
++	}
++	return 0;
++}
++
+ static int
+ sm8750_handle_hall_irq(void)
+ {
+@@ -2594,7 +2793,7 @@ sm8750_sdam2_write_forensics(uint32_t elapsed_s, uint32_t poll_count, uint32_t w
+ 	};
+ 	/* drivers/nvmem/qcom-spmi-sdam.c: persist packed v1 forensics in SDAM2 0x68..0x6f across reset. The wake reason takes the
+ 	 * low half of its byte: the high half is how the last session ended (baldur_reset_cause.h), which this does not touch. */
+-	_Static_assert(SM8750_WAKE_CANCELLED <= (uint8_t)~BALDUR_RESET_MASK, "a wake reason fits the low half of its byte");
++	_Static_assert(SM8750_WAKE_TOUCH <= (uint8_t)~BALDUR_RESET_MASK, "a wake reason fits the low half of its byte");
+ 	for (unsigned i = 0; i < sizeof(buf); i++) {
+ 		const uint8_t reg = (uint8_t)(SM8750_SLEEP_SDAM_OFFSET + i);
+ 		(void)(i == 6 ? sm8750_sdam_update8(SM8750_SDAM2_PPID, reg, (uint8_t)~BALDUR_RESET_MASK, buf[i]) :
+@@ -2620,7 +2819,9 @@ sm8750_s2idle_loop(struct sm8750_pm_wake *b, cpu_data_t *cdp, struct sm8750_idle
+ 	nanoseconds_to_absolutetime(NSEC_PER_SEC / 2, &key_abs);
+ 	const bool need_fast_poll = (b->src & (SM8750_SRC_KEYBOARD | SM8750_SRC_USB | SM8750_SRC_VOLUME_DOWN)) != 0u ||
+ 	    ((b->src & SM8750_SRC_POWER) != 0u && !sm8750_pdc_pon_armed) ||
+-	    ((b->src & SM8750_SRC_LID) != 0u && !sm8750_pdc_hall_armed);
++	    ((b->src & SM8750_SRC_LID) != 0u && !sm8750_pdc_hall_armed) ||
++	    ((b->src & SM8750_SRC_TOUCH) != 0u && !sm8750_pdc_touch_armed);
++	struct baldur_nt_storm touch_storm = { 0u, false };
+ 	uint32_t rpmh0[3] = { 0u, 0u, 0u };
+ 	sm8750_rpmh_read_counts(rpmh0);
+ 	uint64_t pinged = start;
+@@ -2634,6 +2835,17 @@ sm8750_s2idle_loop(struct sm8750_pm_wake *b, cpu_data_t *cdp, struct sm8750_idle
+ 			reason = r;
+ 			break;
+ 		}
++		if ((b->src & SM8750_SRC_TOUCH) != 0u && baldur_touch_irq != NULL &&
++		    (baldur_touch_irq[SM8750_TLMM_INTR_STS_OFF >> 2] & 1u) != 0u) {
++			int tw = sm8750_handle_touch_irq(&touch_storm);
++			if (tw != 0) {
++				reason = tw;
++				break;
++			}
++			if (touch_storm.tripped) {
++				b->src &= ~(uint32_t)SM8750_SRC_TOUCH;
++			}
++		}
+ 		uint64_t now = sm8750_counter();
+ 		if (limit != 0 && now - start >= limit) {
+ 			reason = SM8750_WAKE_TIMER;
+@@ -2683,6 +2895,15 @@ sm8750_s2idle_loop(struct sm8750_pm_wake *b, cpu_data_t *cdp, struct sm8750_idle
+ 				reason = wr;
+ 				break;
+ 			}
++		} else if (id == SM8750_PDC_TOUCH_INTID && sm8750_pdc_touch_armed) {
++			int wr = sm8750_handle_touch_irq(&touch_storm);
++			if (wr != 0) {
++				reason = wr;
++				break;
++			}
++			if (touch_storm.tripped) {
++				b->src &= ~(uint32_t)SM8750_SRC_TOUCH;
++			}
+ 		} else if (id == SM8750_PDC_SPMI_INTID && (sm8750_pdc_pon_armed || sm8750_pdc_rtc_armed)) {
+ 			int wr = sm8750_handle_spmi_irq();
+ 			if (wr == SM8750_RTC_FEED) {
+@@ -2941,11 +3162,11 @@ sm8750_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 		sm8750_s2idle_lid_opened();
+ 	}
+ 	sm8750_wdt_arm();
+-	printf("sm8750-sleep: suspend %u: CPUs down to %s, wake on%s%s%s%s%s%s, poll %u ms, watchdog %s\n", n,
++	printf("sm8750-sleep: suspend %u: CPUs down to %s, wake on%s%s%s%s%s%s%s, poll %u ms, watchdog %s\n", n,
+ 	    sm8750_idle_e[level].name, base.src & SM8750_SRC_POWER ? " power-key" : "", base.src & SM8750_SRC_LID ? " cover-open" : "",
+ 	    base.src & SM8750_SRC_KEYBOARD ? " keyboard" : "", base.src & SM8750_SRC_USB ? " usb" : "",
+-	    base.src & SM8750_SRC_VOLUME_DOWN ? " volume-down" : "", sm8750_sleep_max_s ? " timer" : "", sm8750_sleep_poll_ms,
+-	    sm8750_wdt_on ? "armed (32 s bite)" : "off");
++	    base.src & SM8750_SRC_VOLUME_DOWN ? " volume-down" : "", base.src & SM8750_SRC_TOUCH ? " touch" : "",
++	    sm8750_sleep_max_s ? " timer" : "", sm8750_sleep_poll_ms, sm8750_wdt_on ? "armed (32 s bite)" : "off");
+ 	if (sm8750_sleep_max_s) {
+ 		printf("sm8750-sleep: automatic wake after %u s (sm8750-sleep-max)\n", sm8750_sleep_max_s);
+ 	}
+@@ -3232,11 +3453,12 @@ sm8750_sleep_format(char *buf, size_t len)
+ 	}
+ 	if (n < len) {
+ 		sm8750_append_fmt(&n, len, snprintf(buf + n, len - n,
+-		    "; pdc v%#x (%s, spi hall:%d spmi:%d, irqs hall:%u pon:%u rtc:%u foreign:%u); sdam2 %#x (%s)",
++		    "; pdc v%#x (%s, spi hall:%d spmi:%d touch:%d, irqs hall:%u pon:%u rtc:%u touch:%u(dt2w:%u ign:%u storm:%u) foreign:%u); sdam2 %#x (%s)",
+ 		    sm8750_pdc_version, sm8750_pdc_ok ? "v3.2+" : "off",
+-		    sm8750_pdc_hall_attached ? 1 : 0, sm8750_pdc_spmi_attached ? 1 : 0,
+-		    sm8750_pdc_hall_irqs, sm8750_pdc_pon_irqs, sm8750_pdc_rtc_irqs, sm8750_pdc_foreign_spmi,
+-		    (unsigned)SM8750_SLEEP_SDAM_OFFSET, sm8750_sdam2_ensure_ready() ? "ready" : "off"));
++		    sm8750_pdc_hall_attached ? 1 : 0, sm8750_pdc_spmi_attached ? 1 : 0, sm8750_pdc_touch_attached ? 1 : 0,
++		    sm8750_pdc_hall_irqs, sm8750_pdc_pon_irqs, sm8750_pdc_rtc_irqs,
++		    sm8750_pdc_touch_irqs, sm8750_pdc_touch_dt2w, sm8750_pdc_touch_ignored, sm8750_pdc_touch_storms,
++		    sm8750_pdc_foreign_spmi, (unsigned)SM8750_SLEEP_SDAM_OFFSET, sm8750_sdam2_ensure_ready() ? "ready" : "off"));
+ 	}
+ 	if (n < len) {
+ 		sm8750_append_fmt(&n, len, snprintf(buf + n, len - n, "\n"));
+@@ -3273,6 +3495,15 @@ sm8750_sleep_init(void)
+ 	if (PE_parse_boot_argn("sm8750-sleep-kbd-gpio", &sm8750_gpio_kbd_status, sizeof(sm8750_gpio_kbd_status)) && sm8750_gpio_kbd_status >= 256) {
+ 		sm8750_gpio_kbd_status = SM8750_GPIO_KBD_STATUS;
+ 	}
++	if (PE_parse_boot_argn("baldur-sleep-touch-gpio", &baldur_gpio_touch, sizeof(baldur_gpio_touch)) && baldur_gpio_touch >= 256) {
++		baldur_gpio_touch = SM8750_PDC_TOUCH_GPIO;
++	}
++	if (PE_parse_boot_argn("baldur-touch-dt2w", &baldur_touch_dt2w_arg, sizeof(baldur_touch_dt2w_arg))) {
++		baldur_touch_dt2w_arg_seen = true;
++		if (baldur_touch_dt2w_arg == 1u) {
++			sm8750_sleep_wake |= SM8750_SRC_TOUCH;
++		}
++	}
+ 	PE_parse_boot_argn("sm8750-sleep-test-count", &sm8750_sleep_test_count, sizeof(sm8750_sleep_test_count));
+ 	PE_parse_boot_argn("sm8750-sleep-cancel-test", &sm8750_sleep_cancel_test, sizeof(sm8750_sleep_cancel_test));
+ 	if (sm8750_sleep_poll_ms < 20) {
+@@ -3293,7 +3524,7 @@ sm8750_sleep_init(void)
+ 	    THREAD_CALL_OPTIONS_ONCE);
+ 	sm8750_sleep_on = true;
+ 	printf("sm8750-sleep: system sleep is suspend-to-idle: CPUs down to %s while suspended (%s), wake mask %#x (1 power key, "
+-	    "2 cover open, 4 usb, 8 volume-down, 16 keyboard), poll %u ms%s\n", sm8750_idle_e[level].name,
++	    "2 cover open, 4 usb, 8 volume-down, 16 keyboard, 32 touch), poll %u ms%s\n", sm8750_idle_e[level].name,
+ 	    sm8750_osi ? "OS-initiated" : "platform-coordinated", sm8750_sleep_wake, sm8750_sleep_poll_ms,
+ 	    sm8750_sleep_test_s ? ", test sleeps (sm8750-sleep-test)" : "");
+ 	if (sm8750_llcc_live && sm8750_sleep_state >= 3 && level < 3) {
+@@ -3420,6 +3651,17 @@ sm8750_s2idle_cancel_test_due(void)
+ 	return false;
+ }
+ 
++__attribute__((used)) void
++baldur_s2idle_touch_set_armed(bool armed __unused)
++{
++}
++
++__attribute__((used)) bool
++baldur_s2idle_touch_is_armed(void)
++{
++	return false;
++}
++
+ uint32_t sm8750_rpmh_drv2_owner = 0;
+ 
+ kern_return_t
+diff --git a/osfmk/arm64/sm8750_pm.h b/osfmk/arm64/sm8750_pm.h
+index 1a03aec..b5c217f 100644
+--- a/osfmk/arm64/sm8750_pm.h
++++ b/osfmk/arm64/sm8750_pm.h
+@@ -70,6 +70,9 @@ void sm8750_s2idle_cancel_window(bool fresh, bool lid_sleep);
+ void sm8750_s2idle_lid_opened(void);
+ /* IOCPUSleepKernel: sm8750-sleep-cancel-test names the suspend about to happen. */
+ bool sm8750_s2idle_cancel_test_due(void);
++/* BaldurTouch NT36536 DT2W s2idle handoff: true only when 0x13 wakeup gesture mode is armed. */
++void baldur_s2idle_touch_set_armed(bool armed);
++bool baldur_s2idle_touch_is_armed(void);
+ 
+ /*
+  * k27 0063: the Gunyah watchdog's one owner (machine_routines.c). WHO is a SM8750_WDT_* of sm8750_guard_policy.h; the first holder
+@@ -123,5 +126,6 @@ __END_DECLS
+ #define SM8750_WAKE_IRQ          7   /* an interrupt other than the poll timer was pending */
+ #define SM8750_WAKE_KEYBOARD     8   /* the keyboard's status line (gpio95, latched by BaldurKeyboard) */
+ #define SM8750_WAKE_CANCELLED    9   /* k27 0064: driver veto or stale lid sleep; nothing was suspended */
++#define SM8750_WAKE_TOUCH        10  /* NT36536 double-tap wakeup gesture (gpio158 / PDC pin 104) */
+ 
+ #endif /* _ARM64_SM8750_PM_H_ */
+diff --git a/osfmk/arm64/sm8750_pm_policy.h b/osfmk/arm64/sm8750_pm_policy.h
+index 7911dcc..6a1c9aa 100644
+--- a/osfmk/arm64/sm8750_pm_policy.h
++++ b/osfmk/arm64/sm8750_pm_policy.h
+@@ -133,6 +133,7 @@ baldur_cpuidle_effective_level(int configured_level, uint32_t wfi_holds, bool al
+ #define SM8750_SRC_USB           0x04
+ #define SM8750_SRC_VOLUME_DOWN   0x08
+ #define SM8750_SRC_KEYBOARD      0x10
++#define SM8750_SRC_TOUCH         0x20
+ 
+ #define SM8750_PON_KPDPWR        0x80    /* PMK8550 PON INT_RT_STS: the power key */
+ #define SM8750_PON_RESIN         0x40    /* volume-down */
+@@ -178,6 +179,7 @@ sm8750_pm_wake_arm(struct sm8750_pm_wake *b, uint32_t wanted, bool pon_present,
+ #define SM8750_PM_WAKE_USB          4
+ #define SM8750_PM_WAKE_VOLUME_DOWN  5
+ #define SM8750_PM_WAKE_KEYBOARD     8
++#define SM8750_PM_WAKE_TOUCH        10
+ 
+ /* One poll's readings of the armed sources (the others are not read and their values ignored): a wake reason, else 0. The power
+  * key and volume-down wake on their press (released -> pressed), the cover after two open readings in a row. */

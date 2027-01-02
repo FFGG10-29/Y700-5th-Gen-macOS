@@ -80,6 +80,10 @@ extern "C" {
 extern volatile int32_t sm8750_thermal_state;
 // The kernel's sysctl by name (bsd/kern/kern_newsysctl.c).
 int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
+// Exported IOPMrootDomain::reportUserInput() (iokit/Kernel/IOPMrootDomain.cpp): on arm64 macOS
+// (!DISPLAY_WRANGLER_PRESENT), submits kStimulusDarkWakeActivityTickle when Graphics capability
+// is off so DarkWake promotes to FullWake even if powerd already holds UserIsActive/PreventSystemSleep.
+void iopmRootDomainReportUserInput(IOPMrootDomain *self) __asm__("__ZN14IOPMrootDomain15reportUserInputEv");
 // Post-mortem breadcrumb: 1 started, 2 running.
 volatile int32_t sm8750_policy_stage = 0;
 }
@@ -592,7 +596,10 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
         break;
       case Kind::userActive:
         __atomic_add_fetch(&fUserActive, 1u, __ATOMIC_RELAXED);
-        if (fConfig.act && root) root->requestUserActive(this, x.why);
+        if (fConfig.act && root) {
+          iopmRootDomainReportUserInput(root);
+          root->requestUserActive(this, x.why);
+        }
         note("root domain: %s (%s): the display wakes", fConfig.act ? "user active requested" : "would request user active", x.why);
         break;
       case Kind::thermalProfile: {

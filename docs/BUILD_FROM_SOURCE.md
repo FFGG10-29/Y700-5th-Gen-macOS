@@ -90,7 +90,9 @@ python3 firmware/baldur/validate_memory_map.py
 ## 三、编译 SM8850 UEFI（`boot_b` 镜像，仅首次或改动 UEFI 时需要）
 
 ```bash
-bash tools/build-baldur-uefi.sh
+bash tools/build-baldur-uefi.sh               # 16GB (默认)
+bash tools/build-baldur-uefi.sh --ram-gb 12   # 12GB
+bash tools/build-baldur-uefi.sh --ram-gb 24   # 24GB
 ```
 
 输出位于 `build/uefi/`。重打包 `boot-baldur-uefi-v4.img` 时，必须使用目标机本机备份的 `boot_a` 作为底座，再写入 `boot_b`。
@@ -99,37 +101,64 @@ bash tools/build-baldur-uefi.sh
 
 ## 四、编译 XNU 内核集合、驱动与用户态组件
 
-### 1. 编译持久化 `kernelcollection-persistent.bin` 与 Wi-Fi / 自动旋屏守护进程
+### 1. 编译持久化 `kernelcollection-persistent.bin`、Wi-Fi、自动旋屏和视频插件
 
 ```bash
 ./xnu-kit/tools/build collection --persistent-data --output build/xnu-sm8850 --inputs ../inputs
 ./xnu-kit/tools/build wifi       --persistent-data --output build/xnu-sm8850 --inputs ../inputs
 ./xnu-kit/tools/build rotate     --persistent-data --output build/xnu-sm8850 --inputs ../inputs
+./xnu-kit/tools/build utilities  --output build/xnu-sm8850 --inputs ../inputs
 
 mkdir -p build/xnu build/baldur-fw/userland
 cp -f build/xnu-sm8850/kernelcollection-persistent.bin build/xnu/kernelcollection.bin
 cp -f build/xnu-sm8850/rotate/install/usr/local/libexec/sm8750-rotated build/baldur-fw/userland/sm8750-rotated
 ```
 
-### 2. 编译 Liquid Glass 虚拟键盘（`baldur-osk`）
+### 2. 编译虚拟键盘与桌面套件（`baldur-osk` + TouchKeys + `sherpa-onnx`）
 
 ```bash
+# 提前缓存 sherpa-onnx v1.12.23 静态库（SHA-256 校验，仅编入引擎，不含 228 MB 语音模型）
+mkdir -p ../inputs/sherpa-onnx
+curl -fL --retry 3 -o ../inputs/sherpa-onnx/sherpa-onnx-v1.12.23-osx-universal2-static-no-tts.tar.bz2 \
+  https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.12.23/sherpa-onnx-v1.12.23-osx-universal2-static-no-tts.tar.bz2
+tar -xjf ../inputs/sherpa-onnx/sherpa-onnx-v1.12.23-osx-universal2-static-no-tts.tar.bz2 -C ../inputs/sherpa-onnx
+
 docker run --rm -v "$(pwd)/..:/work" gunyahvm-macos-kit-build:1a685a24600754c0 bash -lc '
 set -e
+SDK=/work/inputs/sherpa-onnx/sherpa-onnx-v1.12.23-osx-universal2-static-no-tts
 clang -target arm64-apple-macos15.0 -isysroot /work/inputs/MacOSX26.1.sdk -fuse-ld=lld \
   -O2 -Wall -Wextra -fobjc-arc \
-  -framework Cocoa -framework CoreGraphics -framework CoreServices \
+  -I"$SDK/include" -I/work/y700-5th-macos/tools/baldur-osk -I/work/y700-5th-macos/tools/baldur-osk/touchkeys \
+  /work/y700-5th-macos/tools/baldur-osk/baldur-osk.m \
+  /work/y700-5th-macos/tools/baldur-osk/touchkeys/BaldurKeys.m \
+  /work/y700-5th-macos/tools/baldur-osk/touchkeys/BaldurPinyin.m \
+  "$SDK"/lib/*.a -lc++ \
+  -framework Cocoa -framework Carbon -framework CoreGraphics -framework CoreServices \
   -framework ApplicationServices -framework IOKit -framework QuartzCore \
+  -framework Accelerate -framework AVFoundation -framework CoreML -framework CoreMedia \
+  -framework AudioToolbox -framework CoreText \
+  -Wl,-sectcreate,__TEXT,__info_plist,/work/y700-5th-macos/tools/baldur-osk/Info.plist \
+  -Wl,-dead_strip \
+  -o /work/y700-5th-macos/build/baldur-fw/userland/baldur-osk
+clang -target arm64-apple-macos15.0 -isysroot /work/inputs/MacOSX26.1.sdk -fuse-ld=lld \
+  -O2 -Wall -Wextra -Werror \
+  -I/work/y700-5th-macos/tools/baldur-pen \
+  /work/y700-5th-macos/tools/baldur-pen/baldur-pen-bridge.c \
+  -framework ApplicationServices -framework IOKit -framework CoreFoundation \
   -Wl,-adhoc_codesign \
-  -o /work/y700-5th-macos/build/baldur-fw/userland/baldur-osk \
-  /work/y700-5th-macos/tools/baldur-osk/baldur-osk.m
+  -o /work/y700-5th-macos/build/baldur-fw/userland/baldur-pen-bridge
 '
+build/xnu-sm8850/graphics-tools/rcodesign sign --config-file /dev/null \
+  --binary-identifier org.baldur.osk \
+  --info-plist-file tools/baldur-osk/Info.plist \
+  build/baldur-fw/userland/baldur-osk
 ```
 
 ### 3. 编译 Android 端安全切槽工具（`baldur-set-tries1`）
 
 ```bash
 mkdir -p build/release
+cp tools/baldur-boot-gui/ksu_module/dualboot_bootmenu/baldur-arm-once.sh build/release/
 aarch64-linux-gnu-gcc -O2 -static -Wall -Wextra -o build/release/baldur-set-tries1 tools/baldur-set-tries1.c
 ```
 
@@ -145,8 +174,8 @@ sys.path.insert(0, "xnu-kit/tools/build-support")
 import trustcache
 root = pathlib.Path(".")
 machos = [
-    root / "build/baldur-fw/metal-addon/GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal",
-    root / "build/baldur-fw/metal-addon/GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib",
+    root / "build/baldur-fw/metal-addon/GPUBundles/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal",
+    root / "build/xnu-sm8850/utilities/install/System/Library/Video/Plug-Ins/BaldurVideoService.bundle/Contents/MacOS/BaldurVideoService",
     root / "build/xnu-sm8850/wifi/install/usr/local/libexec/wcn7860-firmware",
     root / "build/xnu-sm8850/wifi/install/usr/local/libexec/sm8750-wifi-controls",
     root / "build/xnu-sm8850/wifi/install/usr/local/libexec/sm8750-wifi-supplicant",
@@ -165,14 +194,19 @@ PY
 python3 tools/build-baldur-camera.py
 
 # 2. 构建 Project APFS 叠加镜像 (scratch-project.img)
-PATH="$(pwd)/build/host-bin:$PATH" python3 tools/build-baldur-project.py
+PATH="$(pwd)/build/host-bin:$PATH" python3 tools/build-baldur-project.py --xnu-output build/xnu-sm8850
 
-# 3. 打包 1 GiB FAT32 macos_esp 镜像并压缩、生成 SHA-256
-python3 tools/pack-baldur-esp.py
+# 3. 完整镜像默认带双语菜单，使用第三节生成的 build/uefi/BaldurButtonsDxe.efi。
+# 同步打包 12GB / 16GB / 24GB 1 GiB FAT32 macos_esp 镜像并压缩、生成 SHA-256
 mkdir -p build/release
-gzip -c -1 build/esp/baldur-macos-esp.img > build/release/baldur-macos-esp.img.gz
-sha256sum build/release/baldur-macos-esp.img.gz > build/release/SHA256SUMS.txt
+for ram in 12 16 24; do
+  python3 tools/pack-baldur-esp.py --ram-gb "$ram" --output "build/esp/baldur-macos-esp-${ram}gb.img"
+  gzip -c -1 "build/esp/baldur-macos-esp-${ram}gb.img" > "build/release/baldur-macos-esp-${ram}gb.img.gz"
+done
+(cd build/release && sha256sum baldur-macos-esp-24gb.img.gz baldur-macos-esp-16gb.img.gz baldur-macos-esp-12gb.img.gz > SHA256SUMS.txt)
 ```
+
+12 GB、16 GB 和 24 GB 完整镜像都包含[图形菜单](DUALBOOT_BOOT_GUI.md)和 `baldur-menu=1`（打包时传 `--ram-gb {12|16|24}`）。需要关闭 SDAM2 记忆时，在打包命令中加入 `--without menu-memory`。需要原版 UniXNU 菜单时加入 `--without boot-gui`。仅打包内核、未提供 Project 时沿用 UniXNU。
 
 完成后可按 [docs/FLASHING_AND_DUALBOOT.md](FLASHING_AND_DUALBOOT.md) 或 [docs/AI_WINDOWS_INSTALL_PROMPT.md](AI_WINDOWS_INSTALL_PROMPT.md) 刷入设备。
 

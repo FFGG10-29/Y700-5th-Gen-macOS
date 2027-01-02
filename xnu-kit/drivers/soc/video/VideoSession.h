@@ -294,7 +294,7 @@ public:
       r.errorPort = port;
       r.errorId = id;
       r.errorHeader = header;
-      if(code==kErrHfiTimeout && streaming && !cleanup && timeoutObserver)
+      if((code==kErrHfiTimeout || code==kErrStalled) && streaming && !cleanup && timeoutObserver)
         timeoutObserver(observerContext,*this);
       o.hw.note("V4 first-error %d stage %u session %08x header %u type %08x flags %08x port %u packet %u", code, r.stage, sessionId,
                 header, type, flags, port, id);
@@ -865,8 +865,10 @@ public:
       ledger.ack = r.drainAck; ledger.last = r.last;
       if (!ledger.pending && !ledger.draining && ledger.inputsEmpty()) deadline = UINT64_MAX;
     }
+    // A stalled stream without its next picture within 5 s says nothing about firmware health:
+    // close only this session; if STOP or CLOSE also times out, wait() escalates to kErrHfiTimeout (coreFatal).
     if (o.hw.nowUs() >= deadline && !cleanup)
-      rc = fail(kErrHfiTimeout);
+      rc = fail(streaming ? kErrStalled : kErrHfiTimeout);
     return rc;
   }
   template <class Done> int wait(Done done, unsigned ms = 1000)

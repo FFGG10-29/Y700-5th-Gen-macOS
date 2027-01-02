@@ -127,17 +127,22 @@ uint64_t identityLeafEnd(Hal &hal, const Walk &walk, uint64_t address)
 
 template <class Hal>
 bool identityStream(Hal &hal, const DpMappingRoutes &routes, const sm8750dpu::SmmuEntry &entry,
-                    uint64_t begin, uint64_t end)
+                    uint64_t begin, uint64_t end, const char **why = nullptr)
 {
+  const auto fail = [&](const char *reason) {
+    if (why) *why = reason;
+    return false;
+  };
   const unsigned route = (entry.s2cr >> 16) & 3u, type = (entry.bank.cbar >> 16) & 3u;
   if (route == 1) return true;
-  if (route != 0 || type > 1 || !entry.bank.read || !routes.exclusiveDisplayBank(entry.s2cr & 0xffu)) return false;
+  if (route != 0 || type > 1 || !entry.bank.read) return fail("smmu-bank-state");
+  if (!routes.exclusiveDisplayBank(entry.s2cr & 0xffu)) return fail("smmu-shared-bank");
   if (!(entry.bank.sctlr & 1u)) return true;
   Walk walk;
-  if (!readWalk(routes, entry, end, walk)) return false;
+  if (!readWalk(routes, entry, end, walk)) return fail("smmu-walk-cfg");
   for (uint64_t address = begin; address < end;) {
     const uint64_t leafEnd = identityLeafEnd(hal, walk, address);
-    if (leafEnd <= address) return false;
+    if (leafEnd <= address) return fail("smmu-pte-walk");
     address = leafEnd;
   }
   return true;
@@ -146,18 +151,23 @@ bool identityStream(Hal &hal, const DpMappingRoutes &routes, const sm8750dpu::Sm
 }  // namespace dp_mapping
 
 template <class Hal>
-bool proveDpMapping(Hal &hal, const baldur_display_smmu::Permit &permit, uint64_t begin, uint64_t end, DpMappingProof &out)
+bool proveDpMapping(Hal &hal, const baldur_display_smmu::Permit &permit, uint64_t begin, uint64_t end,
+                    DpMappingProof &out, const char **why = nullptr)
 {
   using namespace baldur_display_smmu;
-  out = {};
-  if (begin < 0x80000000ull || begin >= end || end > (1ull << 32) ||
-      permit.context == Context::unknown || !current(permit))
+  const auto fail = [&](const char *reason) {
+    if (why) *why = reason;
     return false;
+  };
+  out = {};
+  if (begin < 0x80000000ull || begin >= end || end > (1ull << 32)) return fail("smmu-range");
+  if (permit.context == Context::unknown || !current(permit)) return fail("smmu-permit");
   DpMappingRoutes first, last;
-  if (!readDpMappingRoutes(hal, first)) return false;
+  if (!readDpMappingRoutes(hal, first)) return fail("smmu-routes");
   for (const auto &stream : first.streams)
-    if (!dp_mapping::identityStream(hal, first, stream, begin, end)) return false;
-  if (!readDpMappingRoutes(hal, last) || !sameDpMappingRoutes(first, last) || !current(permit)) return false;
+    if (!dp_mapping::identityStream(hal, first, stream, begin, end, why)) return false;
+  if (!readDpMappingRoutes(hal, last) || !sameDpMappingRoutes(first, last) || !current(permit))
+    return fail("smmu-unstable");
   out = {true, permit.generation, begin, end, last};
   return true;
 }

@@ -130,11 +130,11 @@ static void usbHvcMenu() {
 
 static void packSerialAndCycles() {
     // A constant, the same on every tablet: no device identity in a report users paste.
-    assert(strcmp(kPackSerial, "BALDUR-BATTERY-INTERNAL") == 0);
+    assert(strcmp(kPackSerial, "BALDUR-BATTERY-INTERN0") == 0);
     // Non-empty, as powerd requires, and neither 17 nor 18 characters: no Apple manufacture date decoded from it.
     assert(strlen(kPackSerial) == 22);
     assert(strlen(kPackSerial) != 17 && strlen(kPackSerial) != 18);
-    assert(strncmp(kPackSerial, "BALDUR-", 6) == 0);
+    assert(strncmp(kPackSerial, "BALDUR-", 7) == 0);
 
     PackCycles c;
     assert(!c.known && c.count == 0);
@@ -147,10 +147,32 @@ static void packSerialAndCycles() {
     puts("pack serial and cycle latch PASS");
 }
 
+static void resetOnWakeOrStale() {
+    Run t;
+    // Drain on a weak source at 2% until the 30 s settle latch trips critical.
+    auto v = t.at(2, -1500, true, false, 25000);
+    assert(v.external && !v.critical);
+    v = t.at(2, -1500, true, false, 5000);
+    assert(!v.external && v.critical);
+    // Clearing Reserve (as AppleSmartBattery::stale() / wake() does) grants a negotiating charger
+    // a fresh 30 s window instead of tripping kIOPMPowerEmergency on the first post-wake sample.
+    t.r = {};
+    v = t.at(2, -1500, true, false, 25000);
+    assert(v.external && !v.critical);
+    v = t.at(2, -1500, true, false, 5000);
+    assert(!v.external && v.critical);
+    // Offline <= 2% stays immediately critical even right after a reset.
+    t.r = {};
+    v = t.at(2, -1500, false, false);
+    assert(!v.external && v.critical);
+    puts("reserve reset on wake/stale PASS");
+}
+
 int main() {
     onBattery();
     weakSource();
     plugAtCritical();
+    resetOnWakeOrStale();
     firmwareTimeRemaining();
     usbHvcMenu();
     packSerialAndCycles();

@@ -67,6 +67,7 @@ constexpr bool bootSignatureOk(uint8_t resetState, uint8_t fwVer, uint8_t fwVerB
 struct TouchWakeMachine {
     WakePhase phase = WakePhase::Active;
     bool forceReload = false;
+    bool dt2wActive = false;
     uint8_t expectedFwVer = 0;
     uint32_t sleeps = 0;
     uint32_t wakes = 0;
@@ -75,6 +76,8 @@ struct TouchWakeMachine {
     uint32_t reloads = 0;
     uint32_t reloadFailures = 0;
     uint32_t drainedFrames = 0;
+    uint32_t dt2wArmedCount = 0;
+    uint32_t dt2wEvents = 0;
 
     constexpr bool asleep() const { return phase == WakePhase::Asleep; }
     constexpr bool reloading() const
@@ -97,6 +100,7 @@ struct TouchWakeMachine {
         if (wantSleep) {
             if (phase != WakePhase::Asleep) {
                 phase = WakePhase::Asleep;
+                dt2wActive = false;
                 ++sleeps;
             }
             ops.onSleep();
@@ -105,6 +109,7 @@ struct TouchWakeMachine {
 
         if (phase == WakePhase::Asleep) {
             phase = WakePhase::Wake;
+            dt2wActive = false;
             // Match Linux drivers/input/touchscreen/nt36536/nt36536.c nvt_ts_resume: L12B stays up across
             // display sleep so passive SRAM bytes remain stale at T=0 ms while Sm8750Dpu runs DCS 0x11
             // Sleep-Out (~135 ms); always wait the 500 ms TDDI settle and reload cascade SRAM on wake.
@@ -155,6 +160,59 @@ struct TouchWakeMachine {
         if (ops.irqLatched()) return kDrainYieldMs;
         ops.armIrq();
         return !irqLive ? kFallbackPollMs : (deferredUuid ? kDeferredUuidMs : kActiveIdleWaitMs);
+    }
+
+    // Extended pass supporting hardware NT36536 wakeup gesture mode (0x13) across
+    // both display-off sleep (CPU awake, TLMM summary IRQ) and system S2idle
+    // (TLMM summary masked, PDC pin 104 / INTID 647 armed in kernel).
+    template <class Ops>
+    uint32_t stepDt2w(Ops &ops, bool wantSleep, bool systemAsleep, bool dt2wWanted, bool irqLive, bool deferredUuid)
+    {
+        if (wantSleep) {
+            if (phase != WakePhase::Asleep) {
+                phase = WakePhase::Asleep;
+                ++sleeps;
+                const bool canArm = dt2wWanted && !forceReload;
+                dt2wActive = canArm && ops.armGestureSleep();
+                if (dt2wActive) ++dt2wArmedCount;
+            } else if (dt2wActive && !dt2wWanted) {
+                // One-way disarm while asleep (matches Linux 0248 nvt_pm_suspend):
+                // the chip cannot re-enter 0x13 after 0x11 deep sleep until next wake.
+                dt2wActive = false;
+                ops.disarmGestureToDeepSleep();
+            }
+
+            if (dt2wActive) {
+                if (systemAsleep) {
+                    ops.handoffGestureToS2idle();
+                    return kAsleepWaitMs;
+                }
+                unsigned serviced = 0;
+                while (serviced < kMaxDrainFrames && ops.irqLatched()) {
+                    ops.maskAndClearIrq();
+                    ++serviced;
+                    ++dt2wEvents;
+                    ops.readGestureFrame();
+                }
+                ops.ackPanelSleepWhileGestureArmed();
+                if (ops.irqLatched()) return kDrainYieldMs;
+                ops.armIrq();
+                return irqLive ? kAsleepWaitMs : kFallbackPollMs;
+            }
+
+            ops.onSleep();
+            return kAsleepWaitMs;
+        }
+
+        if (phase == WakePhase::Asleep) {
+            dt2wActive = false;
+            ops.onWakeFromSleep();
+            phase = WakePhase::Wake;
+            forceReload = true;
+            ++wakes;
+        }
+
+        return step(ops, false, irqLive, deferredUuid);
     }
 };
 

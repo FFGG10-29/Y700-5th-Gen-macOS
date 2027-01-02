@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # Work around Apple Account photo picker error 16632 on baldur.
 # Use only the local stock pictures. Keep both sets for reversible switches.
 set -euo pipefail

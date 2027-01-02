@@ -90,6 +90,7 @@ struct RecoveryGuard {
     volatile uint32_t waitGate = 0u;
     volatile uint32_t hfiGen = 0u;
     volatile uint32_t ifpcSuppressed = 0u;
+    volatile uint32_t recovering = 0u;
 
     bool tryEnterWait(const volatile bool *apiUp) {
         if (!apiUp || !__atomic_load_n(apiUp, __ATOMIC_ACQUIRE)) return false;
@@ -118,10 +119,21 @@ struct RecoveryGuard {
         return (__atomic_load_n(&waitGate, __ATOMIC_ACQUIRE) & kGateClosed) != 0u;
     }
 
+    bool isRecovering() const {
+        return __atomic_load_n(&recovering, __ATOMIC_ACQUIRE) != 0u;
+    }
+
+    // During a transient hang recovery, keep shared status pages non-poisoned so userspace
+    // (NMAdrenoMetal / WindowServer) does not latch permanent device-lost (-6) before recovery finishes.
+    bool statusEffectivelyUp(bool apiUp) const {
+        return apiUp || isRecovering();
+    }
+
     // Suppresses IFPC without overwriting policy/user gGpuIfpcWant, closes the waiter gate,
     // marks the GPU API down, and advances the HFI session generation so any pre-recovery vote
     // queued behind gHfiLock is rejected even after recovery completes.
     uint32_t beginRecovery(volatile bool *apiUp) {
+        __atomic_store_n(&recovering, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&ifpcSuppressed, 1u, __ATOMIC_RELEASE);
         __atomic_or_fetch(&waitGate, kGateClosed, __ATOMIC_ACQ_REL);
         if (apiUp) {
@@ -135,6 +147,7 @@ struct RecoveryGuard {
             __atomic_and_fetch(&waitGate, ~kGateClosed, __ATOMIC_RELEASE);
         }
         __atomic_store_n(&ifpcSuppressed, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&recovering, 0u, __ATOMIC_RELEASE);
     }
 
     uint32_t snapshotHfiGen() const {

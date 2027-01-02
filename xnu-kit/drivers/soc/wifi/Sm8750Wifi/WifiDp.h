@@ -36,8 +36,9 @@ namespace sm8750wifi {
 // DP_REO_EXCEPTION_RING_SIZE=128 (dp.h:211, dp.c:498), WBM2SW3 rx_release_ring_size=16384 (core.c:56, dp.c:489-491),
 // WBM idle link=32768 (dp.c:709-734, dp.h:188-194, hal.h:45-48: 2730+227+4681+10922=18560 rounded up to power of 2;
 // direct ring since 32768*8=256 KiB < 2 MiB threshold at dp.c:788-793). TX copies frames into DMA-window buffers rather than
-// Linux's 32768-entry pool (core.c:51,54, dp.c:473), sized to firmware MSDU descriptors kWmiCfgNumMsduDesc=0x400 (wifi7/wmi.c:92).
-constexpr uint32_t kDpTclEntries = 512, kDpTxCompEntries = kWmiCfgNumMsduDesc, kDpReoEntries = 2048, kDpReoExcEntries = 128,
+// Linux's 32768-entry pool (core.c:51,54, dp.c:473); firmware MSDU descriptors stay kWmiCfgNumMsduDesc=0x400 (wifi7/wmi.c:92),
+// while doubling the host WBM2SW0 completion ring and TX buffer pool to 2048/2047 gives headroom for TCP bursts + AWDL.
+constexpr uint32_t kDpTclEntries = 512, kDpTxCompEntries = kWmiCfgNumMsduDesc * 2u, kDpReoEntries = 2048, kDpReoExcEntries = 128,
                    kDpRelEntries = 16384, kDpIdleEntries = 32768;
 static_assert(SM8750_WIFI_NET_QUEUE_SLOTS == kDpTclEntries, "software TX queue tracks TCL ring depth");
 constexpr uint32_t kDpTxBuffers = kDpTxCompEntries - 1, kDpTxBufferBytes = 2048;
@@ -326,7 +327,7 @@ inline void pushLinkReturn(CeRing &release, uint32_t lo, uint32_t hi)
   put32(cmd + 4, hi);
   put32(cmd + 8, kDpRelSrcSw | (kDpRelBmActPutInIdle << kDpRelBmActShift) | (kDpRelDescTypeMsduLink << kDpRelDescTypeShift));
   for (uint32_t w = 3; w < release.words; ++w) put32(cmd + w * 4, 0);
-  release.ours = (release.ours + 1) % release.entries;
+  if (++release.ours == release.entries) release.ours = 0;
 }
 
 inline bool reoExcPending(const Dp &dp)
@@ -629,7 +630,7 @@ inline uint32_t dpReapTx(Dp &dp, const ChipIo &io)
       dp.tx[cookie].nextFree = uint16_t(dp.freeTx);
       dp.freeTx = cookie;
     } else ++dp.st.txBadCookie;
-    r.ours = (r.ours + 1) % r.entries;
+    if (++r.ours == r.entries) r.ours = 0;
     moved = true;
     ++seen;
   }
@@ -690,10 +691,14 @@ inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t cs
     return false;
   }
   CeRing &r = dp.tcl;
-  const uint32_t theirs = slotOf(r, load(r.theirs));
-  if ((r.ours + 1) % r.entries == theirs) {
-    ++dp.st.txRingFull;
-    return false;
+  const uint32_t next = (r.ours + 1u == r.entries) ? 0u : (r.ours + 1u);
+  // Lazily refresh hardware consumer tail only when our cached tail indicates the ring may be full.
+  if (next == r.taken) {
+    r.taken = slotOf(r, load(r.theirs));
+    if (next == r.taken) {
+      ++dp.st.txRingFull;
+      return false;
+    }
   }
   DpTxBuf &b = dp.tx[buffer];
   dp.freeTx = b.nextFree;
@@ -710,7 +715,7 @@ inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t cs
   put32(e + 20, kDpTclTidOverwrite | (dp.tid & 0xfu) << kDpTclTidShift | (dp.vdevId & 0xffu) << kDpTclVdevShift);
   put32(e + 24, dp.searchIndex | dp.cacheSet << kDpTclCacheSetShift);
   put32(e + 28, 0);
-  r.ours = (r.ours + 1) % r.entries;
+  r.ours = next;
   ++dp.st.txFrames;
   dp.st.txBytes += length;
   if (frame[12] == 0x88 && frame[13] == 0x8e) ++dp.st.txEapol;
@@ -731,8 +736,11 @@ inline bool dpStageAwdlTx(Dp &dp, const uint8_t *rawFrame, uint32_t length)
   const uint32_t buffer = dp.freeTx;
   if (buffer == kDpTxBuffers) return false;
   CeRing &r = dp.tcl;
-  const uint32_t theirs = slotOf(r, load(r.theirs));
-  if ((r.ours + 1) % r.entries == theirs) return false;
+  const uint32_t next = (r.ours + 1u == r.entries) ? 0u : (r.ours + 1u);
+  if (next == r.taken) {
+    r.taken = slotOf(r, load(r.theirs));
+    if (next == r.taken) return false;
+  }
   DpTxBuf &b = dp.tx[buffer];
   dp.freeTx = b.nextFree;
   __builtin_memcpy(b.va, rawFrame, length);
@@ -749,7 +757,7 @@ inline bool dpStageAwdlTx(Dp &dp, const uint8_t *rawFrame, uint32_t length)
   put32(e + 20, kDpTclTidOverwrite | (0u << kDpTclTidShift) | (dp.awdlVdevId & 0xffu) << kDpTclVdevShift);
   put32(e + 24, 0);                                                            // AST lookup via addrx_en | addry_en
   put32(e + 28, 0);
-  r.ours = (r.ours + 1) % r.entries;
+  r.ours = next;
   ++dp.st.awdlTxFrames;
   dp.st.awdlTxBytes += length;
   return true;
@@ -1065,7 +1073,7 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
     bool moved = false;
     for (uint32_t i = 0; i < budget; ++i) {
       const uint8_t *e = r.va + r.ours * r.words * 4;
-      r.ours = (r.ours + 1) % r.entries;
+      if (++r.ours == r.entries) r.ours = 0;
       moved = true;
       ++seen;
       ++dp.st.rxEntries;
@@ -1142,7 +1150,7 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
       }
       dp.st.lastPushReason = (info0 >> kDpReoPushShift) & 0x3u;
       dp.st.lastErrorCode = (info0 >> kDpReoErrShift) & 0x1fu;
-      r.ours = (r.ours + 1) % r.entries;
+      if (++r.ours == r.entries) r.ours = 0;
       moved = true;
       ++seen;
       ++dp.st.excEntries;
@@ -1258,7 +1266,7 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
       const uint32_t rxdmaErr = (info1 >> kDpEntrRxdmaErrShift) & kDpEntrRxdmaErrMask;
       const bool fatalErr = (rxdmaPush > kDpEntrPushRouting) ||
                             (rxdmaPush == kDpEntrPushErrDetected && ((1u << rxdmaErr) & kDpRxdmaFatalErrMask) != 0);
-      errors.ours = (errors.ours + 1) % errors.entries;
+      if (++errors.ours == errors.entries) errors.ours = 0;
       moved = true;
       ++seen;
       ++rx->errorsSeen;
@@ -1370,7 +1378,7 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
     for (uint32_t i = 0; i < budget; ++i) {
       const uint8_t *e = r.va + r.ours * r.words * 4;
       const uint32_t cookie = cookieOf(e);
-      r.ours = (r.ours + 1) % r.entries;
+      if (++r.ours == r.entries) r.ours = 0;
       moved = true;
       ++seen;
       ++dp.st.relEntries;

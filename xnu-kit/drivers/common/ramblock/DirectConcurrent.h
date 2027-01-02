@@ -116,7 +116,7 @@ static uint64_t directDiskIOConcurrent(const Seed &seed, const persist::Overlay 
           if (extra < 0) break;
           stIdx = static_cast<unsigned>(extra);
         }
-        const uint32_t maxP = env.stagePages(stIdx);
+        const uint32_t maxP = ov.contiguousPages(cursorIndex, env.stagePages(stIdx));
         uint32_t n = 0;
         if (!write) {
           while (n < maxP && cursorIndex + n <= lastIndex &&
@@ -150,7 +150,7 @@ static uint64_t directDiskIOConcurrent(const Seed &seed, const persist::Overlay 
         unsigned submitted = 0;
         bool refused = false;
         for (unsigned i = 0; i < count; ++i) {
-          const uint64_t blk = persist::pageBlock(ov.pages, batch[i].pageIndex);
+          const uint64_t blk = ov.pageBlock(batch[i].pageIndex);
           const int rc = env.submitAsync(write, blk, batch[i].pages, env.stageBuf(batch[i].stageIdx),
                                          BatchWait::onDone, &wait);
           if (rc != kDirectAsyncSubmitted) {
@@ -213,10 +213,11 @@ static uint64_t directDiskIOConcurrent(const Seed &seed, const persist::Overlay 
     const uint32_t stPages = env.stagePages(primaryStage);
     if (!write) {
       if (ov.has(index)) {
+        const uint32_t maxRead = ov.contiguousPages(index, stPages);
         uint32_t n = 1;
-        while (n < stPages && index + n <= lastIndex && ov.has(index + n)) ++n;
+        while (n < maxRead && index + n <= lastIndex && ov.has(index + n)) ++n;
         env.accountLoaded(n);
-        if (!env.readSync(persist::pageBlock(ov.pages, index), n, stBuf)) { *storeError = true; break; }
+        if (!env.readSync(ov.pageBlock(index), n, stBuf)) { *storeError = true; break; }
         uint64_t avail = static_cast<uint64_t>(n) * 4096 - skip;
         if (avail > length - done) avail = length - done;
         const uint64_t got = env.writeBuf(done, stBuf + skip, avail);
@@ -234,11 +235,12 @@ static uint64_t directDiskIOConcurrent(const Seed &seed, const persist::Overlay 
     }
 
     if (skip == 0 && length - done >= 4096) {
+      const uint32_t maxWrite = ov.contiguousPages(index, stPages);
       uint32_t n = 0;
-      while (n < stPages && static_cast<uint64_t>(n + 1) * 4096 <= length - done) ++n;
+      while (n < maxWrite && static_cast<uint64_t>(n + 1) * 4096 <= length - done) ++n;
       const uint64_t chunkBytes = static_cast<uint64_t>(n) * 4096;
       if (env.readBuf(done, stBuf, chunkBytes) != chunkBytes) break;
-      if (!env.writeSync(persist::pageBlock(ov.pages, index), n, stBuf)) { *storeError = true; break; }
+      if (!env.writeSync(ov.pageBlock(index), n, stBuf)) { *storeError = true; break; }
       if (!env.markPresent(index, n)) { *storeError = true; break; }
       done += chunkBytes;
       continue;
@@ -248,13 +250,13 @@ static uint64_t directDiskIOConcurrent(const Seed &seed, const persist::Overlay 
     if (n > length - done) n = length - done;
     if (ov.has(index)) {
       env.accountLoaded(1);
-      if (!env.readSync(persist::pageBlock(ov.pages, index), 1, stBuf)) { *storeError = true; break; }
+      if (!env.readSync(ov.pageBlock(index), 1, stBuf)) { *storeError = true; break; }
     } else {
       const uint8_t *page = ov.selfContained ? nullptr : seed.find(index);
       memcpy(stBuf, page ? page : zero, 4096);
     }
     if (env.readBuf(done, stBuf + skip, n) != n) break;
-    if (!env.writeSync(persist::pageBlock(ov.pages, index), 1, stBuf)) { *storeError = true; break; }
+    if (!env.writeSync(ov.pageBlock(index), 1, stBuf)) { *storeError = true; break; }
     if (!env.markPresent(index, 1)) { *storeError = true; break; }
     done += n;
   }

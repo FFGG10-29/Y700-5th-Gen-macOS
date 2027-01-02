@@ -18,7 +18,8 @@ BINARIES = ('usr/local/bin/gop-shot', 'usr/local/bin/baldur-torch', 'usr/local/b
             'Applications/BaldurStatus.app/Contents/MacOS/BaldurStatus',
             'usr/local/bin/baldur-bench', 'usr/local/bin/boot-switch', 'usr/local/libexec/sm8750-usb-shell',
             'usr/local/libexec/baldur-osk', 'usr/local/libexec/baldur-thermald',
-            'usr/local/libexec/BaldurCameraExtension.systemextension/Contents/MacOS/BaldurCameraExtension')
+            'usr/local/libexec/BaldurCameraExtension.systemextension/Contents/MacOS/BaldurCameraExtension',
+            'System/Library/Video/Plug-Ins/BaldurVideoService.bundle/Contents/MacOS/BaldurVideoService')
 DEV_BINARIES = ('usr/local/bin/baldur-bt-probe', 'usr/local/bin/baldur-abi-probe')
 REQUIRED = (*BINARIES, *DEV_BINARIES, 'Applications/BaldurCamera.app/Contents/Info.plist',
             'Applications/BaldurStatus.app/Contents/Info.plist',
@@ -27,6 +28,8 @@ REQUIRED = (*BINARIES, *DEV_BINARIES, 'Applications/BaldurCamera.app/Contents/In
             'Applications/BaldurStatus.app/Contents/Resources/zh-Hans.lproj/Localizable.strings',
             'usr/local/libexec/BaldurCameraExtension.systemextension/Contents/Info.plist',
             'usr/local/libexec/BaldurCameraExtension.systemextension/Contents/_CodeSignature/CodeResources',
+            'System/Library/Video/Plug-Ins/BaldurVideoService.bundle/Contents/Info.plist',
+            'System/Library/Video/Plug-Ins/BaldurVideoService.bundle/Contents/_CodeSignature/CodeResources',
             'Library/LaunchDaemons/org.baldur.sm8750-usb-shell.plist',
             'Library/LaunchDaemons/org.baldur.thermald.plist',
             'Library/LaunchDaemons/org.baldur.camera.extension.plist',
@@ -78,8 +81,11 @@ def version():
         PROJECT / 'boot/stage0/handoff.h',
         PROJECT / 'tools/boot-switch/boot-switch.c',
         PROJECT / 'tools/boot-switch/build.py',
-        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'thermald', 'bt-probe', 'abi-probe', 'menubar')),
+        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'camera-extension', 'baldur-video-service', 'usb-shell', 'osk', 'thermald', 'bt-probe', 'abi-probe', 'menubar')),
         PROJECT / 'drivers/soc/frametrace/FrameTrace.h',
+        PROJECT / 'drivers/soc/video/video-pin.py',
+        PROJECT / 'pins/vendor-firmware.lock.toml',
+        *sorted((PROJECT / 'drivers/soc/video/vt').glob('*.h')),
         *sorted((PROJECT / 'drivers/soc/camera').glob('*.h')),
     ]
     if sys.platform == 'darwin':
@@ -116,6 +122,8 @@ def _container_compile():
     subprocess.run([sys.executable, PROJECT / 'userland/camera/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
     subprocess.run([sys.executable, PROJECT / 'userland/camera-extension/build.py', work], check=True,
+                   env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
+    subprocess.run([sys.executable, PROJECT / 'userland/baldur-video-service/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
     subprocess.run([sys.executable, PROJECT / 'userland/usb-shell/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))

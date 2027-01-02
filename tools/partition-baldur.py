@@ -12,7 +12,7 @@ Reads `sgdisk --print /dev/block/sda` (from a live device or captured text) and 
 Works identically on:
   - Stock Lenovo ZUI (15 protected partitions before userdata, incl. lenovocust/lenovoraw)
   - ColorOS 17 port  (13 protected partitions before userdata)
-  - Both 256 GB and 512 GB UFS SKUs
+  - 256 GB, 512 GB, and 1 TB UFS SKUs
   - Rooted Android (`adb shell su`, using built-in `/system/bin/sgdisk`)
 
 For zero-touch on-device execution directly on rooted Android, see `tools/baldur-partition.sh`.

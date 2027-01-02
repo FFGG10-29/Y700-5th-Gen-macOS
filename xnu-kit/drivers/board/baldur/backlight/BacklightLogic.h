@@ -16,6 +16,12 @@ constexpr unsigned kBaldurMinCode12 = 16u;
 constexpr unsigned kBaldurMaxCode12 = 4095u;
 constexpr unsigned kBaldurDefaultCode12 = 2047u;
 
+// Maximum HDR brightness headroom relative to SDR white in 16.16 fixed-point (1.0 = no HDR boost).
+// CoreBrightness reads EDRPotentialHeadroom once when attaching; without it macOS assumes 2.0,
+// raising panel drive level up to 2x and dimming SDR white proportionally (which fails to cancel
+// on uncalibrated drive curves, brightening SDR white ~2.3x whenever HDR content appears).
+constexpr uint32_t kEdrPotentialHeadroomFixed = 1u << 16;
+
 // Awinic AW99706A (baldur) uses linear DC current dimming (dim-mode=1, 12-bit 0..4095).
 // CoreBrightness already applies a perceptual curve when producing 16.16 fixed-point nits,
 // so map nits linearly to [kBaldurMinCode12, kBaldurMaxCode12] and never turn the panel dark

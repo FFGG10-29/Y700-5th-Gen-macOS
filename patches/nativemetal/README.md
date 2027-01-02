@@ -1,0 +1,43 @@
+# Baldur NativeMetal (`NMAdrenoMetal.bundle`) Patch Series
+
+This directory carries the Baldur/TB323FU-specific patch overlay applied on top of
+`mzakamin-hub/iceland-gpu-userland` (`45cb1b60c3`, patches `0001`–`0214`, including wide colour,
+sandboxed shader cache, per-draw CPU reduction, parallel shader compile, and 32-lane virtual
+compute SIMD-groups) and `UniXNU/NativeMetal` (`e6fc48081f8c`) + Mesa (`1b7dfc3d56f4`).
+
+## Included Patches
+
+Patches `0002`–`0020` below are ported from [`juniorWee/y700-gen5-macos`](https://github.com/juniorWee/y700-gen5-macos)
+(BSD-2-Clause-Patent, with upstream credits preserved in patch headers). `0021` is Baldur-specific and `0022` backports a NativeMetal fix.
+
+| Patch | Purpose |
+| --- | --- |
+| `0002-lost-fence.patch` | Return `NM_V2_ERR_HANG (-13)` on `kIOReturnAborted` fences dropped during GPU recovery so only the hung command buffer fails |
+| `0003-windowserver-texture-pool.patch` | Raise WindowServer owned texture pool to 128 MiB with longer idle TTL (empties immediately under memory pressure; opt-out: `nm-ws-pool=0`) |
+| `0004-core-image-kernel-headers.patch` | Forward `MTLCompileOptions.additionalCompilerArguments` and `-I/System/Library/Frameworks/CoreImage.framework/Versions/A/Headers` inside `NMAdrenoMetal` (fixes Preview.app, Photo Booth, and CoreImage filters globally) |
+| `0005-opengl-mipmaps.patch` | Return `NO` from `canGenerateMipmapLevels` (matching Apple's driver) to fix macOS 27 `glGenerateMipmap` `abort()` crash |
+| `0006-windowserver-triple-buffering.patch` | Enable `CA_FORCE_TRIPLE_BUFFERED_LATENCY` for WindowServer to smooth 165 Hz frame pacing (`notifyutil -s org.baldur.triple 2 -p org.baldur.triple` to toggle) |
+| `0007-opengl-depth-once.patch` | Set bit 10 of GLIR vertex plugin options so OpenGL depth `[-1, 1] -> [0, 1]` is converted once instead of twice |
+| `0008-hdr-movie-formats.patch` | Support Apple private 2-plane 4:2:0 HDR formats `540` (8-bit) and `543` (10-bit) with Cr/Y/Cb swizzle (from `olivezane/UniXNU-caihong ef9ea1e`, fixes black HDR videos) |
+| `0015-wait-for-the-gpu-before-a-surface-is-read.patch` | **`ReadWait.h`** (enabled by default; opt-out: `nm-read=0` or `NATIVE_METAL_DISABLE_READ_WAIT=1`): hooks `-[NMV2CommandBuffer waitUntilScheduled]` to wait for GPU completion on IOSurface-writing command buffers before CPU `IOSurfaceLock` readback — fixes CoreGraphics and Safari 2D Canvas (`toDataURL`) readback corruption. Does **not** cover Electron/Chromium (`QQ`) paths that use `addScheduledHandler:`/`IOSurface` cross-process handoff (use `~/Applications/QQ 兼容启动.app` / `/opt/baldur/bin/baldur-qq` if needed) |
+| `0020-read-legacy-stores-and-debug-locations.patch` | Support LLVM `FN_INST_STORE_OLD (24)` typed-pointer stores and skip debug location records `(35)` in `air-to-nir` (`UniXNU/NativeMetal#161`, fixes DaVinci Resolve & legacy Metal shaders) |
+| `0021-default-disable-a840-d24s8.patch` | Default `NM_A840_D24S8` to **OFF** on gen8 (matching Apple Silicon; explicit `NM_A840_D24S8=1` opt-in) so sandboxed App Store / Electron helper processes (`QQ Helper (GPU)`) never advertise `Depth24Stencil8` even if they miss `launchctl setenv` |
+| `0022-record-slab-hardware-sample-count.patch` | Record the effective hardware sample count on slab-backed linear textures so valid lowered MSAA render passes accept matching stencil attachments. The host regression covers both sides of the 64 KiB slab limit and confirms rejection of a true backing mismatch |
+| `0023-fix-bc-tail-mip-copy.patch` | Use the logical mip size for padded 4×4 copies between matching single-block BC1, BC3 or BC7 levels of 2D textures. Preserve all other bounds checks. |
+
+### Mesa IR3 Compiler Patches (`mesa/`)
+
+Applied on top of Mesa `1b7dfc3d56f4` + `nm/patches/0003`–`0009` (MIT, ported from
+[`bobsixsixsix-boop/Y700-Gen5-macOS`](https://github.com/bobsixsixsix-boop/Y700-Gen5-macOS)
+`tools/baldur-turnipmetal/baldur-turnipmetal.patch`, with upstream credits preserved in headers):
+
+| Patch | Purpose |
+| --- | --- |
+| `mesa/0024-ir3-look-past-a-fetch-for-the-use-of-its-coordinates.patch` | Look past `META_SPLIT`/`META_COLLECT` and one `is_tex` fetch in `ir3_sched.c` `nearest_use()` — eliminates catastrophic multi-sample blur register spills on Adreno 840 (129-texel blur 2005→1365 instrs & 0 spills; 243-texel blur 60–150 ms→0.23 ms) |
+| `mesa/0025-ir3-refine-SY-scheduling-mr47680.patch` | Upstream Mesa MR !47680 (`ir3_sched.c`): skip `__is_false_dep` in `sched_check_src_cond()` and stop delaying `(sy)` consumers once 8 outstanding `(sy)` texture fetches are in flight |
+| `mesa/0027-ir3-share-one-iteration-mask-for-independent-shuffles.patch` | Batch up to 4 independent scalar 32-bit divergent `nir_intrinsic_shuffle` ops in `ir3_lower_subgroups.c` into one waterfall loop on Adreno 840 (`0x44050a31`, dynamic-workgroup compute shaders) |
+
+## Reproducible Build
+
+- **GitHub Actions (recommended, free `macos-26` runner)**: trigger `.github/workflows/build-nativemetal.yml` via `workflow_dispatch` and download the `NMAdrenoMetal-bundle` artifact.
+- **Local Apple Silicon Mac**: run `bash tools/build-nativemetal.sh`.

@@ -350,6 +350,24 @@ def touch_version():
     return state.hexdigest()
 
 
+def ring_version():
+    state = hashlib.sha256(audio_tools()['compiler_inputs']('ring'))
+    folder = REPO / 'drivers/board/baldur/ring'
+    for path in sorted(p for p in folder.rglob('*') if p.is_file() and 'tests' not in p.relative_to(folder).parts
+                       and p.suffix in ('.cpp', '.c', '.h', '.json')):
+        state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
+    return state.hexdigest()
+
+
+def haptics_version():
+    state = hashlib.sha256(audio_tools()['compiler_inputs']('haptics'))
+    folder = REPO / 'drivers/board/baldur/haptics'
+    for path in sorted(p for p in folder.rglob('*') if p.is_file() and 'tests' not in p.relative_to(folder).parts
+                       and p.suffix in ('.cpp', '.c', '.h', '.json')):
+        state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
+    return state.hexdigest()
+
+
 def rotate_tools():
     return runpy.run_path(str(REPO / 'tools/build-support/rotate.py'))
 
@@ -491,6 +509,8 @@ def driver_versions():
         'dp': extra_version('dp'),
         'camera': extra_version('camera'),
         'sdhc': extra_version('sdhc'),
+        'ring': ring_version(),
+        'haptics': haptics_version(),
     }
 
 
@@ -527,6 +547,8 @@ def _driver_artifacts(output, group, persistent=False):
         'dp': ['Sm8750Dp'],
         'camera': ['Sm8750Camera'],
         'sdhc': ['Sm8750Sdhc'],
+        'ring': ['BaldurRing'],
+        'haptics': ['BaldurHaptics'],
     }[group]
     items = []
     for n in modules:
@@ -562,7 +584,8 @@ def _driver_cache_category(group, persistent=False):
 
 
 DRIVER_GROUPS = ('storage', 'gpu', 'usb', 'backlight', 'touch', 'input', 'thermal', 'policy',
-                 'video', 'sensors', 'bluetooth', 'wifi', 'audio', 'power', 'keyboard', 'torch', 'dp', 'camera', 'sdhc')
+                 'video', 'sensors', 'bluetooth', 'wifi', 'audio', 'power', 'keyboard', 'torch', 'dp', 'camera', 'sdhc',
+                 'ring', 'haptics')
 
 
 def ensure_driver_groups(output, inputs, groups, versions, persistent=False):
@@ -592,7 +615,7 @@ def ensure_driver_groups(output, inputs, groups, versions, persistent=False):
         if group == 'storage':
             drivers_py_groups.append('storage-rw' if persistent else 'storage-ro')
         elif group in ('gpu', 'usb', 'backlight', 'touch', 'input', 'thermal', 'policy',
-                       'video', 'sensors', 'bluetooth', 'torch', 'dp', 'camera', 'sdhc'):
+                       'video', 'sensors', 'bluetooth', 'torch', 'dp', 'camera', 'sdhc', 'ring', 'haptics'):
             drivers_py_groups.append(group)
     if drivers_py_groups:
         in_container(output, inputs, image, 'drivers.py', '--groups', ','.join(drivers_py_groups))

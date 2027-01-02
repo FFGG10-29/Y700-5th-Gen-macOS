@@ -1,6 +1,8 @@
 # Build artifacts & large binary images
 build/
+dist/
 inputs/
+release_notes.md
 *.img
 *.img.gz
 *.img.xz
@@ -16,6 +18,13 @@ inputs/
 *.pyc
 __pycache__/
 .DS_Store
+
+# Editor, patch, and IDE scratch files
+*.swp
+*.orig
+*.rej
+.vscode/
+.idea/
 
 # Proprietary vendor firmware blobs (extract from your own device via Android root)
 xnu-kit/firmware/vendor/baldur/WCN7860/

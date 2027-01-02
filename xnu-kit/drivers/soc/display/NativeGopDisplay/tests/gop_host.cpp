@@ -157,6 +157,54 @@ static void testPixels()
   convertSpan(kFormatRGhA, rgha, out, 2, t);
   CHECK(out[0] == (0xff000000u | 255u << 16 | uint32_t(t.half[0x3800 >> 2]) << 8 | 0));
   CHECK(out[1] == (0xff000000u | uint32_t(t.half[0x2e66 >> 2]) << 16 | 255u << 8 | 0));
+  // Exhaustive bit-exact verification of LUT-backed RGB10 conversions and blendOverRgb10 against reference formulas.
+  bool rgb10Exact = true;
+  for (uint32_t h = 0; h < 65536; ++h) {
+    if (halfToRgb10Fast(uint16_t(h)) != halfToChannel(uint16_t(h), 1023u)) rgb10Exact = false;
+  }
+  CHECK(rgb10Exact);
+  bool lutsExact = true;
+  for (uint32_t c = 0; c < 256; ++c)
+    if (toRgb10(c) != (c * 1023u + 127u) / 255u) lutsExact = false;
+  for (uint32_t c = 0; c < 1024; ++c)
+    if (toRgb8(c) != (c * 255u + 511u) / 1023u || kLuts.xrToRgb10Lut[c] != xrToRgb10(c)) lutsExact = false;
+  CHECK(lutsExact);
+  bool blend10Exact = true;
+  for (int i = 0; i < 200000; ++i) {
+    const uint32_t dst10 = kBlackRgb10 | (random() & 0x3fffffffu);
+    const uint32_t a = i < 4096 ? (uint32_t(i) & 255u) : (random() & 255u);
+    const uint32_t src = (a << 24) | (random() & 0xffffffu);
+    uint32_t ref10 = dst10;
+    if (a == 255u) ref10 = expandRgb8(src);
+    else if (a != 0u) {
+      const uint32_t inv = 255u - a;
+      const uint32_t r = (((dst10 >> 20) & 1023u) * inv + toRgb10((src >> 16) & 255u) * a + 127u) / 255u;
+      const uint32_t g = (((dst10 >> 10) & 1023u) * inv + toRgb10((src >> 8) & 255u) * a + 127u) / 255u;
+      const uint32_t b = ((dst10 & 1023u) * inv + toRgb10(src & 255u) * a + 127u) / 255u;
+      ref10 = packRgb10(r, g, b);
+    }
+    if (blendOverRgb10(dst10, src) != ref10) blend10Exact = false;
+  }
+  CHECK(blend10Exact);
+  uint32_t l10r[3] = {0x00000000u, 0x3ff552aau, 0x3fffffffu}, out10[3], out8[3];
+  convertSpan(kFormatL10R, l10r, out10, 3, t, ScanoutFormat::Rgb10);
+  convertSpan(kFormatL10R, l10r, out8, 3, t, ScanoutFormat::Rgb8);
+  for (int i = 0; i < 3; ++i) {
+    CHECK(out10[i] == (kBlackRgb10 | l10r[i]));
+    CHECK(out8[i] == reduceRgb10(l10r[i]));
+  }
+  uint32_t bgra10Out[4];
+  convertSpan(kFormatBGRA, bgra, bgra10Out, 4, t, ScanoutFormat::Rgb10);
+  for (int i = 0; i < 4; ++i) CHECK(bgra10Out[i] == expandRgb8(bgra[i]));
+  uint32_t b3a8Src[3] = {894u << 20 | 384u << 10 | 639u, 0, 1023u << 20 | 1023u << 10 | 1023u}, b3a810Out[3];
+  convertSpan(kFormatB3A8, b3a8Src, b3a810Out, 3, t, ScanoutFormat::Rgb10);
+  for (int i = 0; i < 3; ++i)
+    CHECK(b3a810Out[i] == packRgb10(xrToRgb10(b3a8Src[i] >> 20 & 1023u), xrToRgb10(b3a8Src[i] >> 10 & 1023u), xrToRgb10(b3a8Src[i] & 1023u)));
+  uint32_t rgha10Out[2];
+  convertSpan(kFormatRGhA, rgha, rgha10Out, 2, t, ScanoutFormat::Rgb10);
+  for (int i = 0; i < 2; ++i)
+    CHECK(rgha10Out[i] == packRgb10(halfToChannel(uint16_t(rgha[i]), 1023u), halfToChannel(uint16_t(rgha[i] >> 16), 1023u),
+                                    halfToChannel(uint16_t(rgha[i] >> 32), 1023u)));
   CHECK(baseFormat(kFormatBGRA) && baseFormat(kFormatRGhA) && baseFormat(kFormatB3A8) && !baseFormat(fourcc('4', '2', '0', 'v')));
   CHECK(bytesPerPixel(kFormatRGhA) == 8 && bytesPerPixel(kFormatBGRA) == 4 && bytesPerPixel(kFormatB3A8) == 4);
 }

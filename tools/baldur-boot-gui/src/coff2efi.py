@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """
 coff2efi.py — Strict, self-verifying AArch64 COFF (.obj) -> UEFI PE32+ (.efi) linker.
 

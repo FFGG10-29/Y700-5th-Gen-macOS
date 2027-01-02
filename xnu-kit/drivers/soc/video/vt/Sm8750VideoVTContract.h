@@ -6,6 +6,7 @@
 #include "Sm8750VideoVTWire.h"
 #include "Sm8750VideoNative.h"
 #include "../VideoFixture.h"
+#include "../VideoStreamState.h"
 #include "../VideoZeroCopy.h"
 #include "Sm8750VideoCodec.h"
 namespace sm8750video { namespace vtcontract {
@@ -72,6 +73,152 @@ inline int pixelBufferAttributes(vtwire::Plist &p, uint32_t width, uint32_t heig
   return pixelBufferAttributes(p, width, height, width, height, pixelFormat, depth);
 }
 inline uint32_t completionInfo(uint32_t flags,bool image,int error) {return (flags&1)|((image&&!error)?0u:2u);}
+
+// Sm8750VideoVTHost.cpp:941 at 11b7c9a leaves time to reply before QT's 1.1 s RPC deadline.
+constexpr uint64_t kAdmissionMs = 900;
+inline void writeDbuf(vtwire::Writer &w, const uint8_t uuid[16], uint64_t request, uint64_t token) {
+  w.header(vtwire::cc("Dbuf"), vtwire::FlagHostRequest, uuid, request);
+  w.s64(vtwire::cc(",frm"), int64_t(token));
+}
+inline bool guestReplyMatches(const stream::Guest &guest, const uint8_t session[16], const vtwire::Header &h, uint64_t nowMs) {
+  return h.flags == vtwire::FlagGuestReply && !memcmp(session, h.uuid, 16) &&
+         guest.matches(h.request, h.type) && !guest.expired(nowMs);
+}
+
+struct WorkerInput {
+  uint8_t *bytes = nullptr;
+  uint32_t size = 0, allocBytes = 0;
+  uint64_t reply = 0; // Original dfrm request, which can be zero.
+  uint64_t deadline = 0;
+  bool dropNoOutput = false;
+  bool admissionPending() const { return deadline != 0; }
+};
+enum class DbufAction { None, OrdinaryRaw, Prefetch, NoOutput, Reserved, Copy };
+struct DbufChoice {
+  DbufAction action = DbufAction::None;
+  unsigned slot = 0;
+  uint64_t serial = 0, token = 0, request = 0;
+  bool recycleRaw = false;
+};
+enum class DbufReply { Invalid, PrefetchSurface, PrefetchRefused, PrefetchConflict, CopySurface, CopyRefused };
+enum class DecodeAction { Wait, Submit, Drop };
+struct DecodeChoice { DecodeAction action = DecodeAction::Wait; unsigned slot = 0; };
+
+// One per session, serialized with its ledger and Guest. A reservation belongs
+// to the RAW slot that receives it. A Dbuf request belongs to its frame credit.
+class DbufWorker {
+  enum class Prefetch { Untried, Pending, Reserved, Refused, Ordinary };
+  Prefetch state[stream::Credits] = {};
+  DbufChoice pending;
+  unsigned unclaimedRaw = 0;
+
+public:
+  void reset(unsigned slot) { state[slot] = Prefetch::Untried; }
+  void cancel() { *this = {}; }
+  bool prefetchPending() const { return pending.action == DbufAction::Prefetch; }
+
+  DbufChoice prefetch(const stream::Ledger &frames, const WorkerInput *inputs, uint64_t &nextRequest) {
+    if (pending.action != DbufAction::None) return {};
+    const stream::Record *first = nullptr;
+    for (unsigned i = 0; i < stream::Credits; ++i) {
+      const auto &f = frames.frames[i];
+      if ((f.phase == stream::Phase::Queued || f.phase == stream::Phase::SyncQueued || f.phase == stream::Phase::Submitted) &&
+          state[i] == Prefetch::Untried && !inputs[i].dropNoOutput && (!first || f.serial < first->serial))
+        first = &f;
+    }
+    if (!first) return {};
+    const unsigned slot = unsigned(first - frames.frames);
+    if (first->flags & stream::kFlagNoShow) {
+      state[slot] = Prefetch::Ordinary;
+      return {DbufAction::OrdinaryRaw, slot, first->serial, first->token};
+    }
+    state[slot] = Prefetch::Pending;
+    pending = {DbufAction::Prefetch, slot, first->serial, first->token, nextRequest++};
+    return pending;
+  }
+
+  template<class Raw, unsigned N>
+  DbufReply consume(const stream::Ledger &frames, const stream::Guest &guest,
+                    const uint32_t *surfaceID, const Raw (&raws)[N]) {
+    if (!guest.replied || guest.type != vtwire::cc("Dbuf") || guest.request != pending.request) return DbufReply::Invalid;
+    const unsigned slot = pending.slot;
+    const auto &f = frames.frames[slot];
+    if (f.phase == stream::Phase::Free || f.serial != pending.serial || f.token != pending.token) return DbufReply::Invalid;
+    const bool prefetch = prefetchPending();
+    pending = {};
+    // A direct binding and a held copy destination both own the surface until RAW release.
+    if (surfaceID) for (const auto &raw : raws) {
+      if (!raw.active || raw.surfaceID != *surfaceID) continue;
+      if (prefetch) return DbufReply::PrefetchConflict;
+      surfaceID = nullptr;
+      break;
+    }
+    if (!prefetch) return surfaceID ? DbufReply::CopySurface : DbufReply::CopyRefused;
+    state[slot] = surfaceID ? Prefetch::Reserved : Prefetch::Refused;
+    return surfaceID ? DbufReply::PrefetchSurface : DbufReply::PrefetchRefused;
+  }
+
+  DecodeChoice nextDecode(stream::Ledger &frames, WorkerInput *inputs, bool layoutReady, bool current, bool hasOutput) {
+    auto *queued = frames.nextQueued();
+    if (!queued) return {};
+    const unsigned slot = unsigned(queued - frames.frames);
+    if (inputs[slot].dropNoOutput) {
+      if (current || prefetchPending() || hasOutput) return {};
+      for (const auto &f : frames.frames)
+        if (f.phase != stream::Phase::Free && f.serial < queued->serial) return {};
+      inputs[slot].dropNoOutput = false;
+      queued->phase = stream::Phase::Delivering;
+      return {DecodeAction::Drop, slot};
+    }
+    // The first AU establishes layout. Hidden pictures may finish at EBD without a RAW loan.
+    if (layoutReady && !(queued->flags & stream::kFlagNoShow)) {
+      if (state[slot] == Prefetch::Pending) return {};
+      if (state[slot] == Prefetch::Untried) {
+        if (!unclaimedRaw || current || hasOutput || prefetchPending()) return {};
+        --unclaimedRaw;
+        state[slot] = Prefetch::Ordinary;
+      }
+    }
+    return {DecodeAction::Submit, slot};
+  }
+
+  DbufChoice output(stream::Ledger &frames, const native::Frame &frame, bool rawHasSurface, uint64_t &nextRequest) {
+    const uint64_t token = frame.token;
+    auto *f = frames.find(token);
+    if (pending.action != DbufAction::None || !f || f->phase != stream::Phase::Submitted) return {};
+    // Claim delivery once, independently of which frame prefetched this RAW.
+    f->phase = stream::Phase::Delivering;
+    const unsigned slot = unsigned(f - frames.frames);
+    if (frame.noOutput || (f->flags & stream::kFlagNoShow)) {
+      // EBD without FBD and requeued reservations leave backing in the native queue.
+      // A picture that supplied none must instead return any borrowed RAW.
+      const bool supplied = state[slot] != Prefetch::Untried;
+      if (supplied && (frame.index == ~0u || rawHasSurface)) ++unclaimedRaw;
+      return {DbufAction::NoOutput, slot, f->serial, token, 0, frame.index != ~0u && !rawHasSurface && !supplied};
+    }
+    if (rawHasSurface) return {DbufAction::Reserved};
+    pending = {DbufAction::Copy, slot, f->serial, token, nextRequest++};
+    return pending;
+  }
+};
+
+inline uint64_t admissionDeadlineMs(const stream::Ledger &frames, const WorkerInput *inputs) {
+  uint64_t deadline = UINT64_MAX;
+  for (unsigned i = 0; i < stream::Credits; ++i) {
+    const auto &f = frames.frames[i];
+    if (f.phase != stream::Phase::Free && f.completion.synchronous && !f.completion.replied && f.completion.deadline < deadline)
+      deadline = f.completion.deadline;
+    if (inputs[i].admissionPending() && inputs[i].deadline < deadline) deadline = inputs[i].deadline;
+  }
+  return deadline;
+}
+inline uint64_t workerDeadlineUs(uint64_t nativeDeadlineUs, const stream::Guest &guest,
+                                const stream::Ledger &frames, const WorkerInput *inputs) {
+  uint64_t ms = admissionDeadlineMs(frames, inputs);
+  if (guest.type && !guest.replied && guest.deadline < ms) ms = guest.deadline;
+  return ms <= nativeDeadlineUs / 1000 ? ms * 1000 : nativeDeadlineUs;
+}
+
 inline bool atoms(const uint8_t *p, uint32_t n) {
   const uint8_t *at = p, *end = p + n;
   vtwire::Atom a;

@@ -8,14 +8,40 @@ front of whatever it already trusts. tools/build-baldur-project.py puts the file
 import argparse
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11
+    tomllib = None
+
 ROOT = Path(__file__).resolve().parents[1]
 FW = ROOT / "build/baldur-fw"
 OUT = FW / "camera"
-IMAGE = "gunyahvm-macos-kit-build:1a685a24600754c0"
+LOCK_FILE = ROOT / "xnu-kit/pins/kernel-build.lock.toml"
+
+
+def load_container_image(lock_path: Path = LOCK_FILE) -> str:
+    text = lock_path.read_text(encoding="utf-8")
+    if tomllib is not None:
+        return tomllib.loads(text)["container"]["image"]
+    in_container = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_container = stripped == "[container]"
+            continue
+        if in_container:
+            match = re.match(r'^image\s*=\s*"([^"]+)"', stripped)
+            if match:
+                return match.group(1)
+    raise RuntimeError(f"Could not find [container].image in {lock_path}")
+
+
+IMAGE = load_container_image()
 BINARIES = (
     "usr/local/bin/baldur-torch",
     "usr/local/bin/baldur-camera",

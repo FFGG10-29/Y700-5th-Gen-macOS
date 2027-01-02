@@ -116,18 +116,23 @@ uint64_t nowMs()
 
 // The SPMI arbiter's three windows, and SpmiObserver.h's Io over them.
 Region gCore, gCnfg, gObsv;
-// SM8850 baldur: SPMI v8 chnl_map (0x0c403000) + TLMM GPIO 101 (0x0f165000, Vol Up active-low; TLMM GPIO tile starts at 0x0f100000)
-Region gBaldurMap, gBaldurGpio101;
-constexpr uint64_t kBaldurSpmiMap = 0x0c403000ull, kBaldurSpmiObsv = 0x0c4c0000ull, kBaldurTlmmGpio101 = 0x0f100000ull + 101ull * 0x1000ull;
-constexpr uint32_t kBaldurSpmiMapBytes = 0x8000u, kBaldurSpmiObsvBytes = 0x40000u;
+// SM8850 baldur: SPMI v8 chnl_map (0x0c403000), bus0_owner (0x0c42a000) + TLMM GPIO 101 (0x0f165000, Vol Up active-low; TLMM GPIO tile starts at 0x0f100000)
+Region gBaldurMap, gBaldurOwner, gBaldurGpio101;
+constexpr uint64_t kBaldurSpmiMap = 0x0c403000ull, kBaldurSpmiOwner = 0x0c42a000ull, kBaldurSpmiObsv = 0x0c4c0000ull,
+                   kBaldurTlmmGpio101 = 0x0f100000ull + 101ull * 0x1000ull;
+constexpr uint32_t kBaldurSpmiMapBytes = 0x8000u, kBaldurSpmiOwnerBytes = 0x8000u, kBaldurSpmiObsvBytes = 0x40000u,
+                   kBaldurSpmiMaxApids = 8192u, kBaldurSpmiPpidMask = 0x1fffu;
 
-ReadResult baldurSpmiRead8(int apid, uint8_t reg, uint8_t *value, uint32_t *status = nullptr)
+ReadResult baldurSpmiRead8(int apid, uint8_t reg, uint8_t *value, uint32_t *status = nullptr, bool retry = false)
 {
-  if (apid < 0 || uint32_t(apid) >= 4096u || !gObsv.va) return ReadResult::error;
+  if (apid < 0 || uint32_t(apid) >= kBaldurSpmiMaxApids || !gObsv.va) return ReadResult::error;
   const uint32_t ch = kObsvStride * uint32_t(apid);
-  return ReadResult(uint8_t(sm8750spmi::readOnce([&](uint32_t off) { return rd32(gObsv.va + ch + off); },
-                                                [&](uint32_t off, uint32_t v) { wr32(gObsv.va + ch + off, v); },
-                                                [&](unsigned us) { IODelay(us); }, reg, value, 1, status)));
+  auto rd = [&](uint32_t off) { return rd32(gObsv.va + ch + off); };
+  auto wr = [&](uint32_t off, uint32_t v) { wr32(gObsv.va + ch + off, v); };
+  auto dl = [&](unsigned us) { IODelay(us); };
+  const sm8750spmi::Result r = retry ? sm8750spmi::read(rd, wr, dl, reg, value, 1, status)
+                                     : sm8750spmi::readOnce(rd, wr, dl, reg, value, 1, status);
+  return ReadResult(uint8_t(r));
 }
 
 uintptr_t windowBase(Window w) { return w == Window::core ? gCore.va : w == Window::cnfg ? gCnfg.va : gObsv.va; }
@@ -186,6 +191,7 @@ class BaldurButtons : public IOService {
   ScreenKey fScreen;
   sm8750display::Follow fDisplay;   // WindowServer's display power
   bool fVolumeSwap = false;
+  volatile uint32_t fExternalWake = 0;
   IOService *fBaldurBacklight = nullptr;
   IOService *fBaldurTouch = nullptr;
   // the power key with Sm8750Policy (PowerKey.h)
@@ -213,6 +219,7 @@ public:
   IOService *probe(IOService *provider, SInt32 *score) override;
   bool start(IOService *provider) override;
   IOReturn setProperties(OSObject *properties) override;
+  IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
   IOReturn setPowerState(unsigned long state, IOService *device) override;
 };
 
@@ -280,23 +287,30 @@ bool BaldurButtons::probeKeys()
     if (mapRegion(gCore, kSpmiCore, kSpmiCoreBytes) &&
         mapRegion(gBaldurMap, kBaldurSpmiMap, kBaldurSpmiMapBytes) &&
         mapRegion(gObsv, kBaldurSpmiObsv, kBaldurSpmiObsvBytes)) {
+      const bool haveOwner = mapRegion(gBaldurOwner, kBaldurSpmiOwner, kBaldurSpmiOwnerBytes);
       ver = rd32(gCore.va + 0x00u);
       feat = rd32(gCore.va + 0x04u);
-      if (((ver >> 28) & 0xfu) >= 8u) {
+      if (((ver >> 28) & 0xfu) == 8u) {
         count = feat & 0x1fffu;
-        if (!count || count > 4096u) count = 2048u;
-        for (uint32_t i = 0; i < count; ++i) {
-          const uint32_t m = rd32(gBaldurMap.va + i * 4u);
-          if (!m || m == 0xffffffffu) continue;
-          if ((m & 0xfffu) == kPonPpid) {
-            fPonApid = int(i);
-            break;
+        const uint32_t bus1 = rd32(gCore.va + 0x08u) & 0x1fffu;
+        if (count && count + bus1 <= kBaldurSpmiMaxApids) {
+          uint32_t bestOwner = 7u;
+          for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t m = rd32(gBaldurMap.va + i * 4u);
+            if (!m || m == 0xffffffffu) continue;
+            if ((m & kBaldurSpmiPpidMask) != kPonPpid) continue;
+            const uint32_t ee = haveOwner ? (rd32(gBaldurOwner.va + i * 4u) & 7u) : 0u;
+            if (fPonApid < 0 || (ee == 0u && bestOwner != 0u)) {
+              fPonApid = int(i);
+              bestOwner = ee;
+            }
+            if (ee == 0u) break;
           }
         }
         if (fPonApid >= 0) {
-          (void)baldurSpmiRead8(fPonApid, kRegType, &ponType);
-          (void)baldurSpmiRead8(fPonApid, kRegSubtype, &ponSub);
-          if (baldurSpmiRead8(fPonApid, kRegRtStatus, &ponRt, &ponSt) == ReadResult::ok) {
+          (void)baldurSpmiRead8(fPonApid, kRegType, &ponType, nullptr, true);
+          (void)baldurSpmiRead8(fPonApid, kRegSubtype, &ponSub, nullptr, true);
+          if (baldurSpmiRead8(fPonApid, kRegRtStatus, &ponRt, &ponSt, true) == ReadResult::ok) {
             fPon = ponRt;
           } else {
             note("baldur: PON APID %d INT_RT_STS read failed (status %08x); Vol+ TLMM GPIO 101 stays active", fPonApid, ponSt);
@@ -555,6 +569,12 @@ void BaldurButtons::poll()
   if (gArgs.baldur) {
     constexpr uint64_t kBaldurLongMs = 1200;
     if (!gArgs.sleepTrigger) screen(fScreen.display(fDisplay.state(), at));
+    if (__atomic_exchange_n(&fExternalWake, 0u, __ATOMIC_ACQ_REL) != 0u && !gArgs.sleepTrigger) {
+      if (fScreen.off() || fDisplay.state() == 0) {
+        (void)fScreen.wake();
+        screen(ScreenStep::turnOn);
+      }
+    }
     if (power) {
       if (!fBaldurPwrSince) {
         fBaldurPwrSince = at ? at : 1;
@@ -718,6 +738,15 @@ IOReturn BaldurButtons::setProperties(OSObject *properties)
   __atomic_store_n(&fVolumeSwap, swap, __ATOMIC_RELEASE);
   setProperty("baldur-volume-swap", swap);
   return kIOReturnSuccess;
+}
+
+IOReturn BaldurButtons::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
+{
+  if (name && name->isEqualTo("BaldurButtonsWakeScreen")) {
+    __atomic_store_n(&fExternalWake, 1u, __ATOMIC_RELEASE);
+    return kIOReturnSuccess;
+  }
+  return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
 }
 
 void BaldurButtons::send(uint8_t keys)

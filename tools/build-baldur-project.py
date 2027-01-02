@@ -3,19 +3,20 @@
 """Generate baldur first-boot desktop seed files + project.toml and build scratch-project.img."""
 from __future__ import annotations
 
+import argparse
 import hashlib
 import os
 import plistlib
 import struct
 import subprocess
 import sys
-import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 XNU_KIT = ROOT / "xnu-kit"
 FW = ROOT / "build/baldur-fw"
 SEED_DIR = FW / "firstboot-seed"
+DEFAULT_GUEST_RELEASE = "6.14.0-29-generic"
 
 USER = "baldur"
 PASSWORD = b"baldur"
@@ -45,7 +46,7 @@ def kcpassword_encode(pw: bytes) -> bytes:
     return bytes(b ^ key[i % len(key)] for i, b in enumerate(padded))
 
 
-def build_seed_files() -> list[tuple[Path, str, int]]:
+def build_seed_files(wifi_install: Path) -> list[tuple[Path, str, int]]:
     SEED_DIR.mkdir(parents=True, exist_ok=True)
     files: list[tuple[Path, str, int]] = []
 
@@ -86,9 +87,17 @@ def build_seed_files() -> list[tuple[Path, str, int]]:
     write_bplist(p_setup, {"SkipSetupItems": SKIP_PANES}, 0o644)
     add(p_setup, "opt/baldur/seed/com.apple.SetupAssistant.managed.plist", 0o644)
 
-    # 3. GlobalPreferences (Simplified Chinese + en-CN fallback)
+    # 3. GlobalPreferences (Simplified Chinese + en-CN fallback + touch tap menu fix)
     p_global = SEED_DIR / "GlobalPreferences.plist"
-    write_bplist(p_global, {"AppleLanguages": ["zh-Hans-CN", "en-CN"], "AppleLocale": "zh_CN"}, 0o644)
+    write_bplist(
+        p_global,
+        {
+            "AppleLanguages": ["zh-Hans-CN", "en-CN"],
+            "AppleLocale": "zh_CN",
+            "NSMouseEmulationPostsMouseMoved": False,
+        },
+        0o644,
+    )
     add(p_global, "opt/baldur/seed/GlobalPreferences.plist", 0o644)
 
     # 4. HIToolbox (ABC + Pinyin Simplified)
@@ -272,15 +281,83 @@ ensure_baldur_secure_token
 # Pre-seed ANSI keyboard types (40) so Keyboard Setup Assistant does not pop up for virtual/USB keyboards
 /usr/bin/defaults write /Library/Preferences/com.apple.keyboardtype keyboardtype -dict-add "1-1575-0" -int 40 "4106-14391-0" -int 40 "64009-13652-0" -int 40 2>/dev/null || :
 
-# Grant TCC Accessibility permission to baldur-osk so virtual keyboard auto-pops up on text input focus
+# Grant TCC permissions to baldur-osk (TouchKeys) and baldur-pen-bridge (stylus pressure/tilt/BLE buttons)
+# so virtual keyboard, offline voice dictation, and active stylus work immediately without TCC deadlocks.
+grant_baldur_user_mic_tcc() {{
+    [ -x /usr/bin/sqlite3 ] || return 0
+    _u_changed=0
+    for _udb in \
+        "/private/var/containers/Data/ProtectedSystem"/*/Data/Library/Application\ Support/com.apple.TCC/TCC.db \
+        "/Users/{USER}/Library/Application Support/com.apple.TCC/TCC.db"; do
+        [ -f "$_udb" ] && [ ! -L "$_udb" ] || continue
+        _u_owner=$(/usr/bin/stat -f '%u:%g' "$_udb" 2>/dev/null || echo "")
+        _db_mod=0
+        _has_p=$(/usr/bin/sqlite3 "$_udb" "SELECT auth_value FROM access WHERE service='kTCCServiceMicrophone' AND client='/opt/baldur/libexec/baldur-osk' AND client_type=1;" 2>/dev/null || echo "")
+        if [ "$_has_p" != "2" ]; then
+            /usr/bin/sqlite3 "$_udb" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, csreq, flags) VALUES ('kTCCServiceMicrophone', '/opt/baldur/libexec/baldur-osk', 1, 2, 4, 1, NULL, 0);" 2>/dev/null && _db_mod=1
+        fi
+        _has_b=$(/usr/bin/sqlite3 "$_udb" "SELECT auth_value FROM access WHERE service='kTCCServiceMicrophone' AND client='org.baldur.osk' AND client_type=0;" 2>/dev/null || echo "")
+        if [ "$_has_b" != "2" ]; then
+            /usr/bin/sqlite3 "$_udb" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, csreq, flags) VALUES ('kTCCServiceMicrophone', 'org.baldur.osk', 0, 2, 4, 1, NULL, 0);" 2>/dev/null && _db_mod=1
+        fi
+        if [ "$_db_mod" -eq 1 ]; then
+            if [ -n "$_u_owner" ]; then
+                /usr/sbin/chown "$_u_owner" "$_udb" "${{_udb}}-wal" "${{_udb}}-shm" "${{_udb}}-journal" 2>/dev/null || :
+            fi
+            _u_changed=1
+            say "granted kTCCServiceMicrophone to baldur-osk in $_udb"
+        fi
+    done
+    if [ "$_u_changed" -eq 1 ]; then
+        /usr/bin/killall tccd 2>/dev/null || :
+    fi
+}}
+
 TCC_DB="/Library/Application Support/com.apple.TCC/TCC.db"
 if [ -f "$TCC_DB" ] && [ -x /usr/bin/sqlite3 ]; then
-    HAS_AX=$(/usr/bin/sqlite3 "$TCC_DB" "SELECT auth_value FROM access WHERE service='kTCCServiceAccessibility' AND client='/opt/baldur/libexec/baldur-osk';" 2>/dev/null || echo "")
-    if [ "$HAS_AX" != "2" ]; then
-        /usr/bin/sqlite3 "$TCC_DB" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, flags) VALUES ('kTCCServiceAccessibility', '/opt/baldur/libexec/baldur-osk', 1, 2, 4, 1, 0);" 2>/dev/null || :
-        /usr/bin/killall tccd 2>/dev/null || :
-        say "granted kTCCServiceAccessibility to baldur-osk"
+    TCC_CHANGED=0
+    PEN_TCC_CHANGED=0
+    for _svc in kTCCServiceAccessibility kTCCServicePostEvent; do
+        HAS_PERM=$(/usr/bin/sqlite3 "$TCC_DB" "SELECT auth_value FROM access WHERE service='$_svc' AND client='/opt/baldur/libexec/baldur-osk' AND client_type=1;" 2>/dev/null || echo "")
+        if [ "$HAS_PERM" != "2" ]; then
+            /usr/bin/sqlite3 "$TCC_DB" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, csreq, flags) VALUES ('$_svc', '/opt/baldur/libexec/baldur-osk', 1, 2, 4, 1, NULL, 0);" 2>/dev/null || :
+            TCC_CHANGED=1
+            say "granted $_svc (path) to baldur-osk"
+        fi
+        HAS_BID=$(/usr/bin/sqlite3 "$TCC_DB" "SELECT auth_value FROM access WHERE service='$_svc' AND client='org.baldur.osk' AND client_type=0;" 2>/dev/null || echo "")
+        if [ "$HAS_BID" != "2" ]; then
+            /usr/bin/sqlite3 "$TCC_DB" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, csreq, flags) VALUES ('$_svc', 'org.baldur.osk', 0, 2, 4, 1, NULL, 0);" 2>/dev/null || :
+            TCC_CHANGED=1
+            say "granted $_svc (bundle) to org.baldur.osk"
+        fi
+    done
+    if [ -x /opt/baldur/libexec/baldur-pen-bridge ]; then
+        for _svc in kTCCServicePostEvent kTCCServiceListenEvent kTCCServiceAccessibility; do
+            HAS_PERM=$(/usr/bin/sqlite3 "$TCC_DB" "SELECT auth_value FROM access WHERE service='$_svc' AND client='/opt/baldur/libexec/baldur-pen-bridge';" 2>/dev/null || echo "")
+            if [ "$HAS_PERM" != "2" ]; then
+                /usr/bin/sqlite3 "$TCC_DB" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, flags) VALUES ('$_svc', '/opt/baldur/libexec/baldur-pen-bridge', 1, 2, 4, 1, 0);" 2>/dev/null || :
+                TCC_CHANGED=1
+                PEN_TCC_CHANGED=1
+                say "granted $_svc to baldur-pen-bridge"
+            fi
+        done
     fi
+    if [ "$TCC_CHANGED" -eq 1 ]; then
+        /usr/bin/killall tccd 2>/dev/null || :
+        [ "$PEN_TCC_CHANGED" -eq 1 ] && /bin/launchctl kickstart -k system/org.baldur.pen-bridge 2>/dev/null || :
+    fi
+fi
+grant_baldur_user_mic_tcc
+
+# Seed /etc/baldur-pen.conf (never overwrite user customization) and expose baldur-pen CLI
+if [ -f /opt/baldur/etc/baldur-pen.conf ] && [ ! -f /etc/baldur-pen.conf ]; then
+    /bin/cp -f /opt/baldur/etc/baldur-pen.conf /etc/baldur-pen.conf 2>/dev/null || :
+    /bin/chmod 0644 /etc/baldur-pen.conf 2>/dev/null || :
+    say "seeded /etc/baldur-pen.conf"
+fi
+if [ -x /opt/baldur/bin/baldur-pen ]; then
+    /bin/mkdir -p /usr/local/bin 2>/dev/null || :
+    /bin/ln -sf /opt/baldur/bin/baldur-pen /usr/local/bin/baldur-pen 2>/dev/null || :
 fi
 
 # AirDrop & Bluetooth settings (mirrors onepluspad-2pro-macos):
@@ -297,6 +374,21 @@ _airdrop_pref=/Library/Preferences/com.apple.Sharing
 _music_pref=/Library/Preferences/com.apple.Music
 /usr/bin/defaults read "$_music_pref" noHLS >/dev/null 2>&1 || \
     {{ /usr/bin/defaults write "$_music_pref" noHLS -bool true 2>/dev/null && say "set Music noHLS=true"; }}
+# AirPlay receiver: advertise 4:2:0 only (Iris VPU rejects HEVC 4:4:4 with -12910).
+# Do NOT set AVConfBasedMirroringReceiverAllowAllDevices=false here: macOS 27 senders
+# hide receivers whose /info lacks hasUDPMirroringSupport.
+_airplay_pref=/Library/Preferences/com.apple.airplay
+/usr/bin/defaults read "$_airplay_pref" receiverSupports444 >/dev/null 2>&1 || \
+    {{ /usr/bin/defaults write "$_airplay_pref" receiverSupports444 -bool false 2>/dev/null && say "set AirPlay receiverSupports444=false"; }}
+# Pre-create NMAdrenoMetal AIR shader cache with sticky world-writable perms so both _windowserver
+# (UID 88) and console user apps (UID 501) can populate air-v3 subdirectories without EACCES.
+/bin/mkdir -p /private/var/tmp/NMAdrenoMetal.cache/air-v3 2>/dev/null || :
+/bin/chmod 1777 /private/var/tmp/NMAdrenoMetal.cache /private/var/tmp/NMAdrenoMetal.cache/air-v3 2>/dev/null || :
+/usr/bin/find /private/var/tmp/NMAdrenoMetal.cache/air-v3 -maxdepth 1 -type d -exec /bin/chmod 1777 {{}} + 2>/dev/null || :
+# Apply idempotent Preview CoreImage shim, touch tap menu defaults, and QQ compat launcher
+if [ -x /opt/baldur/bin/baldur-compat-fix ]; then
+    /opt/baldur/bin/baldur-compat-fix --boot --user {USER} --home "/Users/{USER}" 2>/dev/null || :
+fi
 _bt_skip=/private/etc/bluetool/SkipBluetoothAutomaticFirmwareUpdate
 [ -e "$_bt_skip" ] || {{ /bin/mkdir -p /private/etc/bluetool && : > "$_bt_skip" && say "created $_bt_skip"; }}
 _bt_dbg=/Library/Preferences/com.apple.MobileBluetooth.debug
@@ -317,13 +409,21 @@ if [ ! -f /private/var/db/.baldur_screenlock_restored_v1 ]; then
     _had_dis=$(/usr/bin/defaults read /Library/Preferences/com.apple.loginwindow DisableScreenLock 2>/dev/null || echo "")
     /usr/bin/defaults delete /Library/Preferences/com.apple.loginwindow DisableScreenLock 2>/dev/null || :
     /usr/bin/defaults delete /Library/Preferences/com.apple.loginwindow DisableScreenLockImmediate 2>/dev/null || :
-    /usr/bin/defaults write /Users/{USER}/Library/Preferences/com.apple.screensaver askForPassword -int 1 2>/dev/null || :
-    /usr/bin/defaults write /Users/{USER}/Library/Preferences/com.apple.screensaver askForPasswordDelay -int 0 2>/dev/null || :
-    /usr/sbin/chown {UID}:{GID} /Users/{USER}/Library/Preferences/com.apple.screensaver.plist 2>/dev/null || :
-    /bin/launchctl asuser {UID} /usr/bin/defaults -currentHost write com.apple.screensaver askForPassword -int 1 2>/dev/null || :
-    /bin/launchctl asuser {UID} /usr/bin/defaults -currentHost write com.apple.screensaver askForPasswordDelay -int 0 2>/dev/null || :
-    if /usr/bin/dscl . -authonly {USER} {PASSWORD.decode()} >/dev/null 2>&1; then
-        /bin/launchctl asuser {UID} /usr/sbin/sysadminctl -screenLock immediate -password {PASSWORD.decode()} >/dev/null 2>&1 || :
+    _touch_unlock_on=0
+    _unlock_json="/Users/{USER}/Library/Application Support/org.baldur.osk/unlock.json"
+    if [ -f "$_unlock_json" ] && /usr/bin/grep -q '"enabled"[[:space:]]*:[[:space:]]*true' "$_unlock_json" 2>/dev/null && \
+       ! /usr/bin/grep -q '"lockOnWake"[[:space:]]*:[[:space:]]*false' "$_unlock_json" 2>/dev/null; then
+        _touch_unlock_on=1
+    fi
+    if [ "$_touch_unlock_on" = 0 ]; then
+        /usr/bin/defaults write /Users/{USER}/Library/Preferences/com.apple.screensaver askForPassword -int 1 2>/dev/null || :
+        /usr/bin/defaults write /Users/{USER}/Library/Preferences/com.apple.screensaver askForPasswordDelay -int 0 2>/dev/null || :
+        /usr/sbin/chown {UID}:{GID} /Users/{USER}/Library/Preferences/com.apple.screensaver.plist 2>/dev/null || :
+        /bin/launchctl asuser {UID} /usr/bin/defaults -currentHost write com.apple.screensaver askForPassword -int 1 2>/dev/null || :
+        /bin/launchctl asuser {UID} /usr/bin/defaults -currentHost write com.apple.screensaver askForPasswordDelay -int 0 2>/dev/null || :
+        if /usr/bin/dscl . -authonly {USER} {PASSWORD.decode()} >/dev/null 2>&1; then
+            /bin/launchctl asuser {UID} /usr/sbin/sysadminctl -screenLock immediate -password {PASSWORD.decode()} >/dev/null 2>&1 || :
+        fi
     fi
     /usr/bin/touch /private/var/db/.baldur_screenlock_restored_v1 2>/dev/null || :
     say "restored native screen lock on display sleep (prev DisableScreenLock=$_had_dis)"
@@ -368,9 +468,9 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
         {{
             echo "=== BALDUR DIAG ($1) ==="
             /bin/date
-            /usr/sbin/sysctl hw.memsize kern.baldur_bootargs 2>&1
+            /usr/sbin/sysctl hw.memsize hw.memsize_usable kern.baldur_bootargs 2>&1
             echo "--- Firmware & libexec ---"
-            /bin/ls -la /Library/Firmware/WCN7860 /Library/Firmware/Sm8750Video /Library/Firmware/BaldurAudio /System/Library/Extensions/BaldurMetalGL.bundle/Contents/MacOS /opt/baldur/libexec 2>&1
+            /bin/ls -la /Library/Firmware/WCN7860 /Library/Firmware/Sm8750Video /Library/Firmware/BaldurAudio /System/Library/Extensions/NMAdrenoMetal.bundle/Contents/MacOS /opt/baldur/libexec 2>&1
             echo "--- Launchd jobs ---"
             /bin/launchctl list 2>&1 | /usr/bin/grep -E "baldur|baldur" || true
             echo "--- LoginWindow & ScreenLock ---"
@@ -384,7 +484,15 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
             /usr/sbin/ioreg -r -c BaldurVirtualKbdHID -d 3 2>&1 | /usr/bin/head -n 40
             /usr/sbin/ioreg -l -r -c BaldurVkbdCtrlHID -d 2 2>&1 | /usr/bin/grep -v '"Elements" =' | /usr/bin/head -n 35
             echo "--- baldur-osk logs & TCC ---"
-            /usr/bin/sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "SELECT service,client,client_type,auth_value FROM access WHERE client LIKE '%baldur%';" 2>&1 || true
+            /usr/bin/sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "SELECT service,client,client_type,auth_value FROM access WHERE auth_value=2 OR client LIKE '%baldur%';" 2>&1 || true
+            for _udb in \
+                "/private/var/containers/Data/ProtectedSystem"/*/Data/Library/Application\ Support/com.apple.TCC/TCC.db \
+                "/Users/{USER}/Library/Application Support/com.apple.TCC/TCC.db"; do
+                if [ -f "$_udb" ]; then
+                    echo ">>> user TCC: $_udb"
+                    /usr/bin/sqlite3 "$_udb" "SELECT service,client,client_type,auth_value FROM access WHERE client LIKE '%baldur%';" 2>&1 || true
+                fi
+            done
             for lf in /tmp/baldur-osk*.log; do
                 if [ -f "$lf" ]; then
                     echo ">>> $lf"
@@ -404,13 +512,23 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
             /usr/sbin/ioreg -l -r -c Sm8750Thermal -d 1 2>&1 | /usr/bin/grep -E "baldur-|scmi-|cpu[01]-(name|level-count|boot-mhz|current-mhz|opp-index|min-mhz-seen|max-mhz-seen|ceiling-mhz|fc-set|fc-get|level-changes|max-khz)|tsens-|hottest-|quiet-mC|quiet-max-mC|skin-limited-ms|junction-limited-ms|residency-ms|skin-gear|thermal-throttle-state|adc-" | /usr/bin/head -n 80
             echo "--- GPU (AGXAccelerator) & Display Refresh ---"
             /usr/sbin/ioreg -l -r -c AGXAccelerator -d 1 2>&1 | /usr/bin/grep -E "model|MetalPlugin|IOGLBundleName|IOGLESBundleName|BaldurGpu" | /usr/bin/head -n 55
-            /usr/sbin/ioreg -l -r -c NativeGopDisplay -d 1 2>&1 | /usr/bin/grep -E "NativeGopRefreshHz|NativeGopSupportedHz|NativeGopExtConnected|NativeGopExtMode|NativeGopBeam|IOMFBUUID|DisplayPortCount" | /usr/bin/head -n 35
+            /usr/sbin/ioreg -l -r -c NativeGopDisplay -d 1 2>&1 | /usr/bin/grep -E "NativeGopRefreshHz|NativeGopSupportedHz|NativeGopExtConnected|NativeGopExtMode|NativeGopBeam|IOMFBUUID|DisplayPortCount|frames-(selected|shown|copied|flipped|unfinished)" | /usr/bin/head -n 45
+            echo "--- IOReg Sm8750Dpu ---"
+            /usr/sbin/ioreg -rn Sm8750Dpu -l 2>&1 | /usr/bin/head -n 40
             echo "--- DisplayPort (Sm8750Dp) & Video (Sm8750Video / VideoToolbox) ---"
             /usr/sbin/ioreg -l -r -c Sm8750Dp -d 1 2>&1 | /usr/bin/grep -E "BaldurDp|HPD|AltMode|LaneCount|Orientation|PinAssignment|PortEvents|SBUPlanValid" | /usr/bin/head -n 80
             /usr/sbin/sysctl kern.sm8750_video_vt 2>&1 || true
+            /bin/ls -la /System/Library/Video/Plug-Ins/BaldurVideoService.bundle 2>&1 || true
             /usr/sbin/ioreg -l -r -c Sm8750Video -d 1 2>&1 | /usr/bin/head -n 60
             /usr/sbin/ioreg -l -r -c AppleVideoToolboxParavirtualizationDriver -d 1 2>&1 | /usr/bin/head -n 45
-            echo "--- NativeUfs Slot-A Probe (read-only) ---"
+            echo "--- IOReg NativeUfs, NativeRamBlock & Disk Auto-Expand ---"
+            /usr/sbin/ioreg -rn NativeUfs -l 2>&1 | /usr/bin/head -n 60
+            /usr/sbin/ioreg -rn NativeRamBlock -l 2>&1 | /usr/bin/grep -E "StoreVersion|StoreBasePages|StoreTotalPages|DataStoreUnavailable|Size|Preferred Block Size" | /usr/bin/head -n 25
+            /usr/sbin/diskutil list 2>&1 | /usr/bin/head -n 45
+            if [ -f /private/var/log/baldur-auto-expand.log ]; then
+                echo ">>> /private/var/log/baldur-auto-expand.log"
+                /usr/bin/tail -n 60 /private/var/log/baldur-auto-expand.log 2>&1
+            fi
             /opt/baldur/libexec/baldur-osk --probe-slot-a 2>&1 || true
             echo "--- BaldurAudio / CoreAudio ---"
             /usr/sbin/ioreg -l -r -c BaldurAudio -d 1 2>&1 | /usr/bin/head -n 55
@@ -449,7 +567,7 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
             echo "--- dmesg (Sm8750UsbHost early init & SMMU) ---"
             /sbin/dmesg 2>&1 | /usr/bin/grep -E "Sm8750UsbHost: (baldur|host switch|nub:|smmu:|Apple xHCI)" | /usr/bin/head -n 45
             echo "--- dmesg (USBHost / Battery / Buttons / Touch / Vkbd / Sensors / ADSP / GPU / Thermal / RTC / LPM / DP / Video / RAM; Wi-Fi scan spam omitted) ---"
-            /sbin/dmesg 2>&1 | /usr/bin/grep -E "Sm8750Wifi|Sm8750AirLink|Sm8750Bluetooth|Sm8750Sensors|Sm8750Rotate|Sm8750Adsp|BaldurAdsp|BaldurPower|soccp-glink|AppleSmartBattery|Sm8750UsbHost|Sm8750XhciHost|AppleUSBXHCI|IOUSBHost|BaldurTouch|BaldurButtons|BaldurVkbd|BaldurGpu|OPD2515-GPU|agx:|Sm8750Thermal|Sm8750Dp|Sm8750Video|sm8750-rtc|sm8750-pm|sm8750-cpuidle|sm8750-sleep|baldur-cpuidle|wcn7860|project image|memory outside|per-tablet address|beam|baldur" | /usr/bin/grep -vE "Sm8750Wifi80211:|Sm8750Wifi: level 7:" | /usr/bin/tail -n 320
+            /sbin/dmesg 2>&1 | /usr/bin/grep -E "NativeRamBlock|Sm8750Wifi|Sm8750AirLink|Sm8750Bluetooth|Sm8750Sensors|Sm8750Rotate|Sm8750Adsp|BaldurAdsp|BaldurPower|soccp-glink|AppleSmartBattery|Sm8750UsbHost|Sm8750XhciHost|AppleUSBXHCI|IOUSBHost|BaldurTouch|BaldurButtons|BaldurVkbd|BaldurGpu|OPD2515-GPU|agx:|Sm8750Thermal|Sm8750Dp|Sm8750Video|sm8750-rtc|sm8750-pm|sm8750-cpuidle|sm8750-sleep|baldur-cpuidle|wcn7860|project image|memory outside|per-tablet address|beam|baldur" | /usr/bin/grep -vE "Sm8750Wifi80211:|Sm8750Wifi: level 7:" | /usr/bin/tail -n 320
         }} > "$OUT.tmp" 2>&1
         /bin/mv -f "$OUT.tmp" "$OUT" 2>/dev/null || :
         /bin/cp -f "$OUT" /private/var/log/baldur-diag.txt 2>/dev/null || :
@@ -464,47 +582,25 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
         fi
     }}
     /bin/rm -f /tmp/baldur-power-req /tmp/baldur-reboot-now
-    # Root power-action helper for baldur-osk Control Center / Power Menu (instant reboot / shutdown;
-    # never blocked by dump_diag so clicking "Restart to Android" triggers /sbin/reboot within 0.5s).
-    (
-        while true; do
-            if [ -f /tmp/baldur-reboot-now ]; then
-                /bin/rm -f /tmp/baldur-reboot-now /tmp/baldur-power-req
-                /bin/sync
-                /sbin/reboot
-            fi
-            if [ -f /tmp/baldur-power-req ]; then
-                act=$(/bin/cat /tmp/baldur-power-req 2>/dev/null | /usr/bin/tr -d ' \r\n')
-                /bin/rm -f /tmp/baldur-power-req
-                case "$act" in
-                    reboot-android|reboot|reboot-now)
-                        /bin/sync
-                        /sbin/reboot
-                        ;;
-                    force-slot-a-reboot)
-                        /opt/baldur/libexec/baldur-osk --reboot-android >>/tmp/baldur-osk-0.log 2>&1 || :
-                        ;;
-                    shutdown)
-                        /bin/sync
-                        /sbin/shutdown -h now
-                        ;;
-                esac
-            fi
-            /bin/sleep 0.5
-        done
-    ) </dev/null >/dev/null 2>&1 &
     /bin/sleep 20
+    grant_baldur_user_mic_tcc
     dump_diag "t+20s"
     /bin/sleep 25
     dump_diag "t+45s"
     /bin/sleep 45
     dump_diag "t+90s"
-    # Post-boot DP hotplug diag watcher: if HDMI/DP connects or changes state after t+90s,
-    # flush baldur-diag.txt + macos_nvram once more so BaldurDpLastActive & dmesg are always captured.
+    # Post-boot DP hotplug diag watcher (bounded to 10 min post-boot and paused during dark screen
+    # so we do not spawn 4 forks every 5 s indefinitely when no external DP monitor is attached).
     _dp_prev=$(/usr/sbin/ioreg -l -r -c Sm8750Dp -d 1 2>/dev/null | /usr/bin/grep -E '"BaldurDpState"|"BaldurDpLastActive"|"BaldurDpMode"' | /usr/bin/tr '\n' ';')
     _dp_flushes=0
-    while [ "$_dp_flushes" -lt 6 ]; do
+    _dp_ticks=0
+    while [ "$_dp_flushes" -lt 6 ] && [ "$_dp_ticks" -lt 120 ]; do
         /bin/sleep 5
+        _dp_ticks=$((_dp_ticks + 1))
+        if /usr/sbin/ioreg -l -r -c NativeGopDisplay -d 1 2>/dev/null | /usr/bin/grep -Eq '"sm8750-display-power" = (No|0)'; then
+            /bin/sleep 10
+            continue
+        fi
         _dp_cur=$(/usr/sbin/ioreg -l -r -c Sm8750Dp -d 1 2>/dev/null | /usr/bin/grep -E '"BaldurDpState"|"BaldurDpLastActive"|"BaldurDpMode"' | /usr/bin/tr '\n' ';')
         if [ -n "$_dp_cur" ] && [ "$_dp_cur" != "$_dp_prev" ]; then
             case "$_dp_cur" in
@@ -538,6 +634,206 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
     p_sh.write_text(firstboot_sh, encoding="utf-8")
     os.chmod(p_sh, 0o755)
     add(p_sh, "opt/baldur/firstboot.sh", 0o755)
+
+    # 10b. Event-driven root power-action helper triggered by launchd WatchPaths (0 Hz idle wakeups,
+    # replacing the former 0.5 s /tmp polling loop in firstboot.sh) with symlink safety checks.
+    power_helper_sh = """#!/bin/sh
+if [ -f /tmp/baldur-reboot-now ] && [ ! -L /tmp/baldur-reboot-now ]; then
+    /bin/rm -f /tmp/baldur-reboot-now /tmp/baldur-power-req
+    /bin/sync
+    /sbin/reboot
+    exit 0
+fi
+if [ -f /tmp/baldur-power-req ] && [ ! -L /tmp/baldur-power-req ]; then
+    act=$(/bin/cat /tmp/baldur-power-req 2>/dev/null | /usr/bin/tr -d ' \r\n')
+    /bin/rm -f /tmp/baldur-power-req
+    case "$act" in
+        reboot-android|reboot|reboot-now)
+            /bin/sync
+            /sbin/reboot
+            ;;
+        force-slot-a-reboot)
+            if [ ! -L /tmp/baldur-osk-0.log ]; then
+                /opt/baldur/libexec/baldur-osk --reboot-android >>/tmp/baldur-osk-0.log 2>&1 || :
+            else
+                /opt/baldur/libexec/baldur-osk --reboot-android >/dev/null 2>&1 || :
+            fi
+            ;;
+        shutdown)
+            /bin/sync
+            /sbin/shutdown -h now
+            ;;
+        screenlock-off)
+            if [ ! -L /tmp/baldur-osk-0.log ]; then
+                /opt/baldur/libexec/baldur-osk --root-screenlock off >>/tmp/baldur-osk-0.log 2>&1 || :
+            else
+                /opt/baldur/libexec/baldur-osk --root-screenlock off >/dev/null 2>&1 || :
+            fi
+            ;;
+        screenlock-restore:*)
+            _sl_mode="${act#screenlock-restore:}"
+            case "$_sl_mode" in
+                immediate|[0-9]|[0-9][0-9]|[0-9][0-9][0-9]|[0-9][0-9][0-9][0-9]|[0-9][0-9][0-9][0-9][0-9])
+                    if [ ! -L /tmp/baldur-osk-0.log ]; then
+                        /opt/baldur/libexec/baldur-osk --root-screenlock "$_sl_mode" >>/tmp/baldur-osk-0.log 2>&1 || :
+                    else
+                        /opt/baldur/libexec/baldur-osk --root-screenlock "$_sl_mode" >/dev/null 2>&1 || :
+                    fi
+                    ;;
+            esac
+            ;;
+        grant-mic-tcc)
+            if [ -x /opt/baldur/bin/baldur-voice-model ]; then
+                if [ ! -L /tmp/baldur-osk-0.log ]; then
+                    /opt/baldur/bin/baldur-voice-model grant-mic >>/tmp/baldur-osk-0.log 2>&1 || :
+                else
+                    /opt/baldur/bin/baldur-voice-model grant-mic >/dev/null 2>&1 || :
+                fi
+            fi
+            ;;
+    esac
+fi
+"""
+    p_ph = SEED_DIR / "power-helper.sh"
+    p_ph.write_text(power_helper_sh, encoding="utf-8")
+    os.chmod(p_ph, 0o755)
+    add(p_ph, "opt/baldur/power-helper.sh", 0o755)
+
+    power_helper_plist = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.baldur.power-helper</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>/opt/baldur/power-helper.sh</string>
+    </array>
+    <key>WatchPaths</key>
+    <array>
+        <string>/private/tmp/baldur-reboot-now</string>
+        <string>/private/tmp/baldur-power-req</string>
+    </array>
+    <key>ThrottleInterval</key><integer>1</integer>
+    <key>StandardOutPath</key><string>/dev/null</string>
+    <key>StandardErrorPath</key><string>/dev/null</string>
+</dict>
+</plist>
+"""
+    p_ph_ld = SEED_DIR / "com.baldur.power-helper.plist"
+    p_ph_ld.write_text(power_helper_plist, encoding="utf-8")
+    os.chmod(p_ph_ld, 0o644)
+    add(p_ph_ld, "System/Library/LaunchDaemons/com.baldur.power-helper.plist", 0o644)
+
+    # 10c. One-shot APFS container auto-expander: when NativeRamBlock auto-grew the underlying
+    # SHNGDATA system disk (v1 -> v2) to fill a larger UFS `macos` partition (e.g. 200G/512G/700G),
+    # detect trailing free GPT space (>= 512 MiB) after the root APFS physical store and grow the
+    # container online with `diskutil apfs resizeContainer <diskXsY> 0`.
+    auto_expand_sh = """#!/bin/sh
+LOG="/private/var/log/baldur-auto-expand.log"
+say() {
+    printf '[%s] %s\\n' "$(/bin/date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG" 2>&1 || :
+}
+
+BOOTARGS="$(/usr/sbin/sysctl -n kern.bootargs 2>/dev/null) $(/usr/sbin/sysctl -n kern.baldur_bootargs 2>/dev/null)"
+case " $BOOTARGS " in
+    *" baldur-auto-grow=0 "*)
+        say "disabled by baldur-auto-grow=0"
+        exit 0
+        ;;
+esac
+
+# Wait for diskmanagementd / diskutil to become responsive after boot.
+DATA_CONT=""
+PHYS_STORE=""
+_try=0
+while [ "$_try" -lt 20 ]; do
+    _try=$((_try + 1))
+    DATA_CONT=$(/usr/sbin/diskutil info -plist /System/Volumes/Data 2>/dev/null | /usr/bin/plutil -extract ParentWholeDisk raw - 2>/dev/null || true)
+    if [ -n "$DATA_CONT" ]; then
+        PHYS_STORE=$(/usr/sbin/diskutil info -plist "$DATA_CONT" 2>/dev/null | /usr/bin/plutil -extract APFSPhysicalStores.0.APFSPhysicalStore raw - 2>/dev/null || true)
+        if [ -z "$PHYS_STORE" ]; then
+            PHYS_STORE=$(/usr/sbin/diskutil info -plist "$DATA_CONT" 2>/dev/null | /usr/bin/plutil -extract APFSPhysicalStores.0.DeviceIdentifier raw - 2>/dev/null || true)
+        fi
+        if [ -z "$PHYS_STORE" ]; then
+            PHYS_STORE=$(/usr/sbin/diskutil apfs list "$DATA_CONT" 2>/dev/null | /usr/bin/awk '/APFS Physical Store/{print $NF; exit}')
+        fi
+        [ -n "$PHYS_STORE" ] && break
+    fi
+    /bin/sleep 2
+done
+
+if [ -z "$PHYS_STORE" ]; then
+    say "could not resolve root APFS physical store (DATA_CONT=$DATA_CONT); skipping"
+    exit 0
+fi
+
+WHOLE_DISK=$(/usr/sbin/diskutil info -plist "$PHYS_STORE" 2>/dev/null | /usr/bin/plutil -extract ParentWholeDisk raw - 2>/dev/null || true)
+PART_SIZE=$(/usr/sbin/diskutil info -plist "$PHYS_STORE" 2>/dev/null | /usr/bin/plutil -extract TotalSize raw - 2>/dev/null || true)
+PART_OFF=$(/usr/sbin/diskutil info -plist "$PHYS_STORE" 2>/dev/null | /usr/bin/plutil -extract PartitionMapPartitionOffset raw - 2>/dev/null || true)
+WHOLE_SIZE=$(/usr/sbin/diskutil info -plist "$WHOLE_DISK" 2>/dev/null | /usr/bin/plutil -extract TotalSize raw - 2>/dev/null || true)
+
+case "$WHOLE_SIZE:$PART_SIZE:$PART_OFF" in
+    ''|*[^0-9:]*)
+        say "non-numeric geometry for $PHYS_STORE on $WHOLE_DISK (whole=$WHOLE_SIZE part=$PART_SIZE off=$PART_OFF); skipping"
+        exit 0
+        ;;
+esac
+
+if [ -z "$WHOLE_DISK" ] || [ "$WHOLE_SIZE" -le 0 ] || [ "$PART_SIZE" -le 0 ] || [ "$PART_OFF" -le 0 ]; then
+    say "invalid geometry for $PHYS_STORE on $WHOLE_DISK (whole=$WHOLE_SIZE part=$PART_SIZE off=$PART_OFF); skipping"
+    exit 0
+fi
+
+PART_END=$((PART_OFF + PART_SIZE))
+if [ "$PART_END" -ge "$WHOLE_SIZE" ]; then
+    say "already full: $PHYS_STORE on $WHOLE_DISK (whole=$((WHOLE_SIZE / 1048576)) MiB, part=$((PART_SIZE / 1048576)) MiB)"
+    exit 0
+fi
+
+TRAILING=$((WHOLE_SIZE - PART_END))
+# Require >= 512 MiB of trailing free space (GPT tail + alignment headroom is ~1 MiB).
+if [ "$TRAILING" -lt 536870912 ]; then
+    say "already expanded: $PHYS_STORE on $WHOLE_DISK (whole=$((WHOLE_SIZE / 1048576)) MiB, part=$((PART_SIZE / 1048576)) MiB, trailing=$((TRAILING / 1048576)) MiB)"
+    exit 0
+fi
+
+say "detected $((TRAILING / 1048576)) MiB trailing free space after $PHYS_STORE on $WHOLE_DISK (whole=$((WHOLE_SIZE / 1048576)) MiB, part=$((PART_SIZE / 1048576)) MiB); resizing APFS container..."
+if /usr/sbin/diskutil apfs resizeContainer "$PHYS_STORE" 0 >> "$LOG" 2>&1; then
+    say "resizeContainer $PHYS_STORE succeeded"
+    /usr/sbin/diskutil list "$WHOLE_DISK" >> "$LOG" 2>&1 || :
+    /bin/df -h /System/Volumes/Data >> "$LOG" 2>&1 || :
+else
+    RC=$?
+    say "resizeContainer $PHYS_STORE failed (rc=$RC); leaving existing container untouched"
+fi
+exit 0
+"""
+    p_ae = SEED_DIR / "auto-expand.sh"
+    p_ae.write_text(auto_expand_sh, encoding="utf-8")
+    os.chmod(p_ae, 0o755)
+    add(p_ae, "opt/baldur/auto-expand.sh", 0o755)
+
+    auto_expand_plist = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.baldur.auto-expand</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>/opt/baldur/auto-expand.sh</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+    <key>StandardOutPath</key><string>/private/var/log/baldur-auto-expand.log</string>
+    <key>StandardErrorPath</key><string>/private/var/log/baldur-auto-expand.log</string>
+</dict>
+</plist>
+"""
+    p_ae_ld = SEED_DIR / "com.baldur.auto-expand.plist"
+    p_ae_ld.write_text(auto_expand_plist, encoding="utf-8")
+    os.chmod(p_ae_ld, 0o644)
+    add(p_ae_ld, "System/Library/LaunchDaemons/com.baldur.auto-expand.plist", 0o644)
 
     # 11. LaunchDaemon plist (union-mounted into /System/Library/LaunchDaemons/)
     plist_xml = """<?xml version="1.0" encoding="UTF-8"?>
@@ -593,9 +889,26 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
     os.chmod(rot_plist, 0o644)
     add(rot_plist, "System/Library/LaunchAgents/org.baldur.sm8750-rotated.plist", 0o644)
     add(ROOT / "tools/baldur-osk/org.baldur.osk.plist", "System/Library/LaunchAgents/org.baldur.osk.plist", 0o644)
+    add(ROOT / "tools/baldur-pen/org.baldur.pen-bridge.plist", "System/Library/LaunchDaemons/org.baldur.pen-bridge.plist", 0o644)
+    add(ROOT / "tools/baldur-pen/baldur-pen.conf", "opt/baldur/etc/baldur-pen.conf", 0o644)
+
+    # 13b. NativeMetal GUI session environment (match Apple Silicon: disable incomplete D24S8 so
+    # Chromium/Electron/Skia apps such as QQ & Douyin use Depth32Float_Stencil8 instead of D24S8).
+    nm_env_plist = SEED_DIR / "org.baldur.nativemetal-env.plist"
+    nm_env_plist.write_bytes(
+        plistlib.dumps(
+            {
+                "Label": "org.baldur.nativemetal-env",
+                "ProgramArguments": ["/bin/launchctl", "setenv", "NM_A840_D24S8", "0"],
+                "LimitLoadToSessionType": "Aqua",
+                "RunAtLoad": True,
+            }
+        )
+    )
+    os.chmod(nm_env_plist, 0o644)
+    add(nm_env_plist, "System/Library/LaunchAgents/org.baldur.nativemetal-env.plist", 0o644)
 
     # 14. WCN7860 Wi-Fi LaunchDaemons + airportd kick script (paths rewritten to /opt/baldur/libexec/)
-    wifi_install = ROOT / "build/xnu-sm8850/wifi/install"
     wifi_plists = [
         "org.baldur.wcn7860-firmware.plist",
         "org.baldur.sm8750-wifi-controls.plist",
@@ -632,14 +945,35 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
     os.chmod(kick_dst, 0o755)
     add(kick_dst, "opt/baldur/libexec/sm8750-airportd-kick", 0o755)
 
+    add(ROOT / "tools/baldur-qq-compat.sh", "opt/baldur/bin/baldur-qq", 0o755)
+    add(ROOT / "tools/baldur-compat-fix.sh", "opt/baldur/bin/baldur-compat-fix", 0o755)
+    add(ROOT / "tools/baldur-osk/baldur-voice-model.sh", "opt/baldur/bin/baldur-voice-model", 0o755)
+
     return files
 
 
 def main() -> None:
-    seed_files = build_seed_files()
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument(
+        "--xnu-output", type=Path,
+        help="Use Wi-Fi and the required signed video service from this xnu-kit build output",
+    )
+    ap.add_argument(
+        "--guest-release",
+        default=os.environ.get("BALDUR_GUEST_RELEASE", DEFAULT_GUEST_RELEASE),
+        help=(
+            "Guest Linux kernel release passed to build_volumes.py "
+            f"(env: BALDUR_GUEST_RELEASE, default: {DEFAULT_GUEST_RELEASE})"
+        ),
+    )
+    args = ap.parse_args()
+    guest_release = args.guest_release
+
+    xnu_output = args.xnu_output.resolve() if args.xnu_output else ROOT / "build/xnu-sm8850"
+    wifi_install = xnu_output / "wifi/install"
+    seed_files = build_seed_files(wifi_install)
 
     metal = FW / "metal-addon/GPUBundles"
-    wifi_install = ROOT / "build/xnu-sm8850/wifi/install"
     wifi_fw_dir = FW / "WCN7860" if (FW / "WCN7860").is_dir() else (XNU_KIT / "firmware/vendor/baldur/WCN7860")
     wifi_fw_names = (
         "amss20.bin",
@@ -673,6 +1007,14 @@ def main() -> None:
         *((wifi_install / "usr/local/libexec" / b, f"opt/baldur/libexec/{b}", 0o755) for b in wifi_bins),
         *((wifi_fw_dir / f, f"Library/Firmware/WCN7860/{f}", 0o644) for f in wifi_fw_names),
     ]
+    pen_bridge_bin = FW / "userland/baldur-pen-bridge"
+    if pen_bridge_bin.is_file():
+        base_files.append((pen_bridge_bin, "opt/baldur/libexec/baldur-pen-bridge", 0o755))
+    elif args.xnu_output:
+        raise SystemExit(f"Missing baldur-pen-bridge binary: {pen_bridge_bin}")
+    pen_cli_bin = xnu_output / "utilities/install/usr/local/bin/baldur-pen"
+    if pen_cli_bin.is_file():
+        base_files.append((pen_cli_bin, "opt/baldur/bin/baldur-pen", 0o755))
     project_mounts = [
         "System/Library/Extensions",
         "System/Library/LaunchDaemons",
@@ -686,6 +1028,31 @@ def main() -> None:
     if video_fw.is_file():
         base_files.append((video_fw, "Library/Firmware/Sm8750Video/vpu40_2v.mbn", 0o644))
         project_mounts.append("Library/Firmware/Sm8750Video")
+    # Explicit builds must stage the exact bundle used to generate the TrustCache.
+    # Standalone builds without --xnu-output can still use a pre-staged bundle or omit it.
+    bundle_path = Path("System/Library/Video/Plug-Ins/BaldurVideoService.bundle")
+    built_service = xnu_output / "utilities/install" / bundle_path
+    video_service_candidates = (built_service,) if args.xnu_output else (
+        FW / "video/install" / bundle_path,
+        FW / "video/BaldurVideoService.bundle",
+        built_service,
+    )
+    video_service = next(
+        (
+            bundle for bundle in video_service_candidates
+            if (bundle / "Contents/MacOS/BaldurVideoService").is_file()
+            and (bundle / "Contents/Info.plist").is_file()
+        ),
+        None,
+    )
+    if args.xnu_output and (video_service is None or not (video_service / "Contents/_CodeSignature/CodeResources").is_file()):
+        raise SystemExit(f"Missing or incomplete video service bundle: {built_service}")
+    if video_service is not None:
+        for src in sorted(p for p in video_service.rglob("*") if p.is_file()):
+            rel = src.relative_to(video_service)
+            mode = 0o755 if rel.parent.name == "MacOS" else 0o644
+            base_files.append((src, (bundle_path / rel).as_posix(), mode))
+        project_mounts.append(bundle_path.parent.as_posix())
     audio_fw = FW / "audio/aw882xx_acf.bin"
     if audio_fw.is_file():
         base_files.append((audio_fw, "Library/Firmware/BaldurAudio/aw882xx_acf.bin", 0o644))
@@ -730,7 +1097,7 @@ def main() -> None:
         p = work_dir / f
         if p.exists():
             p.unlink()
-    guest_kernel = work_dir / "tools/guest-6.14.0-29-generic/boot/vmlinuz-6.14.0-29-generic"
+    guest_kernel = work_dir / f"tools/guest-{guest_release}/boot/vmlinuz-{guest_release}"
     cmd = [
         sys.executable,
         str(XNU_KIT / "image/build_volumes.py"),
@@ -738,7 +1105,7 @@ def main() -> None:
         "/tmp",
         str(work_dir),
         "--recipe", str(proj_toml),
-        "--release", "6.14.0-29-generic",
+        "--release", guest_release,
         "--kernel", str(guest_kernel),
     ]
     print("Running:", " ".join(cmd))

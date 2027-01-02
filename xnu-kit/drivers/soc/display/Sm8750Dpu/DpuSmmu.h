@@ -43,8 +43,9 @@ constexpr uint32_t cba2rOffset(unsigned n) { return 0x1800 + 4 * n; }
 constexpr uint32_t kSctlr = 0x000, kResume = 0x008, kTcr2 = 0x010, kTtbr0Lo = 0x020, kTtbr0Hi = 0x024, kTcr = 0x030, kMair0 = 0x038,
                    kMair1 = 0x03c, kFsr = 0x058, kFarLo = 0x060, kFarHi = 0x064, kFsynr0 = 0x068, kTlbiAll = 0x618,
                    kTlbSync = 0x7f0, kTlbStatus = 0x7f4;
-// SCTLR: M translation, CFRE fault reporting (abort), CFIE fault interrupt, CFCFG 1 stall / 0 terminate.
-constexpr uint32_t kSctlrM = 1u << 0, kSctlrCfre = 1u << 5, kSctlrCfie = 1u << 6, kSctlrCfcfg = 1u << 7;
+// SCTLR: M translation, CFRE fault reporting (abort), CFIE fault interrupt, CFCFG 1 stall / 0 terminate,
+// HUPCF 1 hit-under-previous-context-fault (Arm IHI 0062 §3.7.3: implementation-defined / may be RAZ/WI).
+constexpr uint32_t kSctlrM = 1u << 0, kSctlrCfre = 1u << 5, kSctlrCfie = 1u << 6, kSctlrCfcfg = 1u << 7, kSctlrHupcf = 1u << 8;
 // FSR: TF 1, AFF 2, PF 3, EF 4, TLBMCF 5, TLBLKF 6, ASF 7, UUT 8, SS 30 (a stalled transaction), MULTI 31; write one to clear.
 constexpr uint32_t kFsrFaults = 0xc00001feu, kFsrSs = 1u << 30;
 // TCR (VA64): T0SZ 5:0, IRGN0 9:8, ORGN0 11:10, SH0 13:12, TG0 15:14 (0 = 4 KiB), EPD1 23; for stage 2 also SL0 7:6, PS 18:16.
@@ -298,7 +299,9 @@ inline BankPlan planBank(const SmmuSurvey &s, uint32_t idr0, uint32_t idr2, bool
 }
 
 // What the bank is set to: our table, translation on, faults reported and terminated (never a stalled display fetch).
-inline BankRegs wantRegs(const BankPlan &p, const BankRegs &found, uint64_t tablePa)
+// When hupcf is true, requests SCTLR.HUPCF (bit 8) so subsequent valid fetches are not stalled/terminated behind an
+// uncleared non-fatal fault; hardware/hypervisors where HUPCF is RAZ/WI (Arm IHI 0062 §3.7.3) may read bit 8 back as 0.
+inline BankRegs wantRegs(const BankPlan &p, const BankRegs &found, uint64_t tablePa, bool hupcf = false)
 {
   BankRegs w = found;
   w.ttbr0lo = uint32_t(tablePa);
@@ -310,7 +313,7 @@ inline BankRegs wantRegs(const BankPlan &p, const BankRegs &found, uint64_t tabl
   } else {
     w.tcr = tcrS2(p.pasize);
   }
-  w.sctlr = (found.sctlr & ~kSctlrCfcfg) | kSctlrM | kSctlrCfre | kSctlrCfie;
+  w.sctlr = (found.sctlr & ~kSctlrCfcfg) | kSctlrM | kSctlrCfre | kSctlrCfie | (hupcf ? kSctlrHupcf : 0u);
   return w;
 }
 
@@ -335,6 +338,7 @@ struct EnableResult {
   const char *why = nullptr;
   uint32_t fsr = 0, farLo = 0, farHi = 0, fsynr0 = 0, watchedUs = 0;
   bool restored = false;     // after a failure: the bank's registers are back as found
+  bool hupcfActive = false;  // HUPCF requested and read back set in SCTLR
 };
 
 // Clear a fault: a stalled transaction terminated (RESUME.TnR), the fault bits written back to clear them.
@@ -381,11 +385,11 @@ bool restoreBank(const BankPlan &p, const BankRegs &found, Io &io)
 // SCTLR.M; the display's own fetches (the splash through the identity blocks) watched for watchUs in 500 us steps. Any failure puts
 // the bank back as found. The stream's group, S2CR, CBAR and CBA2R are not written.
 template <class Io>
-EnableResult enableBank(const BankPlan &p, const BankRegs &found, uint64_t tablePa, uint32_t watchUs, Io &io)
+EnableResult enableBank(const BankPlan &p, const BankRegs &found, uint64_t tablePa, uint32_t watchUs, Io &io, bool hupcf = false)
 {
   EnableResult r;
   const uint32_t cb = p.cb;
-  const BankRegs want = wantRegs(p, found, tablePa);
+  const BankRegs want = wantRegs(p, found, tablePa, hupcf);
   auto fail = [&](const char *why) {
     r.why = why;
     r.restored = restoreBank(p, found, io);
@@ -402,8 +406,10 @@ EnableResult enableBank(const BankPlan &p, const BankRegs &found, uint64_t table
   if (!clearFault(io, cb)) return fail("could not clear the bank's faults");
   if (!tlbSync(io, cb)) return fail("TLB sync timeout");
   uint32_t sctlr = 0;
-  if (!io.wr(cb + kSctlr, want.sctlr) || !io.read(cb + kSctlr, sctlr) || sctlr != want.sctlr)
+  const uint32_t sctlrMask = hupcf ? ~kSctlrHupcf : ~0u;
+  if (!io.wr(cb + kSctlr, want.sctlr) || !io.read(cb + kSctlr, sctlr) || ((sctlr ^ want.sctlr) & sctlrMask) != 0u)
     return fail("SCTLR.M does not read back set");
+  r.hupcfActive = hupcf && ((sctlr & kSctlrHupcf) != 0u);
   for (; r.watchedUs < watchUs; r.watchedUs += 500) {
     if (!io.read(cb + kFsr, r.fsr)) return fail("the bank's fault status could not be read");
     if (r.fsr & kFsrFaults) break;

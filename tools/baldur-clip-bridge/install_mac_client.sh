@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 set -euo pipefail
 
 # 在主机 Mac 上编译并安装 clip_bridge 客户端（零第三方依赖）

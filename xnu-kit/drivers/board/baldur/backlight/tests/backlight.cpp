@@ -298,6 +298,18 @@ static void testBaldurAmbientAutoBrightnessAndSliderTrim()
   CHECK(!amb.onAmbientTarget(-1, 0u) && !amb.automatic && !amb.haveTarget && amb.requested());
 }
 
+static void testEdrPotentialHeadroomFixed()
+{
+  // EDRPotentialHeadroom is 1.0 in 16.16 fixed point so HDR content does not boost panel nits
+  // and distort SDR white on non-linear/uncalibrated drive curves.
+  static_assert(kEdrPotentialHeadroomFixed == (1u << 16), "EDRPotentialHeadroom must be 1.0 (16.16)");
+  const uint32_t maxNits = 60948480u;  // 930.00 nits in 16.16 fixed-point
+  const uint32_t midNits = maxNits / 2u;
+  const uint32_t boosted = uint32_t((uint64_t(midNits) * kEdrPotentialHeadroomFixed) >> 16);
+  CHECK(boosted == midNits);
+  CHECK(baldurNitsToCode12(boosted, maxNits) == baldurNitsToCode12(midNits, maxNits));
+}
+
 int main()
 {
   testSleepForcesOffEvenWithLitDisplayPower();
@@ -306,6 +318,7 @@ int main()
   testConcurrentSequenceCoalescing();
   testBaldurAw99706LinearCurveAndNonZeroFloor();
   testBaldurAmbientAutoBrightnessAndSliderTrim();
+  testEdrPotentialHeadroomFixed();
   if (gFailures) {
     std::fprintf(stderr, "baldur-backlight: %u failures in %u checks\n", gFailures, gChecks);
     return 1;

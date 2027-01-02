@@ -253,11 +253,13 @@ inline unsigned cePostRx(Ce &ce, const ChipIo &io, unsigned index)
   if (index >= kCeHostPipeCount) return 0;
   CePipe &pipe = ce.pipes[index];
   if (!pipe.hasDst) return 0;
+  // Sample hardware consumer pointer once for the entire refill batch (avoids a volatile load + dmaRmb + division per slot).
+  uint32_t avail = freeEntries(pipe.dst);
+  if (!avail) return 0;
   unsigned posted = 0;
   for (uint32_t b = 0; b < pipe.rxCount; ++b) {
     CeBuffer &buffer = pipe.rx[b];
     if (buffer.busy || !buffer.va) continue;
-    if (!freeEntries(pipe.dst)) break;
     uint8_t *desc = pipe.dst.va + pipe.dst.ours * pipe.dst.words * 4;
     put32(desc, uint32_t(buffer.bus & kRingAddrLowMask));
     put32(desc + 4, uint32_t((buffer.bus >> kRingAddrHiShift) & kCeDescAddrHiMask) |
@@ -265,8 +267,9 @@ inline unsigned cePostRx(Ce &ce, const ChipIo &io, unsigned index)
     pipe.slot[pipe.dst.ours] = b;
     buffer.busy = true;
     buffer.length = 0;
-    pipe.dst.ours = (pipe.dst.ours + 1) % pipe.dst.entries;
+    if (++pipe.dst.ours == pipe.dst.entries) pipe.dst.ours = 0;
     ++posted;
+    if (--avail == 0) break;
   }
   if (posted) {
     dmaMb();
@@ -315,7 +318,7 @@ inline bool ceSend(Ce &ce, const ChipIo &io, unsigned index, unsigned buffer, ui
   put32(desc + 12, (pipe.src.ringId & 0xffu) << kCeDescRingIdShift);
   pipe.txSlot[pipe.src.ours] = buffer;
   out.length = length;
-  pipe.src.ours = (pipe.src.ours + 1) % pipe.src.entries;
+  if (++pipe.src.ours == pipe.src.entries) pipe.src.ours = 0;
   dmaWmb();
   chipWrite(ce, io, pipe.src.r2, pointerOf(pipe.src, pipe.src.ours));
   ++ce.sent;
@@ -341,7 +344,7 @@ inline unsigned cePoll(Ce &ce, const ChipIo &io, Deliver deliver)
       uint32_t inFlight = (pipe.src.ours + pipe.src.entries - pipe.src.taken) % pipe.src.entries;
       while (pipe.src.taken != theirs && inFlight--) {
         const uint32_t buffer = pipe.txSlot[pipe.src.taken];
-        pipe.src.taken = (pipe.src.taken + 1) % pipe.src.entries;
+        if (++pipe.src.taken == pipe.src.entries) pipe.src.taken = 0;
         if (buffer < kCeSendBuffers && ce.tx[buffer].busy) {
           ce.tx[buffer].busy = false;
           ++ce.completions;
@@ -360,11 +363,11 @@ inline unsigned cePoll(Ce &ce, const ChipIo &io, Deliver deliver)
       const uint8_t *desc = pipe.status.va + pipe.status.ours * pipe.status.words * 4;
       const uint32_t flags = get32(desc), meta = get32(desc + 12);
       const uint32_t length = (flags >> kCeStatusLenShift) & kCeStatusLenMask;
-      pipe.status.ours = (pipe.status.ours + 1) % pipe.status.entries;
+      if (++pipe.status.ours == pipe.status.entries) pipe.status.ours = 0;
       moved = true;
       ++seen;
       const uint32_t slot = pipe.dst.taken;
-      pipe.dst.taken = (pipe.dst.taken + 1) % pipe.dst.entries;
+      if (++pipe.dst.taken == pipe.dst.entries) pipe.dst.taken = 0;
       const uint32_t buffer = pipe.slot[slot];
       // A length of zero, or one larger than the buffer, is the chip or the status entry disagreeing with the host: the
       // buffer is given back and nothing of it is delivered.

@@ -49,4 +49,30 @@ inline bool submitNeedsUcheFlush(uint32_t submitUcheMode, bool spaceSwitched) {
     return (submitUcheMode != 0u) || spaceSwitched;
 }
 
+// Idle MINBW transition policy for gpuDcvsTick():
+//   - Explicitly enters MINBW when gpu-minbw=1 (minbwWant) and settled idle >= 80 ms.
+//   - When fast-IFPC (ifpcOn && ifpcFast) entered MINBW after 80 ms idle, keep MINBW active
+//     even if minbwWant == 0 until GPU becomes non-idle (fenceMoved, uiActive, busy/idleMs==0,
+//     OPP change) or fast-IFPC is turned off. Prevents 16 ms HFI ping-pong between MINBW and bwIdx=1.
+struct MinBwTransitionInput {
+    bool     prevMinBw;
+    bool     minbwWant;
+    bool     ifpcOn;
+    bool     ifpcFast;
+    bool     sameOpp;     // nextOpp == prevOpp
+    bool     fenceMoved;
+    bool     uiActive;
+    uint64_t idleMs;      // gDcvs.idleMs (0 when busyPct >= 1 || fenceMoved)
+};
+
+inline bool computeEffectiveMinBw(const MinBwTransitionInput &in) {
+    const bool idleReady = (in.idleMs >= 80ULL) && !in.fenceMoved && !in.uiActive;
+    const bool wantMinBw = in.sameOpp && in.minbwWant && idleReady;
+    const bool ifpcHoldMinBw = in.prevMinBw && in.ifpcOn && in.ifpcFast &&
+                               in.sameOpp && (in.idleMs > 0ULL) && !in.fenceMoved && !in.uiActive;
+    const bool leaveMinBw = in.prevMinBw && (!in.sameOpp || in.fenceMoved || in.uiActive ||
+                                             (!wantMinBw && !ifpcHoldMinBw));
+    return wantMinBw ? true : (in.prevMinBw && !leaveMinBw);
+}
+
 }  // namespace baldur_gpu_idle

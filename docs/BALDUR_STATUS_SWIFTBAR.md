@@ -1,6 +1,6 @@
 # 轻量菜单栏硬件监控（SwiftBar + BaldurStatus 免编译方案）
 
-> 在联想拯救者 Y700 五代（`TB323FU` / `baldur`，12GB / 16GB 通用）原生 macOS 环境下，使用开源 **SwiftBar** + 纯 Shell 插件实现极低占用、免 Xcode Command Line Tools、免 GUI 密码弹窗的菜单栏真实功耗/温控/GPU 监控与快捷切换方案。配套脚本位于 [`tools/baldur-status/`](../tools/baldur-status/)。
+> 在联想拯救者 Y700 五代（`TB323FU` / `baldur`，12GB / 16GB / 24GB 通用）原生 macOS 环境下，使用开源 **SwiftBar** + 纯 Shell 插件实现极低占用、免 Xcode Command Line Tools、免 GUI 密码弹窗的菜单栏真实功耗/温控/GPU 监控与快捷切换方案。配套脚本位于 [`tools/baldur-status/`](../tools/baldur-status/)。
 
 ---
 
@@ -19,7 +19,7 @@
   - **真实整机功耗与充放电**（`AppleSmartBattery`）：解析 `SystemLoad`、`SystemPowerIn`、`BatteryPower`、`InstantAmperage`（处理 64 位无符号补码转有符号 `int64`）、电芯电压/温度与续航估算。
   - **CPU / 壳温 / 限频状态**（`Sm8750Thermal`）：2P/6E 实时频率、核心峰值温度、机身壳温 `skin-mC`、`cpu-speed-limit` 与 `thermal-throttle-state`（如 `skin-gear`）。
   - **GPU 遥测**（`AGXAccelerator`）：Adreno 840v2 实时频率、占用率与温度。
-  - **内存 / 网络 / 存储**：按实际 `hw.memsize` 动态适配 **12GB / 16GB** 机型，展示活跃/固定/压缩/交换内存、`en0` 实时上下行网速与运行时长。
+  - **内存 / 网络 / 存储**：按实际 `hw.memsize` 动态适配 **12GB / 16GB / 24GB** 机型，展示活跃/固定/压缩/交换内存、`en0` 实时上下行网速与运行时长。
 - **无 GUI 密码弹窗的菜单栏快捷控制**：
   - 通过最小权限 `/etc/sudoers.d/baldur-status` 白名单放行 `/usr/local/sbin/baldur-status-ctl`，仅允许三类动作：
     1. 切换温控档位（`自动联动` / `性能` / `均衡` / `静音`，兼容 `tools/baldur-power-policy/` 的 `/tmp/baldur_power_manual` 标记）；

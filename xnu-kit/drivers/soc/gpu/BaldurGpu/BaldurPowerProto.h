@@ -787,12 +787,45 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
 // ============================================================================
 // 7. Stage 7C.2 Adreno 829 GPU Dynamic DCVS Policy (16 ms tick)
 // ============================================================================
+constexpr uint32_t kBaldurGpuUiFloorMhz = 382u; // SM8850 OPP 6 (382 MHz, 5.29 GB/s DDR)
+constexpr uint32_t kBaldurGpuUiUtilPct  = 75u;  // UI active target utilization (avoids needless up-clocking)
+constexpr uint32_t kGpuCeilingClients   = 4u;   // 0=thermal, 1=power profile (Sm8750Policy), 2..3=free
+
+struct GpuCeilingSlots {
+    uint32_t khz[kGpuCeilingClients] = {};
+    uint32_t effectiveKhz = 0u; // lowest non-zero slot, 0 = uncapped
+
+    bool set(uintptr_t client, uintptr_t valueKhz, bool *changed = nullptr) {
+        if (changed) *changed = false;
+        if (client >= kGpuCeilingClients || valueKhz > 0xffffffffULL) return false;
+        khz[client] = static_cast<uint32_t>(valueKhz);
+        uint32_t lowest = 0u;
+        for (uint32_t k : khz) {
+            if (k != 0u && (lowest == 0u || k < lowest)) lowest = k;
+        }
+        if (changed) *changed = (lowest != effectiveKhz);
+        effectiveKhz = lowest;
+        return true;
+    }
+};
+
+// Highest OPP k in [1..maxOpp] with oppMhz[k] * 1000 <= capKhz (0 = uncapped).
+inline uint32_t gpuCapOppForKhz(const uint32_t *oppMhz, uint32_t maxOpp, uint32_t capKhz) {
+    if (capKhz == 0u || maxOpp < 1u || !oppMhz) return 0u;
+    uint32_t pcap = 1u;
+    for (uint32_t k = 1u; k <= maxOpp; ++k) {
+        if (static_cast<uint64_t>(oppMhz[k]) * 1000ULL <= static_cast<uint64_t>(capKhz)) pcap = k;
+    }
+    return pcap;
+}
+
 struct GpuDcvsState {
     uint32_t curOpp;          // 1..maxOpp
-    uint32_t maxOpp;          // 17 on Adreno 829
-    uint32_t idleOpp;         // 1 (195 MHz)
-    uint32_t uiFloorOpp;      // 5 (589 MHz)
+    uint32_t maxOpp;          // 16..19 on Adreno 840v2
+    uint32_t idleOpp;         // 1 (160 MHz)
+    uint32_t uiFloorOpp;      // 6 (382 MHz)
     uint32_t thermalCapOpp;   // 1..maxOpp
+    uint32_t externalCapOpp;  // 0 = uncapped, 1..maxOpp = external ceiling (thermal/LPM)
     uint8_t  downStreak;
     uint8_t  holdTicks;
     uint8_t  lastBusyPct;
@@ -801,12 +834,13 @@ struct GpuDcvsState {
     uint64_t fullRunMs;
     uint64_t lastThermRiseMs;
 
-    void init(uint32_t startOpp, uint32_t maxO = 17u, uint32_t uiFloor = 5u) {
+    void init(uint32_t startOpp, uint32_t maxO = 17u, uint32_t uiFloor = 6u) {
         curOpp          = (startOpp >= 1u && startOpp <= maxO) ? startOpp : 1u;
         maxOpp          = maxO;
         idleOpp         = 1u;
         uiFloorOpp      = (uiFloor <= maxO) ? uiFloor : maxO;
         thermalCapOpp   = maxO;
+        externalCapOpp  = 0u;
         downStreak      = 0u;
         holdTicks       = 0u;
         lastBusyPct     = 0u;
@@ -900,6 +934,7 @@ inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
         }
     }
     if (want > st.thermalCapOpp) want = st.thermalCapOpp;
+    if (st.externalCapOpp >= 1u && st.externalCapOpp < want) want = st.externalCapOpp;
     if (externalCapOpp >= 1u && externalCapOpp < want) want = externalCapOpp;
 
     // Chassis / profile pressure cap (legacy default: p1<=795, p2<=646, p3<=403 MHz)

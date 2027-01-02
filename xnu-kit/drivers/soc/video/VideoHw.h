@@ -356,7 +356,8 @@ constexpr uint32_t kCcSpare9f24 = 0x9f24;
 // Iris VPU 4.0 core register additions (offsets from sm8850::kIris).
 constexpr uint32_t kAonNocResetSync = 0x1f008;       // AON_WRAPPER_MVP_NOC_RESET_SYNCRST
 // qualcomm-linux/video-driver 1875fc1, driver/variant/iris4/src/msm_vidc_iris4.c, __power_off_iris4_controller: the four
-// resets of the power-off are held together for 400 to 500 us.
+// resets of the power-off are asserted in order (AXI1->AXI0->MVS0C->MVS0), held together for 400 to 500 us, and
+// deasserted in reverse order. Holding each for 1 us in sequence could leave the memory bridges half reset on a quiet chip.
 constexpr uint32_t kResetHoldUs = 400;
 constexpr uint32_t kApvBridgeSyncReset = 0xa0174;    // CPU_CS_APV_BRIDGE_SYNC_RESET
 constexpr uint32_t kWrapperEfuseMonitor = 0xb0008;   // WRAPPER_EFUSE_MONITOR

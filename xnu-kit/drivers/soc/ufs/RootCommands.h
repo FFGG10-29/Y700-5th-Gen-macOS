@@ -14,6 +14,13 @@ struct UfsSlot {
 // cleaned and invalidated by its own line) or on its own write-combined page (no cache maintenance).
 static UfsSlot gSlotGeom[kSlots];
 static bool gListUncached = false;
+// Proven by hostProbeSnoop: true only when all 6 two-way coherency probe reads pass without fault.
+static bool gUfsCoherent = false;
+// Set while hostProbeSnoop runs: UTRD/UCD keep software cache maintenance so probe commands still work on an
+// incoherent controller, while the data buffer skips software cache maintenance to test write snooping.
+static bool gUfsProbing = false;
+// Set during rounds 3..5 of hostProbeSnoop: DRAM holds READ(10) LBA 0 while CPU cache only holds LBA 1.
+static bool gUfsProbeCommand = false;
 static int8_t gEntrySlot[32] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
                                  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
 // Doorbell bits of polled commands rung and not yet seen complete (bring-up and the error handler's own commands).
@@ -48,10 +55,10 @@ struct HardwareTransferPort {
   uint32_t doorbell () { return (read32 (gHost.hc, 0x58) & slot.bit) ? 1U : 0U; }
   uint32_t interrupt () { return read32 (gHost.hc, 0x20); }
   uint32_t completedOcs () {
-    if (!gListUncached) cacheInvalidate (reinterpret_cast<const uint8_t *> (reinterpret_cast<uintptr_t> (slot.utrd) & ~uintptr_t (63)), 64);
-#if defined(__aarch64__)
-    else __asm__ volatile ("dmb oshld" ::: "memory");
-#endif
+    if (!gListUncached && !gUfsCoherent)
+      cacheInvalidate (reinterpret_cast<const uint8_t *> (reinterpret_cast<uintptr_t> (slot.utrd) & ~uintptr_t (63)), 64);
+    else
+      ufsCoherentAcquire ();
     return *reinterpret_cast<volatile uint32_t *> (slot.utrd + 8) & 0xff;
   }
   bool expired () { return mach_absolute_time () >= deadline; }
@@ -216,11 +223,21 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
     }
     if (sum != dataBytes) return kIOReturnBadArgument;
   }
-  if (!gListUncached) cacheCivac (slot.utrd, 32);
-  cacheCivac (slot.ucd, kPrdtOffset + 16 * (entries ? entries : 1U));
-  if (dataBytes && !dataSynced) {
-    if (direction == 1) cacheClean (prds ? buffer : slot.data, dataBytes);
-    else cacheCivac (prds ? buffer : slot.data, dataBytes);
+  if (gUfsCoherent) {
+    ufsCoherentRelease ();
+  } else {
+    if (!gListUncached) cacheCivac (slot.utrd, 32);
+    cacheCivac (slot.ucd, kPrdtOffset + 16 * (entries ? entries : 1U));
+    if (gUfsProbing && gUfsProbeCommand) {
+      // Two-way runtime coherency probe (read direction): DRAM has LBA=0; CPU cache only gets LBA=1.
+      *const_cast<volatile uint8_t *> (slot.ucd + 16 + 5) = 1;
+    }
+    if (gUfsProbing) {
+      ufsCoherentRelease ();
+    } else if (dataBytes && !dataSynced) {
+      if (direction == 1) cacheClean (prds ? buffer : slot.data, dataBytes);
+      else cacheCivac (prds ? buffer : slot.data, dataBytes);
+    }
   }
   clock_interval_to_deadline (timeoutUs, kMicrosecondScale, deadline);
   return kIOReturnSuccess;
@@ -273,9 +290,15 @@ static IOReturn hostCompleteTransfer (const UfsSlot &slot, uint32_t direction, u
     const IOReturn err = asyncStatus == kUfsAsyncTimeout ? kIOReturnTimeout : kIOReturnIOError;
     return recordTransport (err, *ocs);
   }
-  cacheInvalidate (slot.ucd, kPrdtOffset);
-  if (direction == 2 && dataBytes && !dataSynced) {
-    cacheInvalidate (buffer ? buffer : slot.data, dataBytes);
+  if (gUfsCoherent) {
+    ufsCoherentAcquire ();
+  } else {
+    cacheInvalidate (slot.ucd, kPrdtOffset);
+    if (gUfsProbing) {
+      ufsCoherentAcquire ();
+    } else if (direction == 2 && dataBytes && !dataSynced) {
+      cacheInvalidate (buffer ? buffer : slot.data, dataBytes);
+    }
   }
   gRootDiagnostic.response = loadBe32 (slot.ucd + kRspOffset);
   return recordTransport ((asyncStatus == kUfsAsyncOk && *ocs == 0) ? kIOReturnSuccess : kIOReturnIOError, *ocs);
@@ -564,8 +587,12 @@ static void hostPrepareRequeue (unsigned index)
   const UfsSlot &slot = gSlotGeom[index];
   reinterpret_cast<volatile uint32_t *> (slot.utrd)[2] = 0x0fU;
   memset (slot.ucd + kRspOffset, 0, kPrdtOffset - kRspOffset);
-  if (!gListUncached) cacheCivac (slot.utrd, 32);
-  cacheCivac (slot.ucd + kRspOffset, kPrdtOffset - kRspOffset);
+  if (gUfsCoherent) {
+    ufsCoherentRelease ();
+  } else {
+    if (!gListUncached) cacheCivac (slot.utrd, 32);
+    cacheCivac (slot.ucd + kRspOffset, kPrdtOffset - kRspOffset);
+  }
 }
 
 // Atomic non-blocking batch take of `wanted` normal slots; returns false if held, waiters exist, or < wanted free.
@@ -1187,3 +1214,56 @@ static IOReturn hostScsiReadShort (uint8_t lun, const uint8_t *cdb, unsigned cdb
   return status;
 }
 #endif
+
+// Two-way runtime coherency proof (6 reads, zero writes to flash):
+//   Rounds 0..2 (write direction): dirty every 64-byte cache line of `probe` in CPU cache without cleaning to DRAM,
+//     then READ(10) LUN 0 LBA 1 without data-buffer cache maintenance. Match with `ref` proves UFS writes hit CPU caches.
+//   Rounds 3..5 (read direction): build READ(10) LUN 0 LBA 0 and clean UCD to DRAM, then patch CDB LBA byte to 1 in
+//     CPU cache only (`gUfsProbeCommand`). Match with `ref` (with `ref != ref0`) proves UFS reads hit CPU caches.
+// If ANY of the 6 reads fails (transport/SCSI/SMMU fault/data mismatch) or `ref == ref0`, leaves `gUfsCoherent = false`,
+// cleans `probe`, and reports a negative diagnostic code in `*outcomeOut` (-1..-6 for failing round 1..6, -10 bad args,
+// -11 ref==ref0 indistinguishable, -12 transport down).
+template <class Faulted>
+static bool hostProbeSnoop (uint8_t *probe, uint64_t phys, const uint8_t *ref, const uint8_t *ref0,
+                            Faulted faulted, int *outcomeOut = nullptr)
+{
+  if (outcomeOut) *outcomeOut = 0;
+  if (!probe || !phys || (phys & 4095U) || !ref) {
+    if (outcomeOut) *outcomeOut = -10;
+    return false;
+  }
+  if (ref0 && memcmp (ref, ref0, 4096) == 0) {
+    if (outcomeOut) *outcomeOut = -11;
+    return false;
+  }
+  static constexpr uint8_t kFills[3] = { 0xa5, 0x5a, 0xc3 };
+  bool ok = true;
+  int outcome = 1;
+  gUfsCoherent = false;
+  gUfsProbing = true;
+  for (unsigned r = 0; ok && r < 6; ++r) {
+    gUfsProbeCommand = r >= 3;
+    // Dirty every 64-byte cache line in CPU L1/L2 without cleaning to DRAM.
+    memset (probe, kFills[r % 3], 4096);
+    ufsCoherentRelease ();
+    const UfsPrd prd = { phys, 4096U };
+    bool pooled = false;
+    const UfsSlot slot = hostSlotTake (&pooled);
+    const uint8_t cdb[10] = { 0x28, 0, 0, 0, 0, static_cast<uint8_t> (gUfsProbeCommand ? 0 : 1), 0, 0, 1, 0 };
+    uint32_t scsi = 0;
+    bool live = false;
+    const IOReturn st = hostScsiDir (slot, 0, cdb, 10, 2U, 4096U, 1000000U, &scsi, &prd, 1U, probe, false, &live);
+    hostSlotGive (slot, pooled);
+    if (st != kIOReturnSuccess || scsi != 0 || live || faulted () || memcmp (probe, ref, 4096) != 0) {
+      ok = false;
+      outcome = -static_cast<int> (r + 1);
+    }
+  }
+  gUfsProbing = false;
+  gUfsProbeCommand = false;
+  if (!ok) cacheCivac (probe, 4096);
+  gUfsCoherent = ok && !gHost.down;
+  if (!gUfsCoherent && outcome > 0) outcome = -12;
+  if (outcomeOut) *outcomeOut = outcome;
+  return gUfsCoherent;
+}

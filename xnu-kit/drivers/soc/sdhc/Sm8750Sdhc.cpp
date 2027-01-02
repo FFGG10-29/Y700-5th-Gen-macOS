@@ -385,21 +385,26 @@ void Sm8750Sdhc::follow()
   }
   bool removed = false;
   if (fResume) {
-    CardInfo again;
-    const Result e = fIo.gone() ? Result::gone : bringUp(again);
-    const bool same = !memcmp(again.cid, fCard.cid, sizeof again.cid);
-    if (e == Result::ok && !same) {
-      note("another card after the sleep");
-      takeDown();
-      removed = true;
-    } else if (e != Result::ok) {
-      note("the card did not come back after the sleep: %s", resultName(e));
-      removed = true;
+    if (!fOnline) {
+      fResume = false;
+      IOLockWakeup(fLock, &fResume, false);
+    } else {
+      CardInfo again;
+      const Result e = fIo.gone() ? Result::gone : bringUp(again);
+      const bool same = !memcmp(again.cid, fCard.cid, sizeof again.cid);
+      if (e == Result::ok && !same) {
+        note("another card after the sleep");
+        takeDown();
+        removed = true;
+      } else if (e != Result::ok) {
+        note("the card did not come back after the sleep: %s", resultName(e));
+        removed = true;
+      }
+      if (removed) fOnline = false;
+      else fCard = again;   // it chose a new address
+      fResume = false;
+      IOLockWakeup(fLock, &fResume, false);
     }
-    if (removed) fOnline = false;
-    else fCard = again;   // it chose a new address
-    fResume = false;
-    IOLockWakeup(fLock, &fResume, false);
   } else if (fIo.gone()) {
     if (fOnline) {
       takeDown();
@@ -510,6 +515,7 @@ IOReturn Sm8750Sdhc::setPowerState(unsigned long state, IOService *)
   if (fAsleep) {
     fAsleep = false;
     fResume = fOnline;
+    if (!fResume) IOLockWakeup(fLock, &fResume, false);
     sm8750irq::kick(fWake);
   }
   IOLockUnlock(fLock);
@@ -521,6 +527,7 @@ IOReturn Sm8750Sdhc::doEjectMedia()
 {
   const bool ordered = fQueue.beginOrdered();
   IOLockLock(fLock);
+  const bool wasResume = fResume;
   if (fOnline) {
     if (!fAsleep && !fResume) {
       fHost->flush(fCard);
@@ -529,6 +536,10 @@ IOReturn Sm8750Sdhc::doEjectMedia()
     fOnline = false;
     fRefused = true;   // powered again once it has been pulled and put back
     note("card ejected");
+  }
+  if (wasResume) {
+    fResume = false;
+    IOLockWakeup(fLock, &fResume, false);
   }
   IOLockUnlock(fLock);
   if (ordered) fQueue.endOrdered();

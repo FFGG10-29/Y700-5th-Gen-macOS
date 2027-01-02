@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 set -euo pipefail
 
 # 在 Y700 五代（baldur / macOS）上编译并安装 clip_bridge 服务端（零第三方依赖）

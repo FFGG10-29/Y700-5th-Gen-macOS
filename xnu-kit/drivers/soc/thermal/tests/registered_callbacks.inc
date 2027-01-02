@@ -260,34 +260,33 @@ void testInputBoost()
     const auto &perf = schedState.domains[0];
     const auto &prime = schedState.domains[1];
     const unsigned wantPerf = scmi::slowestAtLeast(perf, governor::kInputBoostFloorPerfKhz);
-    const unsigned wantPrime = scmi::slowestAtLeast(prime, governor::kInputBoostFloorPrimeKhz);
     CHECK(wantPerf > 0 && perf.levels[wantPerf].khz == governor::kInputBoostFloorPerfKhz);
-    CHECK(wantPrime > 0 && prime.levels[wantPrime].khz == governor::kInputBoostFloorPrimeKhz);
+    CHECK(governor::kInputBoostFloorPrimeKhz == 0u && governor::kInputBoostDurationMs == 80u);
+    (void)prime;
 
-    // Idle domains immediately jump to per-domain input boost floors on touch/keyboard event.
+    // Idle Perf domain jumps to ~2.00 GHz on touch/keyboard event; Prime stays unboosted on routine HID.
     clockNow = 500000;
     boostInputNow();
-    CHECK(hw.mmio == perf.levels[wantPerf].key && hw.mmio1 == prime.levels[wantPrime].key);
-    CHECK(schedState.levelChanges[0] == 1 && schedState.levelChanges[1] == 1 && schedState.inputBoosts == 1);
+    CHECK(hw.mmio == perf.levels[wantPerf].key && hw.mmio1 == 0u);
+    CHECK(schedState.levelChanges[0] == 1 && schedState.levelChanges[1] == 0 && schedState.inputBoosts == 1);
     CHECK(tracker.inputBoostFloorKhz(0, clockNow) == governor::kInputBoostFloorPerfKhz);
-    CHECK(tracker.inputBoostFloorKhz(1, clockNow) == governor::kInputBoostFloorPrimeKhz);
+    CHECK(tracker.inputBoostFloorKhz(1, clockNow) == 0u);
     CHECK(tracker.domainDemandKhz(1, clockNow, kPerfOpps[0], kPerfOpps[15], 0, 0) == governor::kInputBoostFloorPerfKhz);
-    CHECK(tracker.domainDemandKhz(1ULL << 6, clockNow, kPrimeOpps[0], kPrimeOpps[15], 0, 1) ==
-          governor::kInputBoostFloorPrimeKhz);
+    CHECK(tracker.domainDemandKhz(1ULL << 6, clockNow, kPrimeOpps[0], kPrimeOpps[15], 0, 1) == 0u);
 
-    // Continuous drag extends the 200 ms deadline without issuing redundant MMIO writes.
-    clockNow += 50000;
+    // Continuous drag extends the 80 ms deadline without issuing redundant MMIO writes.
+    clockNow += 30000;
     boostInputNow();
-    CHECK(schedState.levelChanges[0] == 1 && schedState.levelChanges[1] == 1 && schedState.inputBoosts == 2);
-    CHECK(tracker.inputBoostFloorKhz(0, clockNow + 199999) == governor::kInputBoostFloorPerfKhz);
-    CHECK(tracker.inputBoostFloorKhz(0, clockNow + 200000) == 0u);
-    CHECK(tracker.inputBoostFloorKhz(1, clockNow + 200000) == 0u);
+    CHECK(schedState.levelChanges[0] == 1 && schedState.levelChanges[1] == 0 && schedState.inputBoosts == 2);
+    CHECK(tracker.inputBoostFloorKhz(0, clockNow + 79999) == governor::kInputBoostFloorPerfKhz);
+    CHECK(tracker.inputBoostFloorKhz(0, clockNow + 80000) == 0u);
+    CHECK(tracker.inputBoostFloorKhz(1, clockNow + 80000) == 0u);
 
     // Thermal ceiling strictly caps input boost.
     schedState.sched[0].maxLevel = 3;
     schedState.sched[0].nextLevel = 0;
     hw.mmio = 0;
-    clockNow += 250000;
+    clockNow += 100000;
     boostInputNow();
     CHECK(hw.mmio == perf.levels[3].key);
     CHECK(tracker.domainDemandKhz(1, clockNow, kPerfOpps[0], kPerfOpps[15], perf.levels[3].khz, 0) ==

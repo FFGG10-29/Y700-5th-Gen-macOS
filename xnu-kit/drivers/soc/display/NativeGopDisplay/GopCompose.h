@@ -141,24 +141,61 @@ inline uint32_t mul255(uint32_t a, uint32_t b)
 }
 // Straight-alpha 'BGRA' pixel (0xAARRGGBB, what WindowServer Layer 1 cursor surfaces hold) over an opaque panel pixel:
 // each channel (src * alpha + dst * (255 - alpha)) / 255, matching DpuCursor DRM_MODE_BLEND_COVERAGE.
+// Branchless SWAR: R and B lanes stay strictly below 0x10000 (max 255 * 255 + 128 + 254 = 0xff7f), never carrying across lanes,
+// and exact at alpha == 0 (preserves dst verbatim) and alpha == 255 (returns src). Auto-vectorizes cleanly on ARM64.
 inline uint32_t blendOver(uint32_t dst, uint32_t src)
 {
   const uint32_t alpha = src >> 24;
-  if (alpha == 255) return src;
-  if (!alpha) return dst;
-  const uint32_t inverse = 255 - alpha;
-  uint32_t out = kBlack;
-  for (unsigned shift = 0; shift < 24; shift += 8) {
-    const uint32_t t = (src >> shift & 255) * alpha + (dst >> shift & 255) * inverse + 128;
-    out |= ((t + (t >> 8)) >> 8) << shift;
-  }
-  return out;
+  const uint32_t inverse = 255u - alpha;
+  const uint32_t rb = (src & 0x00ff00ffu) * alpha + (dst & 0x00ff00ffu) * inverse + 0x00800080u;
+  const uint32_t rbOut = ((rb + ((rb >> 8) & 0x00ff00ffu)) >> 8) & 0x00ff00ffu;
+  const uint32_t g = ((src >> 8) & 255u) * alpha + ((dst >> 8) & 255u) * inverse + 128u;
+  const uint32_t gOut = (g + (g >> 8)) & 0x0000ff00u;
+  return (alpha ? kBlack : (dst & 0xff000000u)) | rbOut | gOut;
 }
-constexpr uint32_t toRgb10(uint32_t c) {return (c * 1023u + 127u) / 255u;}
-constexpr uint32_t toRgb8(uint32_t c) {return (c * 255u + 511u) / 1023u;}
+// Exact for all c in [0, 255]: matches (c * 1023u + 127u) / 255u with zero division (auto-vectorizes to NEON).
+constexpr uint32_t toRgb10(uint32_t c) {return (c << 2) + ((c * 3u + 129u) >> 8);}
+// Exact for all c in [0, 1023]: matches (c * 255u + 511u) / 1023u with zero division (auto-vectorizes to NEON).
+constexpr uint32_t toRgb8(uint32_t c)
+{
+  const uint32_t n = c * 255u + 511u;
+  return (n + 1u + ((n + 1u) >> 10)) >> 10;
+}
 constexpr uint32_t packRgb10(uint32_t r, uint32_t g, uint32_t b)
 {
   return kBlackRgb10 | (r << 20) | (g << 10) | b;
+}
+// Round a half float's value in [0, 1] directly at the destination precision.
+constexpr uint32_t halfToChannel(uint16_t half, uint32_t max)
+{
+  const unsigned exponent = (half >> 10) & 31, mantissa = half & 1023;
+  if (half & 0x8000 || (exponent == 31 && mantissa)) return 0;
+  if (exponent >= 15) return max;
+  const uint32_t scaled = (exponent ? 1024 + mantissa : mantissa) * max;
+  const unsigned shift = exponent ? 25 - exponent : 24;
+  return (scaled + (1u << (shift - 1))) >> shift;
+}
+inline uint8_t halfToByte(uint16_t half) {return static_cast<uint8_t>(halfToChannel(half, 255));}
+constexpr uint32_t xrToRgb10(uint32_t c)
+{
+  return c <= 384 ? 0 : c >= 894 ? 1023 : ((c - 384) * 1023u + 255u) / 510u;
+}
+
+// Compile-time exact lookup tables (.rodata) for branch-heavy HDR/WCG -> RGB10 conversions (zero Tables struct overhead).
+struct StaticLuts {
+  uint16_t xrToRgb10Lut[1024] = {};
+  uint16_t halfToRgb10[15360] = {};   // binary16 in [0x0000, 0x3bff] => exact [0.0, 1.0)
+  constexpr StaticLuts()
+  {
+    for (uint32_t i = 0; i < 1024; ++i) xrToRgb10Lut[i] = static_cast<uint16_t>(xrToRgb10(i));
+    for (uint32_t h = 0; h < 15360; ++h) halfToRgb10[h] = static_cast<uint16_t>(halfToChannel(static_cast<uint16_t>(h), 1023u));
+  }
+};
+inline constexpr StaticLuts kLuts{};
+
+inline uint32_t halfToRgb10Fast(uint16_t half)
+{
+  return half < 0x3c00u ? uint32_t(kLuts.halfToRgb10[half]) : (half <= 0x7c00u ? 1023u : 0u);
 }
 constexpr uint32_t expandRgb8(uint32_t pixel)
 {
@@ -176,34 +213,19 @@ constexpr uint32_t black(ScanoutFormat format)
 inline uint32_t blendOverRgb10(uint32_t dst, uint32_t src)
 {
   const uint32_t alpha = src >> 24;
-  if (alpha == 255) return expandRgb8(src);
-  if (!alpha) return dst;
-  const uint32_t inverse = 255 - alpha;
-  const auto channel = [&](unsigned shift10, unsigned shift8) {
-    return ((dst >> shift10 & 1023) * inverse + toRgb10(src >> shift8 & 255) * alpha + 127u) / 255u;
-  };
-  return packRgb10(channel(20, 16), channel(10, 8), channel(0, 0));
+  const uint32_t inverse = 255u - alpha;
+  const uint32_t r = (((dst >> 20) & 1023u) * inverse + toRgb10((src >> 16) & 255u) * alpha + 127u) / 255u;
+  const uint32_t g = (((dst >> 10) & 1023u) * inverse + toRgb10((src >> 8) & 255u) * alpha + 127u) / 255u;
+  const uint32_t b = ((dst & 1023u) * inverse + toRgb10(src & 255u) * alpha + 127u) / 255u;
+  return (alpha ? kBlackRgb10 : (dst & 0xc0000000u)) | (r << 20) | (g << 10) | b;
 }
 inline void blendSpan(uint32_t *dst, const uint32_t *src, uint32_t count, ScanoutFormat target = ScanoutFormat::Rgb8)
 {
-  for (uint32_t i = 0; i < count; i++)
-    dst[i] = target == ScanoutFormat::Rgb10 ? blendOverRgb10(dst[i], src[i]) : blendOver(dst[i], src[i]);
-}
-
-// Round a half float's value in [0, 1] directly at the destination precision.
-constexpr uint32_t halfToChannel(uint16_t half, uint32_t max)
-{
-  const unsigned exponent = (half >> 10) & 31, mantissa = half & 1023;
-  if (half & 0x8000 || (exponent == 31 && mantissa)) return 0;
-  if (exponent >= 15) return max;
-  const uint32_t scaled = (exponent ? 1024 + mantissa : mantissa) * max;
-  const unsigned shift = exponent ? 25 - exponent : 24;
-  return (scaled + (1u << (shift - 1))) >> shift;
-}
-inline uint8_t halfToByte(uint16_t half) {return static_cast<uint8_t>(halfToChannel(half, 255));}
-constexpr uint32_t xrToRgb10(uint32_t c)
-{
-  return c <= 384 ? 0 : c >= 894 ? 1023 : ((c - 384) * 1023u + 255u) / 510u;
+  if (target == ScanoutFormat::Rgb10) {
+    for (uint32_t i = 0; i < count; i++) dst[i] = blendOverRgb10(dst[i], src[i]);
+  } else {
+    for (uint32_t i = 0; i < count; i++) dst[i] = blendOver(dst[i], src[i]);
+  }
 }
 // The conversion tables, made once.
 struct Tables {
@@ -234,36 +256,69 @@ inline bool surfaceRowsFit(uint64_t length, uint64_t offset, uint64_t stride, ui
 inline void convertSpan(uint32_t format, const void *src, uint32_t *out, uint32_t count, const Tables &t,
                         ScanoutFormat target = ScanoutFormat::Rgb8)
 {
-  if (format == kFormatBGRA && target == ScanoutFormat::Rgb8) {
-    if (src != out) memmove(out, src, size_t(count) * 4);
+  if (format == kFormatBGRA) {
+    if (target == ScanoutFormat::Rgb8) {
+      if (src != out) memmove(out, src, size_t(count) * 4);
+      return;
+    }
+    const auto *p = static_cast<const uint8_t *>(src);
+    for (uint32_t x = 0; x < count; ++x) {
+      uint32_t pixel;
+      memcpy(&pixel, p + size_t(x) * sizeof(pixel), sizeof(pixel));
+      out[x] = expandRgb8(pixel);
+    }
     return;
   }
   const auto *p = static_cast<const uint8_t *>(src);
   if (format == kFormatRGhA) {   // red in the low half
-    for (uint32_t x = 0; x < count; ++x) {
-      uint64_t rgba;
-      memcpy(&rgba, p + size_t(x) * sizeof(rgba), sizeof(rgba));
-      if (target == ScanoutFormat::Rgb10)
-        out[x] = packRgb10(halfToChannel(uint16_t(rgba), 1023), halfToChannel(uint16_t(rgba >> 16), 1023),
-                           halfToChannel(uint16_t(rgba >> 32), 1023));
-      else
+    if (target == ScanoutFormat::Rgb10) {
+      for (uint32_t x = 0; x < count; ++x) {
+        uint64_t rgba;
+        memcpy(&rgba, p + size_t(x) * sizeof(rgba), sizeof(rgba));
+        out[x] = packRgb10(halfToRgb10Fast(uint16_t(rgba)), halfToRgb10Fast(uint16_t(rgba >> 16)),
+                           halfToRgb10Fast(uint16_t(rgba >> 32)));
+      }
+    } else {
+      for (uint32_t x = 0; x < count; ++x) {
+        uint64_t rgba;
+        memcpy(&rgba, p + size_t(x) * sizeof(rgba), sizeof(rgba));
         out[x] = kBlack | uint32_t(t.half[rgba >> 2 & 0x3fff]) << 16 | uint32_t(t.half[rgba >> 18 & 0x3fff]) << 8 |
                  t.half[rgba >> 34 & 0x3fff];
+      }
     }
     return;
   }
-  if (!baseFormat(format)) return;
-  for (uint32_t x = 0; x < count; ++x) {
-    uint32_t pixel;
-    memcpy(&pixel, p + size_t(x) * sizeof(pixel), sizeof(pixel));
-    if (format == kFormatL10R) {
-      out[x] = target == ScanoutFormat::Rgb10 ? kBlackRgb10 | pixel : reduceRgb10(pixel);
-    } else if (format == kFormatBGRA) {
-      out[x] = expandRgb8(pixel);
-    } else {   // 'b3a8': blue in the low bits, with a separate alpha plane.
-      const uint32_t r = pixel >> 20 & 1023, g = pixel >> 10 & 1023, b = pixel & 1023;
-      out[x] = target == ScanoutFormat::Rgb10 ? packRgb10(xrToRgb10(r), xrToRgb10(g), xrToRgb10(b))
-                                             : kBlack | uint32_t(t.xr10[r]) << 16 | uint32_t(t.xr10[g]) << 8 | t.xr10[b];
+  if (format == kFormatL10R) {
+    if (target == ScanoutFormat::Rgb10) {
+      for (uint32_t x = 0; x < count; ++x) {
+        uint32_t pixel;
+        memcpy(&pixel, p + size_t(x) * sizeof(pixel), sizeof(pixel));
+        out[x] = kBlackRgb10 | pixel;
+      }
+    } else {
+      for (uint32_t x = 0; x < count; ++x) {
+        uint32_t pixel;
+        memcpy(&pixel, p + size_t(x) * sizeof(pixel), sizeof(pixel));
+        out[x] = reduceRgb10(pixel);
+      }
+    }
+    return;
+  }
+  if (format == kFormatB3A8) {   // 'b3a8': blue in the low bits, with a separate alpha plane.
+    if (target == ScanoutFormat::Rgb10) {
+      for (uint32_t x = 0; x < count; ++x) {
+        uint32_t pixel;
+        memcpy(&pixel, p + size_t(x) * sizeof(pixel), sizeof(pixel));
+        out[x] = packRgb10(kLuts.xrToRgb10Lut[pixel >> 20 & 1023u], kLuts.xrToRgb10Lut[pixel >> 10 & 1023u],
+                           kLuts.xrToRgb10Lut[pixel & 1023u]);
+      }
+    } else {
+      for (uint32_t x = 0; x < count; ++x) {
+        uint32_t pixel;
+        memcpy(&pixel, p + size_t(x) * sizeof(pixel), sizeof(pixel));
+        out[x] = kBlack | uint32_t(t.xr10[pixel >> 20 & 1023u]) << 16 |
+                 uint32_t(t.xr10[pixel >> 10 & 1023u]) << 8 | t.xr10[pixel & 1023u];
+      }
     }
   }
 }

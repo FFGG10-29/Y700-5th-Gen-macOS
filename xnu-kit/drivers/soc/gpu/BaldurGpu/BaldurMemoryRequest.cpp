@@ -14,6 +14,7 @@ extern "C" {
 struct sm8750_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
 int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
 void baldur_memory_follow_displays(uint32_t memoryBus, uint32_t cacheBus);
+int baldur_displays_all_off(void);
 }
 
 namespace {
@@ -24,6 +25,7 @@ IOLock *gLock;                                                                  
 IOService *gDisplays[kDisplays];
 bool gNews;
 uint32_t gBus[2];                                                               // cmd-db addresses of MC0 and SH0
+volatile uint32_t gDisplaysAllOff = 0u;
 
 void news()
 {
@@ -81,6 +83,7 @@ void work(void *, wait_result_t)
         while (!gNews) IOLockSleep(gLock, &gNews, THREAD_UNINT);
         gNews = false;
         const bool wanted = allOff();
+        __atomic_store_n(&gDisplaysAllOff, wanted ? 1u : 0u, __ATOMIC_RELEASE);
         IOLockUnlock(gLock);
         if (wanted == dark) continue;
         const baldur_memory::Request &request = wanted ? baldur_memory::kDark : baldur_memory::kBoot;
@@ -92,6 +95,11 @@ void work(void *, wait_result_t)
 }
 
 }  // namespace
+
+int baldur_displays_all_off(void)
+{
+    return static_cast<int>(__atomic_load_n(&gDisplaysAllOff, __ATOMIC_ACQUIRE));
+}
 
 void baldur_memory_follow_displays(uint32_t memoryBus, uint32_t cacheBus)
 {

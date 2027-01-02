@@ -269,6 +269,8 @@ constexpr uint32_t cpuSpeedLimitPercent(uint32_t ceilingKhz, uint32_t maxKhz)
 constexpr int32_t kTsensInvalidDeciC = -2049;
 constexpr uint32_t kTsensTrdyBit = 1u << 21;
 
+inline bool validTsensDeciC(int32_t deci) { return deci >= -400 && deci <= 1500; }
+
 inline int32_t decodeTsensDeciC(uint32_t raw)
 {
     int32_t t = int32_t(raw & 0xfffu);
@@ -303,7 +305,7 @@ inline bool resolveTsensReads(uint32_t r0, uint32_t r1, uint32_t r2, int32_t &ou
         return false;
     }
     const int32_t deci = decodeTsensDeciC(raw);
-    if (deci < -400 || deci > 1500) {
+    if (!validTsensDeciC(deci)) {
         outDeciC = kTsensInvalidDeciC;
         return false;
     }

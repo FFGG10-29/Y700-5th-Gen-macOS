@@ -12,5 +12,5 @@ work = Path('/build/keyboard')
 work.mkdir(exist_ok=True)
 subprocess.run([sys.executable, local/'board-header.py', repo/'boards/baldur/board.toml', work/'KeyboardBoard.h'], check=True)
 drivers = runpy.run_path(str(repo/'tools/build-support/drivers.py'))
-drivers['compile_driver']('BaldurKeyboard', [local/'BaldurKeyboard.cpp', local/'BaldurKeyboardHid.cpp', local/'KeyboardUart.cpp', local/'QupDma.cpp', local/'ChargerService.cpp'],
+drivers['compile_driver']('BaldurKeyboard', [local/'BaldurKeyboard.cpp', local/'KeyboardUart.cpp', local/'QupDma.cpp', local/'ChargerService.cpp'],
                           [local, work, drivers['INCLUDE']], descriptor=local/'BaldurKeyboard.json')

@@ -3,6 +3,8 @@
 // 9-dot pattern midpoint auto-insertion, PBKDF2-SHA256 verification, lockout tiers, and
 // refresh-rate-preserving HiDPI display mode selection).
 #include "../BaldurOskCore.h"
+#include "../touchkeys/BaldurKeyBoard.h"
+#include "../touchkeys/BaldurOskFocus.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -186,6 +188,29 @@ static void testDisplayModeSelectionPreservesRefreshRate(void) {
     assert(baldur_select_display_mode(modes, 6, true, 250, 165.0) == 5);
 }
 
+static void testControlCenterPanelFrame(void) {
+    const BaldurCCFrame portrait = { 0, 40, 952, 1450 };
+    BaldurCCFrame p = baldur_cc_panel_frame(portrait, 920, 344, 686);
+    assert(p.x == 600 && p.y == 798 && p.width == 344 && p.height == 686);
+
+    // A short landscape viewport, first with the old anchor, then after the menu bar moves.
+    const BaldurCCFrame landscape = { 0, 40, 1216, 660 };
+    BaldurCCFrame l = baldur_cc_panel_frame(landscape, 920, 344, 686);
+    assert(l.x == 748 && l.y == 46 && l.height == 648);
+    l = baldur_cc_panel_frame(landscape, 1190, 344, 686);
+    assert(l.x == 864 && l.y + l.height == 694);
+    double scroll = baldur_cc_clamp_scroll(100, 686, l.height);
+    assert(scroll == 38 && baldur_cc_clamp_scroll(scroll, 686, p.height) == 0);
+
+    // Scaling down can leave a stale button position outside the new screen.
+    BaldurCCFrame scaled = baldur_cc_panel_frame(portrait, 1190, 344, 686);
+    assert(scaled.x == p.x && scaled.y == p.y);
+    BaldurCCFrame left = baldur_cc_panel_frame((BaldurCCFrame){ -1280, -80, 1280, 800 }, -1270, 344, 686);
+    assert(left.x == -1272 && left.y == 28);
+    BaldurCCFrame small = baldur_cc_panel_frame((BaldurCCFrame){ 20, 30, 320, 220 }, 300, 344, 686);
+    assert(small.x == 20 && small.width == 320 && small.y == 36 && small.height == 208);
+}
+
 static void testControlCenterScrollAndPan(void) {
     // 1. Clamping when content fits viewport -> always 0
     assert(baldur_cc_clamp_scroll(50.0, 624.0, 700.0) == 0.0);
@@ -237,13 +262,186 @@ static void testControlCenterScrollAndPan(void) {
     assert(fabs((thumbBotY + thumbBotH) - 480.0) < 1e-6);
 }
 
+static void testScreenLockSyncAndArbitration(void) {
+    // 1. kcpassword decode round-trip against Apple's 11-byte XOR key (matching build-baldur-project.py)
+    const uint8_t key[11] = {
+        0x7du, 0x89u, 0x52u, 0x23u, 0xd2u, 0xbcu, 0xddu, 0xeau, 0xa3u, 0xb9u, 0x1fu
+    };
+    const char *plain = "baldur";
+    uint8_t enc[12];
+    for (size_t i = 0; i < sizeof(enc); ++i) {
+        uint8_t b = (i < strlen(plain)) ? (uint8_t)plain[i] : 0u;
+        enc[i] = (uint8_t)(b ^ key[i % 11]);
+    }
+    char decoded[64];
+    assert(baldur_kcpassword_decode(enc, sizeof(enc), decoded, sizeof(decoded)));
+    assert(strcmp(decoded, "baldur") == 0);
+    // Reject empty / truncated output buffer
+    assert(!baldur_kcpassword_decode(enc, sizeof(enc), decoded, 4));
+    uint8_t emptyEnc[12];
+    for (size_t i = 0; i < sizeof(emptyEnc); ++i) emptyEnc[i] = key[i % 11];
+    assert(!baldur_kcpassword_decode(emptyEnc, sizeof(emptyEnc), decoded, sizeof(decoded)));
+
+    // 2. sysadminctl -screenLock status parser
+    bool imm = false;
+    char tok[32];
+    assert(baldur_parse_screenlock_status(
+               "2026-12-31 12:00:00.123 sysadminctl[999:1234] screenLock is off\n",
+               &imm, tok, sizeof(tok)) == kBaldurNativeScreenLockOff);
+    assert(!imm && tok[0] == '\0');
+
+    assert(baldur_parse_screenlock_status(
+               "2026-12-31 12:00:00.123 sysadminctl[999:1234] screenLock delay is immediate\n",
+               &imm, tok, sizeof(tok)) == kBaldurNativeScreenLockOn);
+    assert(imm && strcmp(tok, "immediate") == 0);
+
+    assert(baldur_parse_screenlock_status(
+               "2026-12-31 12:00:00.123 sysadminctl[999:1234] screenLock delay is 5 seconds\n",
+               &imm, tok, sizeof(tok)) == kBaldurNativeScreenLockOn);
+    assert(!imm && strcmp(tok, "5") == 0);
+
+    assert(baldur_parse_screenlock_status(
+               "2026-12-31 12:00:00.123 sysadminctl[999:1234] screenLock delay is 0 seconds\n",
+               &imm, tok, sizeof(tok)) == kBaldurNativeScreenLockOn);
+    assert(imm && strcmp(tok, "immediate") == 0);
+
+    assert(baldur_parse_screenlock_status("error: unexpected", &imm, tok, sizeof(tok)) == kBaldurNativeScreenLockUnknown);
+
+    // 3. Mode argument validation for --root-screenlock
+    bool isSec = false;
+    assert(baldur_validate_screenlock_mode_arg("off", &isSec) && !isSec);
+    assert(baldur_validate_screenlock_mode_arg("immediate", &isSec) && !isSec);
+    assert(baldur_validate_screenlock_mode_arg("300", &isSec) && isSec);
+    assert(!baldur_validate_screenlock_mode_arg("0", &isSec));
+    assert(!baldur_validate_screenlock_mode_arg("999999", &isSec));
+    assert(!baldur_validate_screenlock_mode_arg("off;id", &isSec));
+    assert(!baldur_validate_screenlock_mode_arg("-5", &isSec));
+
+    // 4. Double-lock arbitration
+    assert(baldur_touch_unlock_wants_native_screenlock_off(true, true, true));
+    assert(!baldur_touch_unlock_wants_native_screenlock_off(false, true, true));
+    assert(!baldur_touch_unlock_wants_native_screenlock_off(true, false, true));
+    assert(!baldur_touch_unlock_wants_native_screenlock_off(true, true, false));
+
+    BaldurLockArbitrationInput in = {
+        .touchUnlockEnabled = true,
+        .touchUnlockConfigured = true,
+        .lockOnWake = true,
+    };
+    assert(baldur_touch_lock_action(&in, kBaldurDisplaySleep) == kBaldurTouchLockArm);
+    assert(baldur_touch_lock_action(&in, kBaldurDisplayWake) == kBaldurTouchLockArm);
+
+    // Native immediate password or a manual native lock owns the whole cycle.
+    in.nativeScreenLockImmediateOnSleep = true;
+    assert(baldur_touch_lock_action(&in, kBaldurDisplaySleep) == kBaldurTouchLockNone);
+    assert(baldur_touch_lock_action(&in, kBaldurDisplayWake) == kBaldurTouchLockNone);
+    in.nativeScreenLockImmediateOnSleep = false;
+    in.nativeSystemScreenLocked = true;
+    assert(baldur_touch_lock_action(&in, kBaldurDisplaySleep) == kBaldurTouchLockNone);
+    assert(baldur_touch_lock_action(&in, kBaldurDisplayWake) == kBaldurTouchLockNone);
+    in.nativeSystemScreenLocked = false;
+    assert(baldur_touch_lock_action(&in, kBaldurSessionUnlocked) == kBaldurTouchLockNone);
+    in.justUnlocked = true;
+    assert(baldur_touch_lock_action(&in, kBaldurDisplayWake) == kBaldurTouchLockNone);
+}
+
+static void testTouchLockSurvivesSessionNotifications(void) {
+    BaldurLockArbitrationInput in = {
+        .touchUnlockEnabled = true,
+        .touchUnlockConfigured = true,
+        .lockOnWake = true,
+    };
+    // Y700: power key -> display sleep -> screenIsLocked -> S2idle ->
+    // wake -> screenIsUnlocked. loginwindow never asked for a password.
+    assert(baldur_touch_lock_action(&in, kBaldurDisplaySleep) == kBaldurTouchLockArm);
+    in.touchLockPending = true;
+    assert(baldur_touch_lock_action(&in, kBaldurDisplaySleep) == kBaldurTouchLockNone);
+    in.nativeSystemScreenLocked = true;
+    assert(baldur_touch_lock_action(&in, kBaldurDisplaySleep) == kBaldurTouchLockNone);
+    assert(baldur_touch_lock_action(&in, kBaldurDisplayWake) == kBaldurTouchLockNone);
+    in.nativeSystemScreenLocked = false;
+    assert(baldur_touch_lock_action(&in, kBaldurSessionUnlocked) == kBaldurTouchLockRestore);
+
+    // A wake can arrive after screenIsUnlocked, or another lock/unlock pair can
+    // arrive from CGSession polling. Restore the same challenge every time.
+    assert(baldur_touch_lock_action(&in, kBaldurDisplayWake) == kBaldurTouchLockRestore);
+    in.nativeSystemScreenLocked = true;
+    assert(baldur_touch_lock_action(&in, kBaldurDisplayWake) == kBaldurTouchLockNone);
+    in.nativeSystemScreenLocked = false;
+    in.justUnlocked = true;
+    assert(baldur_touch_lock_action(&in, kBaldurSessionUnlocked) == kBaldurTouchLockRestore);
+    assert(baldur_touch_lock_action(&in, kBaldurDisplayWake) == kBaldurTouchLockRestore);
+
+    // Only successful verification ends the challenge. A trailing wake is
+    // harmless, but another power press during the unlock fade must re-arm.
+    in.touchLockPending = false;
+    assert(baldur_touch_lock_action(&in, kBaldurDisplayWake) == kBaldurTouchLockNone);
+    assert(baldur_touch_lock_action(&in, kBaldurDisplaySleep) == kBaldurTouchLockArm);
+    in.justUnlocked = false;
+    in.lockOnWake = false;
+    assert(baldur_touch_lock_action(&in, kBaldurDisplaySleep) == kBaldurTouchLockNone);
+    assert(baldur_touch_lock_action(&in, kBaldurDisplayWake) == kBaldurTouchLockNone);
+}
+
+static void testTouchKeysBoardLayouts(void) {
+    // 1. Nine-key Pinyin layout with voice hidden (no SenseVoice model) vs shown
+    OskBoard bHidden, bShown;
+    OskMode m = {.chinese = true, .nine = true, .hideVoice = true};
+    osk_layout(&bHidden, m, OskNineWidth);
+    assert(bHidden.block && bHidden.count > 10);
+    m.hideVoice = false;
+    osk_layout(&bShown, m, OskNineWidth);
+    assert(bShown.height == bHidden.height + OskVoiceHeight);
+
+    // 2. Floating and docked 26-key layouts
+    OskBoard bFloat, bDock;
+    OskMode mf = {.chinese = true, .nine = false, .floating = true, .hideVoice = true};
+    osk_layout(&bFloat, mf, 900.0);
+    assert(bFloat.block && bFloat.count > 30);
+    mf.floating = false;
+    osk_layout(&bDock, mf, 1100.0);
+    assert(!bDock.block && bDock.count > 30);
+
+    // 3. ASCII key mapping & display rotation coordinate transform
+    uint16_t code = 0;
+    bool shift = false;
+    assert(osk_ascii('a', &code, &shift) && code == 0x00 && !shift);
+    assert(osk_ascii('A', &code, &shift) && code == 0x00 && shift);
+    double x = 0, y = 0;
+    osk_to_desktop(90, 0.25, 0.75, &x, &y);
+    assert(fabs(x - 0.25) < 1e-9 && fabs(y - 0.25) < 1e-9);
+
+    // 4. Long-press 中/英 6-row menu (6 * 40pt = 240pt) fits above row 3 (OskGlobe y = OskBar + 3*OskLine = 254pt)
+    const double globeY = OskBar + 3.0 * OskLine;
+    const double menuH = 6.0 * 40.0;
+    assert(globeY - menuH - 8.0 >= 4.0);
+}
+
+static void testScreenOffSleepArbitration(void) {
+    // External power always prevents forced s2idle sleep while screen is off.
+    assert(baldur_screen_off_sleep_action(true, false, false) == kBaldurScreenOffDeferExternalPower);
+    assert(baldur_screen_off_sleep_action(true, true, true) == kBaldurScreenOffDeferExternalPower);
+    // Unplugging while screen is off resets the idle grace timer instead of sleeping immediately.
+    assert(baldur_screen_off_sleep_action(false, false, true) == kBaldurScreenOffResetIdleTimer);
+    // App assertion defers sleep on battery.
+    assert(baldur_screen_off_sleep_action(false, true, false) == kBaldurScreenOffDeferBlocker);
+    assert(baldur_screen_off_sleep_action(false, true, true) == kBaldurScreenOffDeferBlocker);
+    // Unplugged, idle, no blocker -> allowed to enter s2idle.
+    assert(baldur_screen_off_sleep_action(false, false, false) == kBaldurScreenOffSleepNow);
+}
+
 int main(void) {
     testPhysicalKeyboardClassifier();
     testDynamicVolumeKeys();
     testPatternMidpointsAndPin();
     testCryptoAndLockout();
     testDisplayModeSelectionPreservesRefreshRate();
+    testControlCenterPanelFrame();
     testControlCenterScrollAndPan();
+    testScreenLockSyncAndArbitration();
+    testTouchLockSurvivesSessionNotifications();
+    testTouchKeysBoardLayouts();
+    testScreenOffSleepArbitration();
     printf("baldur_osk_core_test: all checks passed\n");
     return 0;
 }

@@ -34,11 +34,11 @@ constexpr uint32_t kInteractiveThreshold = 512;
 constexpr uint32_t kInteractiveMax = 1024;
 constexpr uint32_t kHandoffBoost = 384;
 constexpr uint32_t kRapidWakeBoost = 256;
-// Per-domain touch/keyboard/trackpad input boost (SM8750 SCMI OPP 13: 3072 MHz Perf / 3801.6 MHz Prime,
-// 200 ms Linux cpu-boost window), strictly subordinate to thermalCapKhz via effectiveTargetKhz.
-constexpr uint32_t kInputBoostFloorPerfKhz = 3072000;
-constexpr uint32_t kInputBoostFloorPrimeKhz = 3801600;
-constexpr uint32_t kInputBoostDurationMs = 200;
+// Per-domain touch/keyboard/trackpad input boost (SM8850 Perf OPP ~2.00 GHz, Prime unboosted on routine HID,
+// 80 ms window), strictly subordinate to thermalCapKhz via effectiveTargetKhz.
+constexpr uint32_t kInputBoostFloorPerfKhz = 1996800;
+constexpr uint32_t kInputBoostFloorPrimeKhz = 0;
+constexpr uint32_t kInputBoostDurationMs = 80;
 
 constexpr uint32_t inputBoostTargetKhz(unsigned domain)
 {
@@ -258,9 +258,9 @@ class Tracker {
     if (on) {
       core.lastIdleStamp = 0;
       if (!on->stamp) {
-        // Linux post_init_entity_util_avg (kernel/sched/fair.c): new thread starts at half capacity.
-        on->util = kUtilOne / 2;
-        on->fiUtil = kUtilOne / 2;
+        // Start new threads at 25% utilization so short-lived background wakes do not spike to 62.5% clock.
+        on->util = kUtilOne / 4;
+        on->fiUtil = kUtilOne / 4;
       } else if (now > on->stamp) {
         const uint64_t f = remains(now - on->stamp, halfLife);
         on->util = fade(on->util, f);

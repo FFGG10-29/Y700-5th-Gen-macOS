@@ -37,6 +37,9 @@
 namespace persist {
 constexpr uint32_t kBlock = 4096;
 constexpr uint32_t kHeaderBytes = 64;
+constexpr uint32_t kVersion1 = 1;
+constexpr uint32_t kVersion2 = 2;        // split/tail-extended system store (SHNGEXT2 at bytes 128..191)
+constexpr uint64_t kPagesPerBitmapBlock = 8ULL * kBlock;
 constexpr uint32_t kSelfContained = 1;   // extension flag: every seed page is in the window; a clear bit reads as zero
 // extension flag: the store is the whole system disk (the installer writes it, self-contained, against the empty seed of its size).
 // It is used only with that empty seed; any other seed keeps it untouched. An empty seed is used only with such a store: it never
@@ -56,6 +59,8 @@ inline uint32_t crc32 (const uint8_t *data, size_t bytes, uint32_t prior = 0)
 // The extension's CRC: bytes 0..59 and 64..123, so it is void once the version 1 part changes. (Not bytes 0..123: a CRC over a block
 // that ends in its own CRC is a constant, so bytes 0..63 would add nothing.)
 inline uint32_t extensionCrc (const uint8_t *block) { return crc32 (block + 64, 60, crc32 (block, 60)); }
+// The v2 tail-extension CRC: bytes 0..59, 64..123, and 128..187.
+inline uint32_t ext2Crc (const uint8_t *block) { return crc32 (block + 128, 60, extensionCrc (block)); }
 inline void put32 (uint8_t *p, uint32_t v) { for (int i = 0; i < 4; ++i) p[i] = uint8_t (v >> (8 * i)); }
 inline void put64 (uint8_t *p, uint64_t v) { for (int i = 0; i < 8; ++i) p[i] = uint8_t (v >> (8 * i)); }
 inline uint32_t get32 (const uint8_t *p) { uint32_t v = 0; for (int i = 3; i >= 0; --i) v = (v << 8) | p[i]; return v; }
@@ -88,8 +93,29 @@ inline void encodeHeader (uint8_t block[kBlock], uint64_t pages, const uint8_t s
   put32 (block + 124, extensionCrc (block));
 }
 
+inline void encodeHeaderV2 (uint8_t block[kBlock], uint64_t totalPages, uint64_t basePages, const uint8_t seed[32],
+                            uint64_t generation, uint32_t flags, uint64_t flattened = 0)
+{
+  memset (block, 0, kBlock);
+  memcpy (block, "SHNGDATA", 8);
+  put32 (block + 8, kVersion2);
+  put32 (block + 12, kHeaderBytes);
+  put64 (block + 16, totalPages);
+  memcpy (block + 24, seed, 32);
+  put32 (block + 56, uint32_t (generation));
+  put32 (block + 60, crc32 (block, 60));
+  memcpy (block + 64, "SHNGEXT1", 8);
+  put32 (block + 72, flags);
+  put64 (block + 80, flattened);
+  put32 (block + 124, extensionCrc (block));
+  memcpy (block + 128, "SHNGEXT2", 8);
+  put64 (block + 136, basePages);
+  put32 (block + 188, ext2Crc (block));
+}
+
 struct HeaderInfo {
-  uint64_t pages = 0, generation = 0, flattened = 0;
+  uint64_t pages = 0, generation = 0, flattened = 0, basePages = 0;
+  uint32_t version = kVersion1;
   uint32_t flags = 0;              // 0 unless the extension is present and intact
   uint8_t seed[32] = {};
 };
@@ -97,15 +123,25 @@ struct HeaderInfo {
 inline int parseHeader (const uint8_t block[kBlock], HeaderInfo *info)
 {
   if (memcmp (block, "SHNGDATA", 8)) return 1;
-  if (get32 (block + 8) != 1 || get32 (block + 12) != kHeaderBytes || get32 (block + 60) != crc32 (block, 60)) return 2;
+  const uint32_t ver = get32 (block + 8);
+  if ((ver != kVersion1 && ver != kVersion2) || get32 (block + 12) != kHeaderBytes || get32 (block + 60) != crc32 (block, 60)) return 2;
+  info->version = ver;
   info->pages = get64 (block + 16);
   info->generation = get32 (block + 56);
   memcpy (info->seed, block + 24, 32);
   info->flags = 0;
   info->flattened = 0;
+  info->basePages = 0;
   if (!memcmp (block + 64, "SHNGEXT1", 8) && get32 (block + 124) == extensionCrc (block)) {
     info->flags = get32 (block + 72);
     info->flattened = get64 (block + 80);
+  }
+  if (ver == kVersion2) {
+    if ((info->flags & (kSelfContained | kSystem)) != (kSelfContained | kSystem)) return 2;
+    if (memcmp (block + 128, "SHNGEXT2", 8) || get32 (block + 188) != ext2Crc (block)) return 2;
+    const uint64_t base = get64 (block + 136);
+    if (!base || base >= info->pages || (base % kPagesPerBitmapBlock) != 0) return 2;
+    info->basePages = base;
   }
   return 0;
 }
@@ -137,13 +173,34 @@ inline uint64_t systemStorePages (const uint8_t block[kBlock], uint64_t partitio
   return windowBlocks (info.pages) <= partitionBlocks ? info.pages : 0;
 }
 
+// Target total pages for automatic v1 -> v2 tail expansion when partitionBlocks exceeds a v1 system store's window by at least
+// minExtraPages (default 2 GiB, keeping default 129 GiB partitions on v1 for full backwards compatibility). Returns 0 if not eligible.
+inline uint64_t tailExpandTargetPages (uint64_t basePages, uint64_t partitionBlocks,
+                                       uint64_t minExtraPages = 2ULL * 1024 * 256)
+{
+  constexpr uint64_t kMiBPages = 256, kLeast = 64ULL * 1024 * kMiBPages, kMost = 1024ULL * 1024 * kMiBPages;
+  if (basePages < kLeast || basePages >= kMost || (basePages % kPagesPerBitmapBlock) != 0) return 0;
+  if (partitionBlocks <= windowBlocks (basePages)) return 0;
+  uint64_t maxPages = partitionBlocks > 2 ? (partitionBlocks - 1) : 0;
+  // Shrink by bitmapBlocks(maxPages) and round down to 1 MiB.
+  const uint64_t approxBB = (maxPages + kPagesPerBitmapBlock) / (kPagesPerBitmapBlock + 1);
+  if (maxPages <= approxBB) return 0;
+  maxPages -= approxBB;
+  if (maxPages > kMost) maxPages = kMost;
+  maxPages = (maxPages / kMiBPages) * kMiBPages;
+  while (maxPages > basePages && windowBlocks (maxPages) > partitionBlocks) maxPages -= kMiBPages;
+  if (maxPages <= basePages || (maxPages - basePages) < minExtraPages) return 0;
+  return maxPages;
+}
+
 // Resumed: a valid store (this seed's, or self-contained). Fresh: initialised now (blank or damaged).
 // Blank: read-only open of a window that is not a valid store. Kept: another seed's store, left untouched (the caller runs volatile).
 // Missing: the seed is a system disk's empty seed and the window holds no system store for it; nothing was written.
 enum class Open { Resumed, Fresh, Blank, Failed, Kept, Missing };
 
 struct Overlay {
-  uint64_t pages = 0, generation = 0, present = 0, flattened = 0;
+  uint64_t pages = 0, generation = 0, present = 0, flattened = 0, basePages = 0;
+  uint32_t version = kVersion1;
   uint8_t *bitmap = nullptr;       // bitmapBlocks(pages) * kBlock bytes, owned by the caller
   uint8_t *dirtyBitmap = nullptr;  // dirtyBitmapBytes(pages) bytes, owned by the caller (deferred write-back mode)
   bool readOnly = true, active = false;
@@ -153,6 +210,43 @@ struct Overlay {
   bool sameSeed = false;           // the header names this seed (and size)
   uint8_t storeSeed[32] = {};      // the seed digest in the header (zero when there is no valid header)
   bool system = false;             // the header names a system disk (kSystem)
+
+  bool isSplit () const { return version == kVersion2 && basePages != 0 && basePages < pages; }
+  uint64_t baseBitmapBlocks () const { return isSplit () ? (basePages / kPagesPerBitmapBlock) : bitmapBlocks (pages); }
+  uint64_t tailBaseBlock () const { return 1 + baseBitmapBlocks () + basePages; }
+  uint64_t tailBitmapBlocks () const { return isSplit () ? (bitmapBlocks (pages) - baseBitmapBlocks ()) : 0; }
+  uint64_t bitmapBlock (uint64_t b) const
+  {
+    const uint64_t baseBB = baseBitmapBlocks ();
+    return (!isSplit () || b < baseBB) ? (1 + b) : (tailBaseBlock () + (b - baseBB));
+  }
+  uint64_t pageBlock (uint64_t index) const
+  {
+    if (!isSplit ()) return persist::pageBlock (pages, index);
+    const uint64_t baseBB = baseBitmapBlocks ();
+    if (index < basePages) return 1 + baseBB + index;
+    return tailBaseBlock () + tailBitmapBlocks () + (index - basePages);
+  }
+  uint32_t contiguousPages (uint64_t index, uint32_t count) const
+  {
+    if (isSplit () && index < basePages && count > basePages - index) return static_cast<uint32_t> (basePages - index);
+    return count;
+  }
+  bool crossesSplit (uint64_t index, uint64_t count) const { return isSplit () && index < basePages && count > basePages - index; }
+  bool overlapsMetadata (uint64_t block, uint64_t count) const
+  {
+    if (!count) return false;
+    const uint64_t end = block + count;
+    if (end < block) return true;
+    const uint64_t baseMetaEnd = 1 + baseBitmapBlocks ();
+    if (block < baseMetaEnd) return true;
+    if (isSplit ()) {
+      const uint64_t tb = tailBaseBlock ();
+      const uint64_t te = tb + tailBitmapBlocks ();
+      if (block < te && end > tb) return true;
+    }
+    return false;
+  }
 
   bool has (uint64_t i) const { return (__atomic_load_n (&bitmap[i >> 3], __ATOMIC_ACQUIRE) >> (i & 7)) & 1; }
 
@@ -206,6 +300,7 @@ struct Overlay {
   {
     pages = pageCount; bitmap = bits; readOnly = ro; present = 0; active = false;
     if (dirtyBitmap && pageCount) memset (dirtyBitmap, 0, dirtyBitmapBytes (pageCount));
+    version = kVersion1; basePages = 0;
     flags = 0; flattened = 0; selfContained = sameSeed = system = false; generation = 0;
     memset (storeSeed, 0, sizeof storeSeed);
     uint64_t bb = bitmapBlocks (pages);
@@ -214,6 +309,8 @@ struct Overlay {
     HeaderInfo info;
     header = parseHeader (block, &info);
     if (!header) {
+      version = info.version;
+      basePages = info.basePages;
       generation = info.generation;
       flags = info.flags;
       flattened = info.flattened;
@@ -230,7 +327,13 @@ struct Overlay {
       return Open::Missing;
     }
     if (header == 0) {
-      for (uint64_t b = 0; b < bb; ++b) if (!ops.read (1 + b, 1, bitmap + b * kBlock)) return Open::Failed;
+      const uint64_t baseBB = baseBitmapBlocks ();
+      for (uint64_t b = 0; b < bb;) {
+        uint32_t run = 1;
+        while (b + run < bb && run < 256 && (!isSplit () || b >= baseBB || b + run < baseBB)) ++run;
+        if (!ops.read (bitmapBlock (b), run, bitmap + b * kBlock)) return Open::Failed;
+        b += run;
+      }
       // Bits past the last page must be clear, or the loader would read blocks outside the window.
       for (uint64_t i = pages; i < bb * 8ULL * kBlock; ++i) if (has (i)) return Open::Failed;
       for (uint64_t i = 0; i < pages; ++i) present += has (i);
@@ -241,7 +344,7 @@ struct Overlay {
       // Another seed's store: never applied, nothing written. Its bitmap is only read to report how many pages it holds (present),
       // so a later boot can show that the store is unchanged; then it is cleared again.
       bool counted = info.pages == pages;
-      for (uint64_t b = 0; b < bb && counted; ++b) counted = ops.read (1 + b, 1, bitmap + b * kBlock);
+      for (uint64_t b = 0; b < bb && counted; ++b) counted = ops.read (bitmapBlock (b), 1, bitmap + b * kBlock);
       for (uint64_t i = 0; counted && i < pages; ++i) present += has (i);
       memset (bitmap, 0, bb * kBlock);
       return Open::Kept;
@@ -254,6 +357,7 @@ struct Overlay {
     generation = 1;
     encodeHeader (block, pages, seed, generation);
     if (!ops.write (0, 1, block) || !ops.sync ()) return Open::Failed;
+    version = kVersion1; basePages = 0;
     flags = 0; flattened = 0; selfContained = false; sameSeed = true;
     memcpy (storeSeed, seed, 32);
     active = true;
@@ -267,9 +371,10 @@ struct Overlay {
     if (!maxRun) return false;
     for (uint64_t i = 0; i < pages;) {
       if (!has (i)) { ++i; continue; }
+      const uint32_t limit = contiguousPages (i, maxRun);
       uint32_t n = 1;
-      while (n < maxRun && i + n < pages && has (i + n)) ++n;
-      if (!ops.read (pageBlock (pages, i), n, scratch)) return false;
+      while (n < limit && i + n < pages && has (i + n)) ++n;
+      if (!ops.read (pageBlock (i), n, scratch)) return false;
       for (uint32_t k = 0; k < n; ++k) if (!load (i + k, scratch + (uint64_t) k * kBlock)) return false;
       i += n;
     }
@@ -307,12 +412,14 @@ struct Overlay {
     if (!ops.sync ()) return false;
     if (!dirtyBitmap) return true;
     const uint64_t bb = bitmapBlocks (pages);
+    const uint64_t baseBB = baseBitmapBlocks ();
     bool wroteBitmap = false;
     for (uint64_t b = 0; b < bb;) {
       if (!((dirtyBitmap[b >> 3] >> (b & 7)) & 1)) { ++b; continue; }
       uint32_t run = 1;
-      while (b + run < bb && run < 256 && ((dirtyBitmap[(b + run) >> 3] >> ((b + run) & 7)) & 1)) ++run;
-      if (!ops.write (1 + b, run, bitmap + b * kBlock)) return false;
+      while (b + run < bb && run < 256 && (!isSplit () || b >= baseBB || b + run < baseBB) &&
+             ((dirtyBitmap[(b + run) >> 3] >> ((b + run) & 7)) & 1)) ++run;
+      if (!ops.write (bitmapBlock (b), run, bitmap + b * kBlock)) return false;
       wroteBitmap = true;
       b += run;
     }
@@ -343,7 +450,7 @@ struct Overlay {
       if (!(__atomic_fetch_or (&bitmap[i >> 3], mask, __ATOMIC_RELEASE) & mask)) ++added;
     }
     __atomic_fetch_add (&present, added, __ATOMIC_RELAXED);
-    for (uint64_t b = firstBlock; b <= lastBlock; ++b) if (!ops.write (1 + b, 1, bitmap + b * kBlock)) return false;
+    for (uint64_t b = firstBlock; b <= lastBlock; ++b) if (!ops.write (bitmapBlock (b), 1, bitmap + b * kBlock)) return false;
     return true;
   }
 
@@ -352,8 +459,18 @@ struct Overlay {
   template <class Ops> bool writeRun (Ops &ops, uint64_t index, uint32_t count, const void *data)
   {
     if (readOnly || !active || !count || index >= pages || count > pages - index) return false;
-    if (!ops.write (pageBlock (pages, index), count, data)) return false;
-    return publishRange (ops, index, count);
+    const uint8_t *src = static_cast<const uint8_t *> (data);
+    uint64_t cur = index;
+    uint32_t rem = count;
+    while (rem) {
+      const uint32_t chunk = contiguousPages (cur, rem);
+      if (!ops.write (pageBlock (cur), chunk, src)) return false;
+      if (!publishRange (ops, cur, chunk)) return false;
+      cur += chunk;
+      rem -= chunk;
+      src += static_cast<size_t> (chunk) * kBlock;
+    }
+    return true;
   }
 };
 }  // namespace persist

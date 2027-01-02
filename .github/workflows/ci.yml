@@ -28,27 +28,18 @@ jobs:
       - name: Install host check dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc gcc-aarch64-linux-gnu device-tree-compiler
+          sudo apt-get install -y -qq gcc g++ gcc-aarch64-linux-gnu device-tree-compiler shellcheck
 
-      - name: Validate Baldur board contract and memory map
-        run: |
-          python3 tools/check-board-contract.py
-          python3 firmware/baldur/validate_memory_map.py
+      - name: Run unified repo checks and host unit tests
+        run: bash tools/check-repo.sh
 
       - name: Compile device tree (baldur-adt.dts)
         run: |
           dtc -q -I dts -O dtb -o /tmp/baldur-adt.dtb boards/baldur/baldur-adt.dts
           ls -lh /tmp/baldur-adt.dtb
 
-      - name: Syntax-check Python & Android partition scripts
+      - name: Verify Android partition planner parity (sh vs Python)
         run: |
-          python3 -m py_compile \
-            tools/pack-baldur-esp.py \
-            tools/build-baldur-project.py \
-            tools/check-board-contract.py \
-            tools/baldur-memory-from-txt.py \
-            tools/partition-baldur.py
-          sh -n tools/baldur-partition.sh
           python3 - <<'PY'
           import pathlib, subprocess, tempfile
           fixtures = {
@@ -90,6 +81,26 @@ jobs:
             15 5791528 5921575 508.0 MiB FFFF lenovoraw
             16 5921576 61935610 213.7 GiB A03A userdata
           """,
+              "zui_1024": """Logical sector size: 4096 bytes
+          First usable sector is 6, last usable sector is 247742458
+          Number  Start (sector)    End (sector)  Size       Code  Name
+             1 6 261 1024.0 KiB FFFF oemowninfo
+             2 262 263 8.0 KiB A02C ssd
+             3 264 8455 32.0 MiB A026 persist
+             4 8456 8711 1024.0 KiB A01F misc
+             5 8712 8839 512.0 KiB A02D keystore
+             6 8840 8967 512.0 KiB FFFF frp
+             7 8968 5251847 20.0 GiB FFFF super
+             8 5251848 5251863 64.0 KiB FFFF vbmeta_system_a
+             9 5251864 5251879 64.0 KiB FFFF vbmeta_system_b
+            10 5251880 5268263 64.0 MiB FFFF metadata
+            11 5268264 5399335 512.0 MiB A01C rawdump
+            12 5399336 5530407 512.0 MiB FFFF dataext_a
+            13 5530408 5661479 512.0 MiB FFFF dataext_b
+            14 5661480 5791527 508.0 MiB FFFF lenovocust
+            15 5791528 5921575 508.0 MiB FFFF lenovoraw
+            16 5921576 247742458 922.5 GiB A03A userdata
+          """,
           }
           with tempfile.TemporaryDirectory() as td:
               for name, txt in fixtures.items():
@@ -103,33 +114,10 @@ jobs:
                   print(f"PASS partition parity ({name})")
           PY
 
-      - name: Build host & Android companion utilities
+      - name: Cross-compile Android companion binary (aarch64 static)
         run: |
-          gcc -O2 -Wall -Wextra -o /tmp/baldur-pack-sensors tools/baldur-pack-sensors.c
-          aarch64-linux-gnu-gcc -O2 -static -Wall -Wextra -o /tmp/baldur-set-tries1 tools/baldur-set-tries1.c
-          file /tmp/baldur-set-tries1 /tmp/baldur-pack-sensors
-
-      - name: Guard against legacy erhai identifiers in baldur code
-        run: |
-          python3 - <<'PY'
-          import pathlib, re, sys
-          root = pathlib.Path(".")
-          url_re = re.compile(r"https?://\S+")
-          hits = []
-          for folder in ("boards", "tools", "docs", "firmware"):
-              for p in (root / folder).rglob("*"):
-                  if not p.is_file() or p.suffix in (".dtb", ".bin", ".img", ".pyc"):
-                      continue
-                  txt = url_re.sub("", p.read_text(encoding="utf-8", errors="ignore"))
-                  for i, line in enumerate(txt.splitlines(), 1):
-                      if "erhai" in line.lower() and "origin:" not in line.lower() and "unixnu-erhai" not in line.lower():
-                          hits.append(f"{p}:{i}: {line.strip()[:120]}")
-          if hits:
-              print("Unexpected legacy 'erhai' references found:")
-              print("\n".join(hits[:30]))
-              sys.exit(1)
-          print("Zero unexpected legacy 'erhai' references.")
-          PY
+          aarch64-linux-gnu-gcc -O2 -static -Wall -Wextra -Wshadow -Werror -o /tmp/baldur-set-tries1 tools/baldur-set-tries1.c
+          file /tmp/baldur-set-tries1
 
   verify-kdk-headers:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.verify_kdk_headers }}

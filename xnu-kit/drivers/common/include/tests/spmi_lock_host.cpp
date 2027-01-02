@@ -583,67 +583,11 @@ static void testConcurrency()
   }
 }
 
-static void testDualBusLockIsolation()
-{
-  Sm8750SpmiWords w0{}, w1{};
-  Sm8750SpmiLock l0 = makeLock(&w0, sm8750_spmi_tag_of("Sm8750Torch"));
-  Sm8750SpmiLock l1a = makeLock(&w1, sm8750_spmi_tag_of("Sm8750Usb"));
-  Sm8750SpmiLock l1b = makeLock(&w1, sm8750_spmi_tag_of("Sm8750Host"));
-  l0.bound_us = 0xffffffffu;
-  l1a.bound_us = 0xffffffffu;
-  l1b.bound_us = 0xffffffffu;
-
-  sm8750_spmi_host_lock = &l0;
-  sm8750_spmi_host_bus1_lock = &l1a;
-  CHECK(sm8750spmi::lock() == &l0);
-  CHECK(sm8750spmi::lockBus1() == &l1a);
-  CHECK(sm8750spmi::lock() != sm8750spmi::lockBus1());
-
-  // 1. Holding Bus 0 lock must NOT block or contend with Bus 1 lock on another thread.
-  Sm8750SpmiToken t0 = sm8750_spmi_take(sm8750spmi::lock());
-  CHECK(t0.kind == Sm8750SpmiTokenOwned);
-  std::atomic<bool> bus1Done{false};
-  std::thread thBus1([&] {
-    Sm8750SpmiToken t1 = sm8750_spmi_take(sm8750spmi::lockBus1());
-    CHECK(t1.kind == Sm8750SpmiTokenOwned);
-    sm8750_spmi_give(sm8750spmi::lockBus1(), t1);
-    bus1Done.store(true, std::memory_order_release);
-  });
-  thBus1.join();
-  CHECK(bus1Done.load(std::memory_order_acquire));
-  CHECK(l1a.takes == 1 && l1a.contended == 0 && w1.contended == 0);
-  sm8750_spmi_give(sm8750spmi::lock(), t0);
-
-  // 2. Two threads contending on Bus 1 must serialize cleanly via w1.
-  Sm8750SpmiToken t1Hold = sm8750_spmi_take(&l1a);
-  CHECK(t1Hold.kind == Sm8750SpmiTokenOwned);
-  std::atomic<bool> waiterStarted{false};
-  std::atomic<bool> waiterAcquired{false};
-  std::thread thBus1Contend([&] {
-    waiterStarted.store(true, std::memory_order_release);
-    Sm8750SpmiToken tw = sm8750_spmi_take(&l1b);
-    waiterAcquired.store(true, std::memory_order_release);
-    CHECK(tw.kind == Sm8750SpmiTokenOwned);
-    sm8750_spmi_give(&l1b, tw);
-  });
-  while (!waiterStarted.load(std::memory_order_acquire)) std::this_thread::yield();
-  for (int i = 0; i < 64; ++i) std::this_thread::yield();
-  CHECK(!waiterAcquired.load(std::memory_order_acquire));
-  sm8750_spmi_give(&l1a, t1Hold);
-  thBus1Contend.join();
-  CHECK(waiterAcquired.load(std::memory_order_acquire));
-  CHECK(l1b.contended == 1 && w1.contended == 1 && w1.owner == 0 && w1.depth == 0 && l1a.unbalanced == 0 && l1b.unbalanced == 0);
-
-  sm8750_spmi_host_lock = nullptr;
-  sm8750_spmi_host_bus1_lock = nullptr;
-}
-
 int main()
 {
   testProtocol();
   testPrimitives();
   testConcurrency();
-  testDualBusLockIsolation();
   if (failures) {
     std::fprintf(stderr, "spmi_lock_host: %d check(s) failed\n", failures);
     return 1;

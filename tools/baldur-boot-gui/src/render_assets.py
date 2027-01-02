@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Bake the Y700 glass picker into one background and small state overlays."""
 
 import argparse

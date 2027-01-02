@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: baldur-port <baldur@y700-5th-macos>
+Date: Thu, 31 Dec 2026 21:20:00 +0800
+Subject: [PATCH] baldur: gate VideoToolbox plug-in union view with
+ baldur-video-plugin
+
+SPDX-License-Identifier: APSL-2.0
+
+A program in a sandbox (App Store apps, Chromium/Firefox media processes)
+may not open AppleVideoToolboxParavirtualizationDriver directly; macOS
+routes those clients to VTDecoderXPCService, which skips paravirtualized
+decoders unless selected by ID through a VideoToolbox plug-in
+(BaldurVideoService.bundle). VideoToolbox loads plug-ins without an Apple
+signature from /System/Library/Video/Plug-Ins only.
+
+In the project-image=1 boot path, native_project_prepare already mounts
+System/Library/Video/Plug-Ins from the verified read-only project image
+as a read-only union over /System/Library/Video/Plug-Ins; honor the
+baldur-video-plugin boot-arg (default 1; =0 skips that view cleanly).
+In the legacy sheng-gpu-addon=1 boot path, also expose
+/private/var/ngpu/video as a read-only union over
+/System/Library/Video/Plug-Ins when present and baldur-video-plugin != 0.
+
+Ported from juniorWee/y700-gen5-macos 0134-baldur-video-plugin-view.patch
+(after olivezane/UniXNU-caihong 0953c30 and yzddmr6/onepluspad-2pro-macos).
+---
+ bsd/kern/kern_exec.c | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8225,6 +8225,8 @@ volatile int native_gpu_addon_stage = 0;
+ volatile int native_gpu_addon_status = -1;
+ volatile int native_gpu_addon2_stage = 0;
+ volatile int native_gpu_addon2_status = -1;
++volatile int native_video_plugin_stage = 0;
++volatile int native_video_plugin_status = -1;
+ static void
+ native_gpu_addon_mount(proc_t p, user_addr_t scratch, user_addr_t offset, const char *source, size_t source_size,
+     const char *point, size_t point_size, const char *visible, const char *own, volatile int *stage, volatile int *status)
+@@ -8281,6 +8283,9 @@ native_gpu_addon_prepare(proc_t p, user_
+ 	}
+ 	static const char extensions_source[] = "/private/var/ngpu/addons", extensions_point[] = "/System/Library/Extensions";
+ 	static const char daemons_source[] = "/private/var/ngpu/daemons", daemons_point[] = "/System/Library/LaunchDaemons";
++	static const char video_source[] = "/private/var/ngpu/video", video_point[] = "/System/Library/Video/Plug-Ins";
++	uint32_t video_plugin = 1;
++	(void)PE_parse_boot_argn("baldur-video-plugin", &video_plugin, sizeof(video_plugin));
+ 	native_gpu_addon_mount(p, scratch, 0x400, extensions_source, sizeof(extensions_source), extensions_point,
+ 	    sizeof(extensions_point), "/System/Library/Extensions/AGXMetalA10.bundle",
+ 	    "/System/Library/Extensions/NativeAdrenoMetal.bundle/Info.plist", &native_gpu_addon_stage,
+@@ -8288,6 +8293,12 @@ native_gpu_addon_prepare(proc_t p, user_
+ 	native_gpu_addon_mount(p, scratch, 0x600, daemons_source, sizeof(daemons_source), daemons_point, sizeof(daemons_point),
+ 	    "/System/Library/LaunchDaemons/com.apple.backboardd.plist",
+ 	    "/System/Library/LaunchDaemons/org.blu-sharky.adrenoprobed.plist", &native_gpu_addon2_stage, &native_gpu_addon2_status);
++	if (video_plugin) {
++		native_gpu_addon_mount(p, scratch, 0x800, video_source, sizeof(video_source), video_point,
++		    sizeof(video_point), "/System/Library/Video/Plug-Ins/AppleVideoDecoder.bundle",
++		    "/System/Library/Video/Plug-Ins/BaldurVideoService.bundle/Contents/Info.plist",
++		    &native_video_plugin_stage, &native_video_plugin_status);
++	}
+ }
+ 
+ #define NATIVE_OWNER_DATA_POINT "/System/Volumes/Data"   /* see native_owner_firmlinks_prepare */
+@@ -8491,6 +8502,8 @@ native_project_prepare(proc_t p, user_ad
+ 		goto done;
+ 	}
+ 	native_project_stage = 4;
++	uint32_t video_plugin = 1;
++	(void)PE_parse_boot_argn("baldur-video-plugin", &video_plugin, sizeof(video_plugin));
+ 	for (char *line = list, *next; line && *line; line = next) {
+ 		next = strchr(line, '\n');
+ 		if (next) {
+@@ -8499,6 +8512,14 @@ native_project_prepare(proc_t p, user_ad
+ 		if (!*line) {
+ 			continue;
+ 		}
++		/* VideoToolbox loads unsigned plug-ins from /System/Library/Video/Plug-Ins only;
++		 * baldur-video-plugin=0 leaves the project image's plug-in view unmounted. */
++		if (!video_plugin && !strcmp(line, "System/Library/Video/Plug-Ins")) {
++			native_video_plugin_stage = 0;
++			native_video_plugin_status = 0;
++			printf("project image: %s: skipped (baldur-video-plugin=0)\n", line);
++			continue;
++		}
+ 		int refused = native_project_view(p, scratch, line);
+ 		if (refused) {
+ 			native_project_refused++;
+-- 
+2.39.5

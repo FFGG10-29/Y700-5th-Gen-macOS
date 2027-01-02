@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
 #include "ChargeContract.h"
+#include "UsbcObservation.h"
+#include "../../UsbcWake.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -322,5 +324,51 @@ static void asynchronousNonPd() {
         sm8750_contract_refresh(&bad.c); bad.cciConnector=3; bad.step();
         assert(bad.step()==-1 && bad.c.last_error==SM8750_CONTRACT_CCI);
     }
+    // Dual-connector sibling observation & non-disruptive connector 2 events:
+    // PD charging on connector 1 keeps valid=1 without generation churn while connector 2 updates.
+    {
+        Ppm p; p.connectorCount=2; p.complete();
+        assert(p.c.cap_connectors==2 && p.c.other_connector==2 && p.c.valid);
+        sm8750_contract_refresh(&p.c); p.snapshots=0; p.complete();
+        assert(p.c.other_valid && p.c.other_connected && p.c.other_sink && p.c.other_pd);
+        auto genBefore = p.c.generation;
+        Sm8750UsbcObservation o1 = sm8750_usbc_observe(&p.c, 1, 1, p.now);
+        Sm8750UsbcObservation o2 = sm8750_usbc_observe_other(&p.c, 1, 1, p.now);
+        assert(sm8750_usbc_observation_fresh(&o1, p.now));
+        assert(sm8750_usbc_observation_fresh_any(&o1, p.now));
+        assert(sm8750_usbc_observation_fresh_any(&o2, p.now) && o2.connector==2);
+        // Connector 2 change event refreshes other_* without invalidating primary PD generation.
+        p.now += 1000;
+        const auto seq = p.c.seq;
+        uint8_t notify[24]={}; sm8750_contract_put32(notify,SM8750_CONTRACT_OWNER);
+        sm8750_contract_put32(notify+8,SM8750_CONTRACT_NOTIFY);
+        assert(sm8750_contract_receive(&p.c,p.now,notify,24)==1);
+        p.cciConnector=2; p.snapshots=0;
+        for(unsigned i=0;i<100 && p.c.seq==seq;++i) assert(p.step()>=0);
+        assert(p.c.generation==genBefore && p.c.valid && p.c.other_valid);
+    }
 }
-int main() { decoding(); protocol(); invalidation(); asynchronousNonPd(); std::puts("charge contract: fixed/PPS, zero/stale CONTROL, asynchronous CCI/ACK, fresh non-PD refresh/events and timeout quarantine PASS"); }
+static void presenceMappingAndResetInvalidation() {
+    using baldurpower::UsbcPresence;
+    {
+        auto p = UsbcPresence::mapPhysical(1, true, true, true, false);
+        assert((UsbcPresence::next(UsbcPresence::kUnknown, p.port1Valid, p.port1Connected) & 3u) == UsbcPresence::kPartner);
+        assert((UsbcPresence::next(UsbcPresence::kUnknown, p.port2Valid, p.port2Connected) & 3u) == UsbcPresence::kEmpty);
+    }
+    {
+        auto p = UsbcPresence::mapPhysical(2, true, true, true, false);
+        assert((UsbcPresence::next(UsbcPresence::kUnknown, p.port1Valid, p.port1Connected) & 3u) == UsbcPresence::kEmpty);
+        assert((UsbcPresence::next(UsbcPresence::kUnknown, p.port2Valid, p.port2Connected) & 3u) == UsbcPresence::kPartner);
+    }
+    {
+        uint32_t port1 = UsbcPresence::kPartner;
+        uint32_t port2 = UsbcPresence::next(UsbcPresence::kPartner, true, false);
+        assert(UsbcPresence::empty(port2));
+        auto p = UsbcPresence::mapPhysical(1, false, false, false, false);
+        port1 = UsbcPresence::next(port1, p.port1Valid, p.port1Connected);
+        port2 = UsbcPresence::next(port2, p.port2Valid, p.port2Connected);
+        assert((port1 & 3u) == UsbcPresence::kUnknown);
+        assert((port2 & 3u) == UsbcPresence::kUnknown && !UsbcPresence::empty(port2));
+    }
+}
+int main() { presenceMappingAndResetInvalidation(); decoding(); protocol(); invalidation(); asynchronousNonPd(); std::puts("charge contract: fixed/PPS, zero/stale CONTROL, asynchronous CCI/ACK, fresh non-PD refresh/events, dual-connector and timeout quarantine PASS"); }

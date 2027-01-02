@@ -487,6 +487,11 @@ static void nativeTests()
   CHECK(st.phase == native::Phase::Poisoned && st.acquire(&sid) == -16);
   native::State preInput; CHECK(preInput.acquire(&sid) == 0 && preInput.closing(sid) == 0);
   preInput.closed(false); CHECK(preInput.acquire(&other) == 0 && other != sid);
+  // 16-bit session ID wraps 0xffff -> 1 instead of permanently returning -16.
+  native::State wrap; wrap.serial = 0xfffeu;
+  CHECK(wrap.acquire(&sid) == 0 && sid == 0x5635ffffu && wrap.closing(sid) == 0);
+  wrap.closed(false);
+  CHECK(wrap.acquire(&other) == 0 && other == 0x56350001u);
 }
 static void generalGeometryTests() {
   Peer p;Layout layout;CHECK(layout.initCodec(caps::CodecId::Avc,1920,1088,8));SelfTest<Peer> tx(p,layout);

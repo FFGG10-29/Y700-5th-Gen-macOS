@@ -8,6 +8,7 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 #include "VideoArena.h"
 #include "VideoEncGeometry.h"
@@ -987,6 +988,176 @@ void testVpu4EncGeometryAndSession()
   std::printf("enc_host: SM8850 Iris VPU 4.0 (2-pipe, HEVC10, watchdog 0x020b000c) PASS\n");
 }
 
+// Verify buffer sizes against Linux iris_vpu_buffer.c (4 pipes) and SM8850 VPU 4.0 (2 pipes) floors,
+// including 10-bit HEVC LCU alignment (1280x720 / 1920x1080) and 256 MiB arena envelope.
+void testEncSizesAgainstLinux()
+{
+  const struct { uint32_t w, h, bin, comv, nonComv, line, dpb; } linux4[] = {
+    {640, 480, 23787008, 147456, 313856, 700928, 1921024},
+    {1280, 720, 9563648, 436224, 392448, 834048, 5804032},
+    {1920, 1080, 21661184, 983040, 542720, 984576, 12636160},
+  };
+  for (const auto &c : linux4) {
+    EncGeometry g;
+    assert(g.configure(c.w, c.h));
+    assert(g.bin == c.bin && g.comv == c.comv && g.nonComv == c.nonComv && g.line == c.line && g.dpb == c.dpb);
+  }
+  const struct { bool hevc, stage1; uint32_t w, h, bin, comv, nonComv, line, dpb, bitstream; } vpu4[] = {
+    {false, false, 640, 480, 23654912, 307712, 441600, 669952, 1921024, 921600},
+    {false, false, 1280, 720, 9190400, 922112, 1060864, 952832, 5804032, 708608},
+    {false, false, 1920, 1080, 20836352, 2089472, 2237184, 1297152, 12636160, 1568768},
+    {false, true, 1920, 1080, 12808704, 2089472, 2237184, 1297152, 12636160, 1568768},
+    {false, false, 3840, 2160, 82525184, 8294912, 8491264, 2317056, 50434048, 6266880},
+    {true, false, 1280, 720, 9406976, 942592, 845824, 900352, 5804032, 708608},
+    {true, false, 1920, 1080, 20836352, 2089472, 1714944, 1207552, 12636160, 1568768},
+    {true, false, 1080, 1920, 20836352, 2089472, 1714944, 1458688, 13406208, 1568768},
+    {true, false, 3840, 2160, 83133440, 8356352, 6464000, 2144768, 50434048, 6266880},
+    {true, true, 3840, 2160, 51205120, 8356352, 6464000, 2144768, 50434048, 6266880},
+  };
+  for (const auto &c : vpu4) {
+    EncGeometry g;
+    assert(g.configure(c.w, c.h, c.stage1, false, c.hevc, 8, true));
+    assert(g.bin >= c.bin && g.comv >= c.comv && g.nonComv >= c.nonComv && g.line >= c.line && g.dpb >= c.dpb && g.bitstream >= c.bitstream);
+    assert(g.bin <= c.bin + c.bin / 50 && g.nonComv <= c.nonComv + 65536 && g.line <= c.line + 65536);
+  }
+  // Verify 10-bit HEVC BIN uses LCU-aligned dimensions (wc x hc), preventing shortfalls on 1280x720 and 1920x1080.
+  for (const auto &d : {std::pair<uint32_t, uint32_t>{1280, 720}, {1920, 1080}, {3840, 2160}}) {
+    EncGeometry g10;
+    assert(g10.configure(d.first, d.second, false, false, true, 10, true));
+    const uint64_t aw = EncGeometry::align(d.first, 32), ah = EncGeometry::align(d.second, 32);
+    const uint64_t own = EncGeometry::align(((aw * ah * 3) >> (aw * ah > 4096ull * 2176ull ? 3 : 2)) * 5 / 4, 4096);
+    const uint64_t minBase = EncGeometry::align((own * 17) / 10, 256);
+    assert(g10.bin >= minBase * 2u * 3u);
+  }
+  // Every configuration VideoToolbox can request fits inside the 256 MiB session arena on VPU 4.0.
+  uint32_t most = 0;
+  for (unsigned hevc = 0; hevc < 2; ++hevc)
+    for (unsigned depth = 8; depth <= (hevc ? 10u : 8u); depth += 2)
+      for (unsigned mode = 0; mode < 3; ++mode)
+        for (const auto &d : {std::pair<uint32_t, uint32_t>{1920, 1080}, {1080, 1920}, {2560, 1440}, {3840, 2160}, {4096, 2160}}) {
+          EncGeometry g;
+          Layout l;
+          const bool big = uint64_t(d.first) * d.second > 1920ull * 1080ull;
+          assert(g.configure(d.first, d.second, mode == 1 || (mode == 2 && big), mode == 2, hevc, depth, true));
+          assert(populateEncLayout(l, g) && l.arenaBytes() <= kAvcArenaBytes);
+          if (l.arenaBytes() > most) most = l.arenaBytes();
+        }
+  std::printf("enc_host: buffer sizes against Linux (4 pipes) and SM8850 (2 pipes) PASS, largest arena %u MiB\n", most >> 20);
+}
+
+// Verify exact VPU 4.0 command ordering: Stage/Pipe -> ARP -> START(RAW) + ack -> BITSTREAM props ->
+// bitrate/peak/GOP on RAW port -> scratch buffers -> START(BITSTREAM) + ack -> 4x BITSTREAM buffers,
+// plus dynamic bitrate/GOP on RAW port and overflow-safe bitstream offset+length checks.
+void testVpu4CommandList()
+{
+  MockOwnerSm8850 owner;
+  Layout layout;
+  owner.arenaBuf.assign(96u << 20, 0);
+  owner.dma.arena = owner.arenaBuf.data();
+  EncSession<MockOwnerSm8850> enc(owner, layout);
+  EncParams p;
+  p.hevc = true;
+  p.width = 1920;
+  p.height = 1080;
+  p.fps = 30;
+  p.bitrate = 12000000;
+  p.peakBitrate = 0;
+  p.profile = 0;
+  p.level = 5;
+  p.gopFrames = 59;
+  constexpr uint32_t sid = 0x56360121u;
+  assert(enc.start(sid, p) == 0);
+
+  constexpr uint32_t none = 0, bits = 1, raw = 2;
+  constexpr uint32_t u32 = 1, structure = 5, q16 = 8, u32enum = 9, packed32 = 10, packed64 = 13;
+  constexpr uint32_t open = 0x01000003, start = 0x01000005, buffer = 0x01000009;
+  struct Want { uint32_t type, port, info; std::vector<uint32_t> words; };
+  const std::vector<Want> want = {
+    {0x0300000a, none, u32enum, {0}},
+    {0x0300000b, none, u32enum, {0xb}},
+    {open, none, u32, {sid}},
+    {0x03000100, none, u32enum, {4}},
+    {0x03000101, raw, u32enum, {1}},
+    {0x03000178, raw, packed32, {1920u << 16 | 1080}},
+    {0x03000105, raw, packed64, {0, 0}},
+    {0x03000104, raw, packed64, {1920u << 16 | 1088, 1920u << 16 | 544}},
+    {0x03000155, raw, packed32, {0x14000003}},
+    {0x03000123, raw, u32, {64}},
+    {0x0300010a, none, u32, {2}},
+    {0x0300010b, none, u32, {2}},
+    {buffer, none, structure, {9}},
+    {start, raw, 0, {}},
+    {0x03000103, bits, packed32, {1920u << 16 | 1088}},
+    {0x03000105, bits, packed64, {0, 0u << 16 | 8}},
+    {0x0300010c, bits, q16, {30u << 16}},
+    {0x03000107, bits, u32enum, {0}},
+    {0x03000108, bits, u32enum, {5}},
+    {0x03000109, bits, u32enum, {0}},
+    {0x03000149, bits, u32enum, {4}},
+    {0x0300012a, bits, u32enum, {0}},
+    {0x0300012b, bits, u32, {0}},
+    {0x0300013b, raw, u32, {12000000}},
+    {0x03000146, raw, u32, {59}},
+    {0x03000147, bits, u32, {0}},
+    {0x03000123, bits, u32, {64}},
+    {buffer, bits, structure, {7}},
+    {0x03000193, bits, u32, {4}},
+    {buffer, bits, structure, {10}},
+    {buffer, bits, structure, {11}},
+    {buffer, bits, structure, {8}},
+    {buffer, bits, structure, {6}},
+    {start, bits, 0, {}},
+    {buffer, bits, structure, {1, 0}}, {buffer, bits, structure, {1, 1}}, {buffer, bits, structure, {1, 2}}, {buffer, bits, structure, {1, 3}},
+  };
+  assert(owner.seen.size() == want.size());
+  for (size_t i = 0; i < want.size(); ++i) {
+    const RecordedPkt &g = owner.seen[i];
+    const Want &w = want[i];
+    bool same = g.type == w.type && g.port == w.port && g.payloadInfo == w.info && g.session == (i < 3 ? 0u : sid);
+    if (w.info == structure) {
+      same = same && g.words.size() == 16 && g.words[0] == w.words[0] && (w.words.size() < 2 || g.words[1] == w.words[1]) &&
+             g.words[2] != 0 && g.words[3] == 0 && g.words[4] == 0 && g.words[5] != 0 && g.words[6] == 0 && g.words[7] == 0 && g.words[10] == 0x200;
+    } else same = same && g.words == w.words;
+    const uint32_t flags = w.type == start || w.type == open ? 3u : w.type == buffer ? 1u : 0u;
+    assert(same && g.flags == flags);
+  }
+
+  // Dynamic bitrate, GOP, and sync-frame request all target Port 2 (RAW) before the RAW buffer packet.
+  owner.seen.clear();
+  uint32_t idx = 0, cap = 0;
+  uint8_t *dst = nullptr;
+  assert(enc.acquireInput(idx, dst, cap) == 0);
+  assert(enc.submitInput(idx, 0x1122334455ull, true, 8000000, 29) == 0);
+  const uint32_t types[] = {0x0300013b, 0x03000146, 0x03000145, buffer};
+  assert(owner.seen.size() == 4);
+  for (unsigned i = 0; i < 4; ++i) assert(owner.seen[i].type == types[i] && owner.seen[i].port == raw);
+  const auto &w = owner.seen[3].words;
+  assert(owner.seen[2].words[0] == 2 && w[0] == 2 && w[7] == 1920u * (1088 + 544) && w[8] == 0x22334455u && w[9] == 0x11u && w[10] == 0x200);
+
+  // Overflow-safe bitstream data_offset + data_size <= capacity bounds checks (32-bit wraparound rejected).
+  const Buffer *bs0 = layout.find(Bitstream, 0);
+  assert(bs0 != nullptr);
+  const struct { uint32_t off, len; } overflowCases[] = {
+    {0xffffffffu, 1u}, {1u, 0xffffffffu}, {bs0->capacity, 1u}, {bs0->capacity + 1u, 0u}, {bs0->capacity - 4u, 8u},
+  };
+  for (const auto &oc : overflowCases) {
+    MockOwnerSm8850 ovOwner;
+    Layout ovLayout;
+    ovOwner.arenaBuf.assign(96u << 20, 0);
+    ovOwner.dma.arena = ovOwner.arenaBuf.data();
+    EncSession<MockOwnerSm8850> ovEnc(ovOwner, ovLayout);
+    assert(ovEnc.start(sid, p) == 0);
+    uint32_t msg[32] = {};
+    hfi::Ids rxIds;
+    hfi::begin(msg, sid, rxIds);
+    const Buffer *b = ovLayout.find(Bitstream, 0);
+    uint32_t words[16] = {Bitstream, 0, b->iova(), 0, 0, b->capacity, oc.off, oc.len, 1, 0, 0, 0, 0, 0, 0, 0};
+    hfi::add(msg, enc_hfi::kCmdBuffer, enc_hfi::kFwSuccess, enc_hfi::kPayloadBuffer, words, 16, rxIds, enc_hfi::kPortBitstream);
+    assert(ovEnc.handleMessage(msg, msg[0]) == kErrHfi);
+  }
+  std::printf("enc_host: SM8850 VPU 4.0 command list (%zu cmds) & overflow-safe bounds PASS\n", want.size());
+}
+
 } // namespace
 
 int main()
@@ -1003,6 +1174,8 @@ int main()
   testBackpressureAndErrorPaths();
   testV11DecodeToEncodeDynamicArenaLifecycle();
   testVpu4EncGeometryAndSession();
+  testEncSizesAgainstLinux();
+  testVpu4CommandList();
   std::printf("enc_host: ALL PASS\n");
   return 0;
 }

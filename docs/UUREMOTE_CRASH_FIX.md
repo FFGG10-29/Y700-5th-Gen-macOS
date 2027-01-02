@@ -43,7 +43,7 @@ UU 远程在系统目录安装了两个 `RunAtLoad = true` + `KeepAlive = true` 
 
 实机验证确认：**作为纯主控端远程控制其他电脑时，`UURemote.app` 并不依赖 `UURemoteService`、`UURemoteDaemon` 或 `UURemoteServer`**。
 
-本目录提供一键脚本 [`uu_pure_controller.sh`](./uu_pure_controller.sh)，精准执行以下无损改造（**不触碰 Clash / TUN 或任何其他系统启动项**）：
+本目录提供一键脚本 [`uu_pure_controller.sh`](../tools/baldur-uuremote/uu_pure_controller.sh)，精准执行以下无损改造（**不触碰 Clash / TUN 或任何其他系统启动项**）：
 
 1. **备份原 plist** 至 `~/Backups/uuremote-orig/`；
 2. **剥离 `UURemoteHelper` 的 `setuid` 位（`chmod u-s`）**：

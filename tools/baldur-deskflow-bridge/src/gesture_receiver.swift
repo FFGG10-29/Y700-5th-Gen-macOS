@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 import Foundation
 import CoreGraphics
 import ApplicationServices
@@ -106,28 +107,29 @@ while true {
         continue
     }
 
+    guard let action = actions[msg] else {
+        print("[WARN] unknown: \(msg)")
+        fflush(stdout)
+        continue
+    }
+
     let ts = nowSeconds()
     if let prev = lastTs[msg], ts - prev < 0.20 { continue }
     lastTs[msg] = ts
 
     let t0 = nowSeconds()
-    if let action = actions[msg] {
-        switch action {
-        case let .dock(notif):
-            _ = CoreDockSendNotification(notif, nil)
-        case let .keyCombo(keyCode, flags):
-            postKeyCombo(keyCode: keyCode, flags: flags)
-        case let .openApp(path):
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-            proc.arguments = ["-a", path]
-            try? proc.run()
-        }
-        let us = Int((nowSeconds() - t0) * 1_000_000)
-        print("[EXEC] \(msg) (\(us) µs)")
-        fflush(stdout)
-    } else {
-        print("[WARN] unknown: \(msg)")
-        fflush(stdout)
+    switch action {
+    case let .dock(notif):
+        _ = CoreDockSendNotification(notif, nil)
+    case let .keyCombo(keyCode, flags):
+        postKeyCombo(keyCode: keyCode, flags: flags)
+    case let .openApp(path):
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = ["-a", path]
+        try? proc.run()
     }
+    let us = Int((nowSeconds() - t0) * 1_000_000)
+    print("[EXEC] \(msg) (\(us) µs)")
+    fflush(stdout)
 }

@@ -48,6 +48,7 @@ bool send(const uint8_t *bytes,unsigned size,void (*drainRx)(),TxObservation *ob
 uint64_t milliseconds();
 unsigned generation();
 void notify();
+void waitForever(unsigned observed);
 void wait(unsigned observed,unsigned timeoutMs);
 unsigned irqCount();
 }

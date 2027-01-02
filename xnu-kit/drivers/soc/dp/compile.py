@@ -14,5 +14,5 @@ subprocess.run(
     [sys.executable, str(here / 'dp-phy-tables.py'), 'header', str(here), str(gen / 'DpQmpTables.h')],
     check=True,
 )
-drivers['compile_driver']('Sm8750Dp', [here / 'Sm8750Dp.cpp', here / 'Sm8750DpHal.cpp', here / 'Sm8750DpPublish.cpp'],
+drivers['compile_driver']('Sm8750Dp', [here / 'Sm8750Dp.cpp'],
     [here, gen], descriptor=here / 'Sm8750Dp.json')

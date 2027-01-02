@@ -23,8 +23,7 @@ if board['battery_layout'] != 'oplus' or not 1 <= board['ucsi_connector'] <= 127
     f'#define BALDUR_OTG_BOOST_MA {board["otg_boost_ma"]}\n')
 drivers = runpy.run_path(str(repo/'tools/build-support/drivers.py'))
 drivers['compile_driver']('BaldurPower',
-    [here/'BaldurPower.cpp', here/'BaldurPowerLinks.cpp', here/'BaldurPowerCharge.cpp',
-     here/'PowerSource.cpp', here/'protocol/BatteryBattmgr.c',
+    [here/'BaldurPower.cpp', here/'PowerSource.cpp', here/'protocol/BatteryBattmgr.c',
      here/'Sm8750Power/PortEvents.c'],
     [here, here/'protocol', work, here/'Sm8750Power', drivers['INCLUDE'], here.parents[1]/'common/hid'],
     ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=here/'BaldurPower.json')

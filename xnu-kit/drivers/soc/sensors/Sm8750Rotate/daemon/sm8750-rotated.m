@@ -533,20 +533,27 @@ static void readInputs(void)
 // attached, the display awake; every 5 s while it sleeps), never otherwise. Sm8750Sensors itself is found by its matching notification.
 static void sensorsTick(void)
 {
-    double next = 0;
-    long level = 0, seq = -1;
-    const int wanted = gRunning && !gTestEdges && gSensors.service && readNumber(gSensors.service, SENSORS_LEVEL_PROPERTY, &level) &&
-                       level >= 4 && gLastCover != PAR_COVER_ATTACHED;
-    if (wanted) {
-        const CGDirectDisplayID d = panelDisplay();
-        next = d && CGDisplayIsAsleep(d) ? 5 : 0.25;
-        if (readNumber(gSensors.service, SEQ_PROPERTY, &seq) && seq != gSensorsSeq) {
-            gSensorsSeq = seq;
-            readInputs();
-            runPolicy();
+    @autoreleasepool {
+        double next = 0;
+        long level = 0, seq = -1;
+        const int wanted = gRunning && !gTestEdges && gSensors.service && readNumber(gSensors.service, SENSORS_LEVEL_PROPERTY, &level) &&
+                           level >= 4 && gLastCover != PAR_COVER_ATTACHED;
+        if (wanted) {
+            const CGDirectDisplayID d = panelDisplay();
+            // Pause polling completely while display sleeps (re-armed from reconfigured() on wake).
+            if (d && CGDisplayIsAsleep(d)) {
+                next = 0;
+            } else {
+                next = 0.25;
+                if (readNumber(gSensors.service, SEQ_PROPERTY, &seq) && seq != gSensorsSeq) {
+                    gSensorsSeq = seq;
+                    readInputs();
+                    runPolicy();
+                }
+            }
         }
+        if (gSensorsTimer) CFRunLoopTimerSetNextFireDate(gSensorsTimer, CFAbsoluteTimeGetCurrent() + (next > 0 ? next : 1e9));
     }
-    if (gSensorsTimer) CFRunLoopTimerSetNextFireDate(gSensorsTimer, CFAbsoluteTimeGetCurrent() + (next > 0 ? next : 1e9));
 }
 
 static void reloadPrefs(void)
@@ -615,7 +622,12 @@ static void reconfigured(CGDirectDisplayID display, CGDisplayChangeSummaryFlags 
 {
     (void)display;
     (void)ctx;
-    if (!(flags & kCGDisplayBeginConfigurationFlag)) runPolicy();
+    if (!(flags & kCGDisplayBeginConfigurationFlag)) {
+        @autoreleasepool {
+            runPolicy();
+            sensorsTick();
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------------------------------- one-shot modes

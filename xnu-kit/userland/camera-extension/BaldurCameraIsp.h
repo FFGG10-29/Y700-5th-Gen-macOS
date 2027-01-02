@@ -559,111 +559,126 @@ static inline void baldurIspRenderBlocks(const BaldurIspRenderJob *job, uint32_t
 {
   const uint32_t dstW = job->dstW;
   const uint32_t dstH = job->dstH;
-  const uint32_t minS = job->useBilinear ? 1u : 2u;
-  const uint32_t maxSx = job->srcW - 1u - minS;
+  const uint32_t srcW = job->srcW;
+  const uint16_t *lin = job->lin;
+  const uint32_t effBayer = job->effBayer;
+  const int useBilinear = job->useBilinear;
+  const uint32_t minS = useBilinear ? 1u : 2u;
+  const uint32_t maxSx = srcW - 1u - minS;
   const uint32_t maxSy = job->srcH - 1u - minS;
   const uint8_t *lut = job->lut;
   const uint32_t mulR = job->mulR, mulG = job->mulG, mulB = job->mulB;
   const BaldurIspCcm ccm = job->ccm;
-  const int useBilinear = job->useBilinear;
   const uint64_t stepX = ((uint64_t)job->cropW << 20) / dstW;
   const uint64_t stepY = ((uint64_t)job->cropH << 20) / dstH;
   const uint64_t baseX = (uint64_t)job->cropX << 20;
   uint64_t yPos = ((uint64_t)job->cropY << 20) + (uint64_t)(by0 * 2u) * stepY;
 
-  for (uint32_t by = by0; by < by1; ++by) {
-    const uint32_t oy0 = by * 2u;
-    const uint32_t oy1 = oy0 + 1u;
-    uint32_t sy0 = (uint32_t)(yPos >> 20);
-    yPos += stepY;
-    uint32_t sy1 = (uint32_t)(yPos >> 20);
-    yPos += stepY;
-    if (sy0 < minS) sy0 = minS; else if (sy0 > maxSy) sy0 = maxSy;
-    if (sy1 < minS) sy1 = minS; else if (sy1 > maxSy) sy1 = maxSy;
+#define BALDUR_ISP_420V_BODY(SAMPLE_FN)                                                                          \
+  for (uint32_t by = by0; by < by1; ++by) {                                                                      \
+    const uint32_t oy0 = by * 2u;                                                                                \
+    const uint32_t oy1 = oy0 + 1u;                                                                               \
+    uint32_t sy0 = (uint32_t)(yPos >> 20);                                                                       \
+    yPos += stepY;                                                                                               \
+    uint32_t sy1 = (uint32_t)(yPos >> 20);                                                                       \
+    yPos += stepY;                                                                                               \
+    if (sy0 < minS) sy0 = minS; else if (sy0 > maxSy) sy0 = maxSy;                                               \
+    if (sy1 < minS) sy1 = minS; else if (sy1 > maxSy) sy1 = maxSy;                                               \
+    uint64_t xPos = baseX;                                                                                       \
+    uint8_t *yRow0 = job->plane0 + (size_t)oy0 * job->stride0;                                                   \
+    uint8_t *yRow1 = job->plane0 + (size_t)oy1 * job->stride0;                                                   \
+    uint8_t *uvRow = job->plane1 + (size_t)by * job->stride1;                                                    \
+    for (uint32_t bx = 0; bx < dstW / 2u; ++bx) {                                                                \
+      const uint32_t ox0 = bx * 2u;                                                                              \
+      const uint32_t ox1 = ox0 + 1u;                                                                             \
+      uint32_t sx0 = (uint32_t)(xPos >> 20);                                                                     \
+      xPos += stepX;                                                                                             \
+      uint32_t sx1 = (uint32_t)(xPos >> 20);                                                                     \
+      xPos += stepX;                                                                                             \
+      if (sx0 < minS) sx0 = minS; else if (sx0 > maxSx) sx0 = maxSx;                                             \
+      if (sx1 < minS) sx1 = minS; else if (sx1 > maxSx) sx1 = maxSx;                                             \
+      uint32_t rSum = 0, gSum = 0, bSum = 0;                                                                     \
+      const uint32_t sxs[4] = {sx0, sx1, sx0, sx1};                                                              \
+      const uint32_t sys[4] = {sy0, sy0, sy1, sy1};                                                              \
+      uint8_t yv[4];                                                                                             \
+      for (unsigned k = 0; k < 4u; ++k) {                                                                        \
+        uint32_t lr, lg, lb;                                                                                     \
+        uint8_t r8, g8, b8;                                                                                      \
+        SAMPLE_FN(lin, srcW, sxs[k], sys[k], effBayer, &lr, &lg, &lb);                                           \
+        baldurIspShadePixelCcm(lr, lg, lb, mulR, mulG, mulB, &ccm, lut, &r8, &g8, &b8);                          \
+        rSum += r8;                                                                                              \
+        gSum += g8;                                                                                              \
+        bSum += b8;                                                                                              \
+        const int32_t yVal = ((47 * (int32_t)r8 + 157 * (int32_t)g8 + 16 * (int32_t)b8 + 128) >> 8) + 16;        \
+        yv[k] = baldurIspClampU8(yVal, 16, 235);                                                                 \
+      }                                                                                                          \
+      yRow0[ox0] = yv[0];                                                                                        \
+      yRow0[ox1] = yv[1];                                                                                        \
+      yRow1[ox0] = yv[2];                                                                                        \
+      yRow1[ox1] = yv[3];                                                                                        \
+      const int32_t ra = (int32_t)((rSum + 2u) >> 2);                                                            \
+      const int32_t ga = (int32_t)((gSum + 2u) >> 2);                                                            \
+      const int32_t ba = (int32_t)((bSum + 2u) >> 2);                                                            \
+      const int32_t cb = ((-26 * ra - 86 * ga + 112 * ba + 128) >> 8) + 128;                                     \
+      const int32_t cr = ((112 * ra - 102 * ga - 10 * ba + 128) >> 8) + 128;                                     \
+      uvRow[ox0] = baldurIspClampU8(cb, 16, 240);                                                                \
+      uvRow[ox1] = baldurIspClampU8(cr, 16, 240);                                                                \
+    }                                                                                                            \
+  }
 
-    uint64_t xPos = baseX;
-    if (job->is420v) {
-      uint8_t *yRow0 = job->plane0 + (size_t)oy0 * job->stride0;
-      uint8_t *yRow1 = job->plane0 + (size_t)oy1 * job->stride0;
-      uint8_t *uvRow = job->plane1 + (size_t)by * job->stride1;
+#define BALDUR_ISP_BGRA_BODY(SAMPLE_FN)                                                                          \
+  for (uint32_t by = by0; by < by1; ++by) {                                                                      \
+    const uint32_t oy0 = by * 2u;                                                                                \
+    const uint32_t oy1 = oy0 + 1u;                                                                               \
+    uint32_t sy0 = (uint32_t)(yPos >> 20);                                                                       \
+    yPos += stepY;                                                                                               \
+    uint32_t sy1 = (uint32_t)(yPos >> 20);                                                                       \
+    yPos += stepY;                                                                                               \
+    if (sy0 < minS) sy0 = minS; else if (sy0 > maxSy) sy0 = maxSy;                                               \
+    if (sy1 < minS) sy1 = minS; else if (sy1 > maxSy) sy1 = maxSy;                                               \
+    uint64_t xPos = baseX;                                                                                       \
+    uint8_t *row0 = job->plane0 + (size_t)oy0 * job->stride0;                                                    \
+    uint8_t *row1 = job->plane0 + (size_t)oy1 * job->stride0;                                                    \
+    for (uint32_t bx = 0; bx < dstW / 2u; ++bx) {                                                                \
+      const uint32_t ox0 = bx * 2u;                                                                              \
+      const uint32_t ox1 = ox0 + 1u;                                                                             \
+      uint32_t sx0 = (uint32_t)(xPos >> 20);                                                                     \
+      xPos += stepX;                                                                                             \
+      uint32_t sx1 = (uint32_t)(xPos >> 20);                                                                     \
+      xPos += stepX;                                                                                             \
+      if (sx0 < minS) sx0 = minS; else if (sx0 > maxSx) sx0 = maxSx;                                             \
+      if (sx1 < minS) sx1 = minS; else if (sx1 > maxSx) sx1 = maxSx;                                             \
+      const uint32_t sxs[4] = {sx0, sx1, sx0, sx1};                                                              \
+      const uint32_t sys[4] = {sy0, sy0, sy1, sy1};                                                              \
+      uint8_t *dsts[4] = {row0 + ox0 * 4u, row0 + ox1 * 4u, row1 + ox0 * 4u, row1 + ox1 * 4u};                   \
+      for (unsigned k = 0; k < 4u; ++k) {                                                                        \
+        uint32_t lr, lg, lb;                                                                                     \
+        uint8_t r8, g8, b8;                                                                                      \
+        SAMPLE_FN(lin, srcW, sxs[k], sys[k], effBayer, &lr, &lg, &lb);                                           \
+        baldurIspShadePixelCcm(lr, lg, lb, mulR, mulG, mulB, &ccm, lut, &r8, &g8, &b8);                          \
+        dsts[k][0] = b8;                                                                                         \
+        dsts[k][1] = g8;                                                                                         \
+        dsts[k][2] = r8;                                                                                         \
+        dsts[k][3] = 255u;                                                                                       \
+      }                                                                                                          \
+    }                                                                                                            \
+  }
 
-      for (uint32_t bx = 0; bx < dstW / 2u; ++bx) {
-        const uint32_t ox0 = bx * 2u;
-        const uint32_t ox1 = ox0 + 1u;
-        uint32_t sx0 = (uint32_t)(xPos >> 20);
-        xPos += stepX;
-        uint32_t sx1 = (uint32_t)(xPos >> 20);
-        xPos += stepX;
-        if (sx0 < minS) sx0 = minS; else if (sx0 > maxSx) sx0 = maxSx;
-        if (sx1 < minS) sx1 = minS; else if (sx1 > maxSx) sx1 = maxSx;
-
-        uint32_t rSum = 0, gSum = 0, bSum = 0;
-        const uint32_t sxs[4] = {sx0, sx1, sx0, sx1};
-        const uint32_t sys[4] = {sy0, sy0, sy1, sy1};
-        uint8_t yv[4];
-
-        for (unsigned k = 0; k < 4u; ++k) {
-          uint32_t lr, lg, lb;
-          uint8_t r8, g8, b8;
-          if (useBilinear)
-            baldurIspSampleRgbBilinear(job->lin, job->srcW, sxs[k], sys[k], job->effBayer, &lr, &lg, &lb);
-          else
-            baldurIspSampleRgb(job->lin, job->srcW, sxs[k], sys[k], job->effBayer, &lr, &lg, &lb);
-          baldurIspShadePixelCcm(lr, lg, lb, mulR, mulG, mulB, &ccm, lut, &r8, &g8, &b8);
-          rSum += r8;
-          gSum += g8;
-          bSum += b8;
-          // BT.709 video-range Y [16..235]: 0.182586*R + 0.614231*G + 0.062007*B + 16
-          const int32_t yVal = ((47 * (int32_t)r8 + 157 * (int32_t)g8 + 16 * (int32_t)b8 + 128) >> 8) + 16;
-          yv[k] = baldurIspClampU8(yVal, 16, 235);
-        }
-
-        yRow0[ox0] = yv[0];
-        yRow0[ox1] = yv[1];
-        yRow1[ox0] = yv[2];
-        yRow1[ox1] = yv[3];
-
-        const int32_t ra = (int32_t)((rSum + 2u) >> 2);
-        const int32_t ga = (int32_t)((gSum + 2u) >> 2);
-        const int32_t ba = (int32_t)((bSum + 2u) >> 2);
-        // BT.709 video-range Cb/Cr [16..240] (zero-sum rows so neutral gray maps cleanly to 128)
-        const int32_t cb = ((-26 * ra - 86 * ga + 112 * ba + 128) >> 8) + 128;
-        const int32_t cr = ((112 * ra - 102 * ga - 10 * ba + 128) >> 8) + 128;
-        uvRow[ox0] = baldurIspClampU8(cb, 16, 240);
-        uvRow[ox1] = baldurIspClampU8(cr, 16, 240);
-      }
+  if (job->is420v) {
+    if (useBilinear) {
+      BALDUR_ISP_420V_BODY(baldurIspSampleRgbBilinear)
     } else {
-      uint8_t *row0 = job->plane0 + (size_t)oy0 * job->stride0;
-      uint8_t *row1 = job->plane0 + (size_t)oy1 * job->stride0;
-      for (uint32_t bx = 0; bx < dstW / 2u; ++bx) {
-        const uint32_t ox0 = bx * 2u;
-        const uint32_t ox1 = ox0 + 1u;
-        uint32_t sx0 = (uint32_t)(xPos >> 20);
-        xPos += stepX;
-        uint32_t sx1 = (uint32_t)(xPos >> 20);
-        xPos += stepX;
-        if (sx0 < minS) sx0 = minS; else if (sx0 > maxSx) sx0 = maxSx;
-        if (sx1 < minS) sx1 = minS; else if (sx1 > maxSx) sx1 = maxSx;
-
-        const uint32_t sxs[4] = {sx0, sx1, sx0, sx1};
-        const uint32_t sys[4] = {sy0, sy0, sy1, sy1};
-        uint8_t *dsts[4] = {row0 + ox0 * 4u, row0 + ox1 * 4u, row1 + ox0 * 4u, row1 + ox1 * 4u};
-        for (unsigned k = 0; k < 4u; ++k) {
-          uint32_t lr, lg, lb;
-          uint8_t r8, g8, b8;
-          if (useBilinear)
-            baldurIspSampleRgbBilinear(job->lin, job->srcW, sxs[k], sys[k], job->effBayer, &lr, &lg, &lb);
-          else
-            baldurIspSampleRgb(job->lin, job->srcW, sxs[k], sys[k], job->effBayer, &lr, &lg, &lb);
-          baldurIspShadePixelCcm(lr, lg, lb, mulR, mulG, mulB, &ccm, lut, &r8, &g8, &b8);
-          dsts[k][0] = b8;
-          dsts[k][1] = g8;
-          dsts[k][2] = r8;
-          dsts[k][3] = 255u;
-        }
-      }
+      BALDUR_ISP_420V_BODY(baldurIspSampleRgb)
+    }
+  } else {
+    if (useBilinear) {
+      BALDUR_ISP_BGRA_BODY(baldurIspSampleRgbBilinear)
+    } else {
+      BALDUR_ISP_BGRA_BODY(baldurIspSampleRgb)
     }
   }
+#undef BALDUR_ISP_420V_BODY
+#undef BALDUR_ISP_BGRA_BODY
 }
 
 #ifdef __APPLE__
@@ -817,29 +832,31 @@ static inline void baldurIspDenoiseBlocks(const BaldurIspDenoiseJob *job, uint32
       int32_t cr2d = cCr;
       if (innerUvY && bx >= 2u && bx + 2u < uvW) {
         int32_t sumCb = cCb * 4, sumCr = cCr * 4, wSum = 4;
-        // 12 diamond neighbors: 4 axial dist-1 (w=2), 4 diagonal dist-1 (w=1), 4 axial dist-2 (w=1).
-        const uint8_t *uPtrs[12] = {
-            uv0 + ox0 - 2u,  uv0 + ox0 + 2u,  uvM1 + ox0,      uvP1 + ox0,
-            uvM1 + ox0 - 2u, uvM1 + ox0 + 2u, uvP1 + ox0 - 2u, uvP1 + ox0 + 2u,
-            uv0 + ox0 - 4u,  uv0 + ox0 + 4u,  uvM2 + ox0,      uvP2 + ox0,
-        };
-        const uint8_t yVals[12] = {
-            s0[ox0 - 2u],  s0[ox0 + 2u],  yM1[ox0],      yP1[ox0],
-            yM1[ox0 - 2u], yM1[ox0 + 2u], yP1[ox0 - 2u], yP1[ox0 + 2u],
-            s0[ox0 - 4u],  s0[ox0 + 4u],  yM2[ox0],      yP2[ox0],
-        };
-        static const int32_t kDW[12] = {2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1};
-        for (int i = 0; i < 12; ++i) {
-          const int32_t nCb = uPtrs[i][0];
-          const int32_t nCr = uPtrs[i][1];
-          const int32_t ok = (int32_t)(baldurIspAbsI32(nCb - cCb) <= uvSpT) &
-                             (int32_t)(baldurIspAbsI32(nCr - cCr) <= uvSpT) &
-                             (int32_t)(baldurIspAbsI32((int32_t)yVals[i] - yc) <= uvYG);
-          const int32_t wt = ok ? kDW[i] : 0;
-          sumCb += nCb * wt;
-          sumCr += nCr * wt;
-          wSum += wt;
-        }
+        // Unrolled branchless 12-neighbor diamond (matching baldurIspSigmaY5; zero stack arrays or multiplies).
+#define BALDUR_ISP_UV_TAP(UPTR, YVAL, SHIFT)                                                                    \
+  do {                                                                                                          \
+    const int32_t nCb = (UPTR)[0];                                                                              \
+    const int32_t nCr = (UPTR)[1];                                                                              \
+    const int32_t ok = (int32_t)(baldurIspAbsI32(nCb - cCb) <= uvSpT) &                                         \
+                       (int32_t)(baldurIspAbsI32(nCr - cCr) <= uvSpT) &                                         \
+                       (int32_t)(baldurIspAbsI32((int32_t)(YVAL) - yc) <= uvYG);                                \
+    sumCb += ok ? (nCb << (SHIFT)) : 0;                                                                         \
+    sumCr += ok ? (nCr << (SHIFT)) : 0;                                                                         \
+    wSum += ok << (SHIFT);                                                                                      \
+  } while (0)
+        BALDUR_ISP_UV_TAP(uv0 + ox0 - 2u,  s0[ox0 - 2u],  1);
+        BALDUR_ISP_UV_TAP(uv0 + ox0 + 2u,  s0[ox0 + 2u],  1);
+        BALDUR_ISP_UV_TAP(uvM1 + ox0,      yM1[ox0],      1);
+        BALDUR_ISP_UV_TAP(uvP1 + ox0,      yP1[ox0],      1);
+        BALDUR_ISP_UV_TAP(uvM1 + ox0 - 2u, yM1[ox0 - 2u], 0);
+        BALDUR_ISP_UV_TAP(uvM1 + ox0 + 2u, yM1[ox0 + 2u], 0);
+        BALDUR_ISP_UV_TAP(uvP1 + ox0 - 2u, yP1[ox0 - 2u], 0);
+        BALDUR_ISP_UV_TAP(uvP1 + ox0 + 2u, yP1[ox0 + 2u], 0);
+        BALDUR_ISP_UV_TAP(uv0 + ox0 - 4u,  s0[ox0 - 4u],  0);
+        BALDUR_ISP_UV_TAP(uv0 + ox0 + 4u,  s0[ox0 + 4u],  0);
+        BALDUR_ISP_UV_TAP(uvM2 + ox0,      yM2[ox0],      0);
+        BALDUR_ISP_UV_TAP(uvP2 + ox0,      yP2[ox0],      0);
+#undef BALDUR_ISP_UV_TAP
         const int32_t inv = (int32_t)kRecipQ15[wSum];
         cb2d = (sumCb * inv + 16384) >> 15;
         cr2d = (sumCr * inv + 16384) >> 15;

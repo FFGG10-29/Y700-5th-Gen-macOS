@@ -1,6 +1,7 @@
 #!/usr/bin/osascript -l JavaScript
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Zero-CLT built-in display refresh rate switcher using macOS CoreGraphics via JXA.
-// Usage: baldur-set-hz [60|90|120|165]  (no args queries current mode)
+// Usage: baldur-set-hz [60|90|120|165] [--check]  (no args queries current mode, --check only matches)
 ObjC.import('CoreGraphics');
 ObjC.import('AppKit');
 ObjC.import('Foundation');
@@ -34,16 +35,22 @@ function run(argv) {
   if (!argv || argv.length < 1) {
     return "CURRENT " + cw + "x" + ch + " (px " + cpw + "x" + cph + ") @ " + curHz.toFixed(1) + "Hz";
   }
+  if (argv[0] === "--status") {
+    var asleep = $.CGDisplayIsAsleep(d) ? 1 : 0;
+    return "DISPLAY_ASLEEP=" + asleep + "\nCURRENT_HZ=" + curHz.toFixed(1) +
+           "\nMODE=" + cw + "x" + ch + " (px " + cpw + "x" + cph + ")";
+  }
   var targetHz = parseInt(argv[0], 10);
   if (isNaN(targetHz) || targetHz < 30 || targetHz > 240) {
-    console.log("Usage: baldur-set-hz [60|90|120|165]");
+    console.log("Usage: baldur-set-hz [--status|60|90|120|165]");
     $.exit(2);
   }
   if (Math.abs(curHz - targetHz) < 0.5) {
     return "ALREADY " + curHz.toFixed(1) + "Hz (" + cw + "x" + ch + " px " + cpw + "x" + cph + ")";
   }
 
-  var opts = $.NSDictionary.dictionaryWithObjectForKey($.NSNumber.numberWithBool(true), $('kCGDisplayResolution'));
+  // The CFString value differs from the symbol name. The literal omits HiDPI duplicates.
+  var opts = $.NSDictionary.dictionaryWithObjectForKey($.NSNumber.numberWithBool(true), ObjC.castRefToObject($.kCGDisplayShowDuplicateLowResolutionModes));
   var modes = $.CGDisplayCopyAllDisplayModes(d, opts);
   if (!modes) $.exit(1);
   var arr = ObjC.castRefToObject(modes);
@@ -52,12 +59,11 @@ function run(argv) {
   var bestHz = 0;
   for (var i = 0; i < arr.count; i++) {
     var mo = arr.objectAtIndex(i);
-    var desc = ObjC.unwrap(mo.description);
-    var mw = Number((desc.match(/\bWidth = (\d+)/) || [])[1]);
-    var mh = Number((desc.match(/\bHeight = (\d+)/) || [])[1]);
-    var mpw = Number((desc.match(/kCGDisplayPixelsWide = (\d+)/) || [])[1]);
-    var mph = Number((desc.match(/kCGDisplayPixelsHigh = (\d+)/) || [])[1]);
-    var hz = Number((desc.match(/\bRefreshRate = ([0-9.]+)/) || [])[1]);
+    var mw = Number($.CGDisplayModeGetWidth(mo));
+    var mh = Number($.CGDisplayModeGetHeight(mo));
+    var mpw = Number($.CGDisplayModeGetPixelWidth(mo));
+    var mph = Number($.CGDisplayModeGetPixelHeight(mo));
+    var hz = Number($.CGDisplayModeGetRefreshRate(mo));
     if (mw !== cw || mh !== ch || mpw !== cpw || mph !== cph) continue;
     var diff = Math.abs(hz - targetHz);
     if (diff < bestDiff) {
@@ -70,6 +76,7 @@ function run(argv) {
     console.log("No matching " + targetHz + "Hz mode for " + cw + "x" + ch + " (px " + cpw + "x" + cph + ")");
     $.exit(3);
   }
+  if (argv[1] === "--check") return "MATCH " + bestHz + "Hz at " + cw + "x" + ch + " px " + cpw + "x" + cph;
   var cfgRef = Ref();
   var e1 = Number($.CGBeginDisplayConfiguration(cfgRef));
   if (e1 !== 0) {
@@ -87,6 +94,12 @@ function run(argv) {
   if (e3 !== 0) {
     console.log("CGCompleteDisplayConfiguration failed: " + e3);
     $.exit(4);
+  }
+  $.NSThread.sleepForTimeInterval(0.4);
+  var actual = $.CGDisplayCopyDisplayMode(d);
+  if (!actual || Math.abs(Number($.CGDisplayModeGetRefreshRate(actual)) - targetHz) > 0.5) {
+    console.log("CoreGraphics readback failed for " + targetHz + "Hz");
+    $.exit(5);
   }
   return "SET " + cw + "x" + ch + " (px " + cpw + "x" + cph + ") @ " + curHz.toFixed(1) + "Hz -> " + bestHz.toFixed(1) + "Hz";
 }

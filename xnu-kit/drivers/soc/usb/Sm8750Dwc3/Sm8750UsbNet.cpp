@@ -320,14 +320,18 @@ void netThread(void *arg, wait_result_t)
     matching->release();
   }
   gNet = publish(owner);
-  bool named = false, first = true;
+  bool named = false, first = true, pendingStats = false;
   uint64_t reported = 0, last[3] = {};
   for (;;) {
     IOLockLock(gNetLock);
     if (!gFromHost.used() && !gLinkChanged && !(gNet && gTxGate.needsService()) && !first) {
-      uint64_t deadline = 0;
-      clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
-      IOLockSleepDeadline(gNetLock, &gFromHost, deadline, THREAD_UNINT);
+      if (gLinkUp || !named || pendingStats) {
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
+        IOLockSleepDeadline(gNetLock, &gFromHost, deadline, THREAD_UNINT);
+      } else {
+        IOLockSleep(gNetLock, &gFromHost, THREAD_UNINT);
+      }
     }
     const bool changed = gLinkChanged || first, up = gLinkUp;
     const bool serviceTx = gTxGate.needsService();
@@ -355,9 +359,11 @@ void netThread(void *arg, wait_result_t)
     }
     const uint64_t now = nowNs(), sum[3] = {gCount.sent + gCount.sendDrops, gCount.received + gCount.receiveDrops + gCount.notUp,
                                             gGadget ? uint64_t(gGadget->ntbErrors) + gGadget->badDatagrams + gGadget->rxDrops : 0};
-    if ((sum[0] != last[0] || sum[1] != last[1] || sum[2] != last[2]) && now - reported > 10000000000ull) {
+    pendingStats = (sum[0] != last[0] || sum[1] != last[1] || sum[2] != last[2]);
+    if (pendingStats && now - reported > 10000000000ull) {
       reported = now;
       for (unsigned i = 0; i < 3; ++i) last[i] = sum[i];
+      pendingStats = false;
       char line[512];
       counts(line, sizeof line);
       baldur_log::logLine("Sm8750Dwc3: net: ", line);

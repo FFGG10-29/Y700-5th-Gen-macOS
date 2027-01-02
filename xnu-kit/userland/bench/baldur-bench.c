@@ -121,6 +121,16 @@ static void *cpu_work(void *arg) {
     return NULL;
 }
 
+#ifdef __APPLE__
+static void cpu_phase_marker(const char *phase, unsigned workers) {
+    const char *enabled = getenv("BALDUR_BENCH_PHASE_MARKERS");
+    if (!enabled || strcmp(enabled, "1")) return;
+    fprintf(stderr, "{\"phase\":\"%s\",\"workers\":%u,\"capture_ns\":%llu}\n",
+            phase, workers, (unsigned long long)clock_gettime_nsec_np(CLOCK_MONOTONIC));
+    fflush(stderr);
+}
+#endif
+
 static int cmd_cpu(unsigned n, double seconds) {
     pthread_t *threads = (pthread_t *)calloc(n, sizeof(*threads));
     struct cpu_worker *workers = (struct cpu_worker *)calloc(n, sizeof(*workers));
@@ -140,6 +150,9 @@ static int cmd_cpu(unsigned n, double seconds) {
     cpu_go = 1;
     pthread_cond_broadcast(&cpu_cond);
     pthread_mutex_unlock(&cpu_lock);
+#ifdef __APPLE__
+    cpu_phase_marker("start", n);
+#endif
     uint64_t blocks = 0, checksum = 0;
     for (unsigned i = 0; i < n; ++i) {
         pthread_join(threads[i], NULL);
@@ -147,6 +160,9 @@ static int cmd_cpu(unsigned n, double seconds) {
         checksum ^= workers[i].checksum;
     }
     double elapsed = now_sec() - start;
+#ifdef __APPLE__
+    cpu_phase_marker("end", n);
+#endif
     printf("threads=%u seconds=%.6f score_Miterations_s=%.6f checksum=%016llx\n",
            n, elapsed, (double)blocks * 65536.0 / elapsed / 1e6, (unsigned long long)checksum);
     free(threads);
@@ -1275,12 +1291,89 @@ static void read_linux_time_in_state(const char *path, LinuxStateTable *t) {
 }
 #endif
 
+#ifdef __APPLE__
+#include "BenchTelemetry.h"
+
+static const struct { const char *key, *source; } bench_metrics[BENCH_METRIC_COUNT] = {
+    [BENCH_REFRESH] = {"refresh_uptime_ms", "BaldurPower.LastRefreshUptimeMS"},
+    [BENCH_TEMP] = {"pack_temp_mc", "BaldurPower.PackTemperatureCentiC"},
+    [BENCH_CURRENT] = {"net_charge_current_ua", "BaldurPower.NetChargeCurrentUA"},
+    [BENCH_EXTERNAL] = {"external_online", "BaldurPower.ExternalOnline"},
+    [BENCH_APPLE_RAW] = {"apple_raw_external_connected", "AppleSmartBattery.AppleRawExternalConnected"},
+    [BENCH_APPLE_POLICY] = {"external_connected", "AppleSmartBattery.ExternalConnected"},
+    [BENCH_EXTERNAL_CONFLICT] = {"raw_external_conflict", "BaldurPower.ExternalOnline / AppleSmartBattery.AppleRawExternalConnected"},
+    [BENCH_GPU_UP] = {"gpu_up", "AGXAccelerator.BaldurGpuUp"},
+    [BENCH_GPU_GX] = {"gpu_gx_on", "AGXAccelerator.BaldurGpuGxOn"},
+    [BENCH_GPU_REQUEST] = {"gpu_requested_mhz", "AGXAccelerator.BaldurGpuFreqMhz"},
+    [BENCH_GPU_ACTIVE] = {"gpu_active_mhz", "AGXAccelerator.BaldurGpuFreqMhz"},
+    [BENCH_GPU_BUSY] = {"gpu_busy_pct", "AGXAccelerator.BaldurGpuBusyPct"},
+    [BENCH_GPU_IFPC] = {"gpu_ifpc_enabled", "AGXAccelerator.BaldurGpuIfpc"},
+    [BENCH_GPU_IFPC_PCT] = {"gpu_ifpc_pct", "AGXAccelerator.BaldurGpuIfpcPct"},
+    [BENCH_GPU_STALLS] = {"gpu_stalls_delta", "AGXAccelerator.BaldurGpuStalls"},
+    [BENCH_GPU_FAULTS] = {"gpu_smmu_faults_delta", "AGXAccelerator.BaldurGpuSmmuFaults"},
+};
+
+static CFDictionaryRef benchReadTable(const char *service) {
+    io_service_t node = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(service));
+    if (!node) return NULL;
+    CFMutableDictionaryRef table = NULL;
+    kern_return_t result = IORegistryEntryCreateCFProperties(node, &table, kCFAllocatorDefault, 0);
+    IOObjectRelease(node);
+    if (result == KERN_SUCCESS) return table;
+    if (table) CFRelease(table);
+    return NULL;
+}
+
+static BenchValue benchProperty(const void *table, const char *key, bool boolean) {
+    if (!table) return benchReject(BENCH_MISSING);
+    CFStringRef name = CFStringCreateWithCString(NULL, key, kCFStringEncodingUTF8);
+    if (!name) return benchReject(BENCH_MISSING);
+    CFTypeRef property = CFDictionaryGetValue(table, name);
+    CFRelease(name);
+    if (!property) return benchReject(BENCH_MISSING);
+    CFTypeID type = CFGetTypeID(property);
+    if (boolean && type == CFBooleanGetTypeID()) return (BenchValue){CFBooleanGetValue(property), BENCH_OK};
+    int64_t value;
+    // CFNumber's signed 64-bit conversion interprets the producer's two's-complement payload.
+    if (!boolean && type == CFNumberGetTypeID() && !CFNumberIsFloatType(property) &&
+        CFNumberGetValue(property, kCFNumberSInt64Type, &value)) return (BenchValue){value, BENCH_OK};
+    return benchReject(BENCH_TYPE);
+}
+
+static void benchPrintValue(const char *prefix, BenchMetric metric, BenchValue value) {
+    printf("%s\"%s\": ", prefix, bench_metrics[metric].key);
+    if (value.reason == BENCH_OK) printf("%lld", (long long)value.value);
+    else printf("null");
+}
+
+static void benchPrintMetrics(const BenchTelemetry *state) {
+    printf("  ],\n  \"repeated_refresh_markers\": %u,\n  \"metrics\": {\n", state->repeated_refresh_markers);
+    for (unsigned i = 0; i < BENCH_METRIC_COUNT; ++i) {
+        unsigned valid = state->count[i][BENCH_OK];
+        printf("    \"%s\": {\"source\": \"%s\", \"attempts\": %u, \"valid\": %u, \"invalid\": %u, \"reasons\": {",
+               bench_metrics[i].key, bench_metrics[i].source, state->attempts, valid, state->attempts - valid);
+        const char *sep = "";
+        for (unsigned j = 0; j < BENCH_REASON_COUNT; ++j) {
+            if (j == BENCH_OK || !state->count[i][j]) continue;
+            printf("%s\"%s\": %u", sep, bench_reasons[j], state->count[i][j]);
+            sep = ", ";
+        }
+        printf("}}%s\n", i + 1 == BENCH_METRIC_COUNT ? "" : ",");
+    }
+    printf("  },\n");
+}
+#endif
+
 static int cmd_telemetry(unsigned seconds) {
     if (seconds == 0) seconds = 1;
+#ifdef __APPLE__
+    double *batt_ma = NULL, *gpu_mhz = NULL;
+#else
     double *batt_ma = (double *)calloc(seconds + 1, sizeof(double));
     double *gpu_mhz = (double *)calloc(seconds + 1, sizeof(double));
     size_t n_batt = 0, n_gpu = 0;
     int64_t start_temp_mc = 0, end_temp_mc = 0, batt_pct = -1, batt_mv = -1;
+#endif
 
 #ifdef __APPLE__
     uint32_t lv0[32] = {0}, lv1[32] = {0};
@@ -1289,35 +1382,41 @@ static int cmd_telemetry(unsigned seconds) {
     size_t n1 = ioreg_u32_data("Sm8750Thermal", "cpu1-levels-khz", lv1, 32);
     size_t m0a = ioreg_u64_array("Sm8750Thermal", "cpu0-residency-ms", r0_a, 32);
     size_t m1a = ioreg_u64_array("Sm8750Thermal", "cpu1-residency-ms", r1_a, 32);
-    int64_t t_deci = 0;
-    if (ioreg_num("AppleSmartBattery", "Temperature", &t_deci) == 0) start_temp_mc = t_deci * 100;
-
+    mach_timebase_info_data_t timebase;
+    if (mach_timebase_info(&timebase) != KERN_SUCCESS) timebase.denom = 0;
+    BenchTelemetry state = {0};
+    BenchValue first = {0}, last = {0};
+    printf("{\n  \"platform\": \"macos\", \"seconds\": %u,\n  \"samples\": [\n", seconds);
     for (unsigned s = 0; s <= seconds; ++s) {
-        int64_t ua = 0, ma = 0;
-        if (ioreg_num("BaldurPower", "NetChargeCurrentUA", &ua) == 0) {
-            batt_ma[n_batt++] = (double)ua / 1000.0;
-        } else if (ioreg_num("AppleSmartBattery", "InstantAmperage", &ma) == 0) {
-            batt_ma[n_batt++] = (double)ma;
-        }
-        int64_t pct = 0, mv = 0;
-        if (ioreg_num("AppleSmartBattery", "CurrentCapacity", &pct) == 0) batt_pct = pct;
-        if (ioreg_num("AppleSmartBattery", "Voltage", &mv) == 0) batt_mv = mv;
+        CFDictionaryRef power = benchReadTable("BaldurPower");
+        uint64_t capture = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        int64_t uptime_ms = timebase.denom ? (int64_t)((__uint128_t)mach_absolute_time() *
+                                                      timebase.numer / timebase.denom / 1000000u) : -1;
+        CFDictionaryRef apple = benchReadTable("AppleSmartBattery");
+        uint64_t apple_capture = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        CFDictionaryRef gpu = benchReadTable("AGXAccelerator");
+        uint64_t gpu_capture = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        BenchValue sample[BENCH_METRIC_COUNT];
+        benchSample(&state, benchProperty, power, apple, gpu, uptime_ms, sample);
+        if (power) CFRelease(power);
+        if (apple) CFRelease(apple);
+        if (gpu) CFRelease(gpu);
+        last = sample[BENCH_TEMP];
+        if (!s) first = last;
+        printf("    {\"capture_ns\": %llu, \"apple_capture_ns\": %llu, \"gpu_capture_ns\": %llu",
+               (unsigned long long)capture, (unsigned long long)apple_capture, (unsigned long long)gpu_capture);
+        for (unsigned i = 0; i < BENCH_METRIC_COUNT; ++i) benchPrintValue(", ", i, sample[i]);
+        benchPrintValue(", \"supply_observations\": {", BENCH_APPLE_RAW, state.apple_raw);
+        benchPrintValue(", ", BENCH_APPLE_POLICY, state.apple_policy);
+        benchPrintValue(", ", BENCH_EXTERNAL_CONFLICT, state.raw_conflict);
+        printf("}}%s\n", s < seconds ? "," : "");
         if (s < seconds) sleep_ms_exact(1000);
     }
 
     size_t m0b = ioreg_u64_array("Sm8750Thermal", "cpu0-residency-ms", r0_b, 32);
     size_t m1b = ioreg_u64_array("Sm8750Thermal", "cpu1-residency-ms", r1_b, 32);
-    if (ioreg_num("AppleSmartBattery", "Temperature", &t_deci) == 0) end_temp_mc = t_deci * 100;
-
-    BaldurDist db;
-    baldurComputeDist(batt_ma, n_batt, &db);
-    printf("{\n");
-    printf("  \"platform\": \"macos\", \"seconds\": %u,\n", seconds);
-    printf("  \"battery\": {\"capacity_pct\": %lld, \"voltage_mv\": %lld, \"start_temp_c\": %.1f, \"end_temp_c\": %.1f, "
-           "\"current_ma_median\": %.2f, \"current_ma_mean\": %.2f, \"samples\": %zu},\n",
-           (long long)batt_pct, (long long)batt_mv,
-           (double)start_temp_mc / 1000.0, (double)end_temp_mc / 1000.0,
-           db.p50, db.mean, db.n);
+    benchPrintMetrics(&state);
+    benchPrintBattery(stdout, first, last);
     printf("  \"cpu_residency_ms\": {\n");
     for (unsigned d = 0; d < 2; ++d) {
         uint32_t *lv = d ? lv1 : lv0;
@@ -1336,8 +1435,6 @@ static int cmd_telemetry(unsigned seconds) {
         printf("}%s\n", d == 0 ? "," : "");
     }
     printf("  }\n}\n");
-    (void)gpu_mhz;
-    (void)n_gpu;
 #else
     glob_t policies = {0};
     glob("/sys/devices/system/cpu/cpufreq/policy*/stats/time_in_state", 0, NULL, &policies);

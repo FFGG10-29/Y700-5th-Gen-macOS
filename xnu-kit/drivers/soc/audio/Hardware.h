@@ -45,6 +45,7 @@ void dmaClean(void *address, unsigned bytes);
 void dmaInvalidate(void *address, unsigned bytes);
 bool ampsProbe();
 bool ampsProbeReadOnly();
+void ampsQuiesce();
 void ampsSetAttenuation(unsigned atten);
 unsigned ampsAttenuation();
 void ampsReportDiagnostics(void *ioService);

@@ -2,7 +2,29 @@
 // Origin: https://github.com/xuqian-git/UniXNU-erhai @ c18858bb442308cd6ed5dcf8539fb82e8ecb8fb1, drivers/NativeUfs/SmmuTakeover.h
 // qian, 2026-10-23: NativeUfs: baldur UFS reads work (identity stage-1 SMMU context, Hibern8 exit)
 // Plan before any SMMU write. Interface register facts: ARM SMMUv2.
+#include <stdint.h>
 #include "Baldur.h"
+
+// Stage-1 CBAR values (ARM SMMUv2 SMMU_CBARn, TYPE=0b01 Stage 1 with Stage 2 bypass):
+// - kUfsSmmuCbarBypass (0x10000): MEMATTR=0 (Device), overrides Stage-1 WB-IS so DMA does not snoop CPU caches.
+// - kUfsSmmuCbarStage1 (0x1f300): MEMATTR=0xf (WB), BPSHCFG=3 (NSH), leaves Stage-1 WB-IS PTE attributes in force
+//   so a dma-coherent UFS controller snoops CPU caches (Linux arm-smmu.c arm_smmu_write_context_bank).
+static constexpr uint32_t kUfsSmmuCbarBypass = 0x10000U;
+static constexpr uint32_t kUfsSmmuCbarStage1 = (1U << 16) | (0xfU << 12) | (3U << 8);
+static constexpr uint32_t kUfsSmmuSctlrIdentity = 0x67U;   // M | TRE | AFE | CFRE | CFIE, faults terminate
+static constexpr uint32_t kUfsSmmuMairWb = 0x0444ffU;      // attr0 WB-RWA, attr1 NC, attr2 Device
+static constexpr uint32_t kUfsSmmuFaults = 0xc00001feU;
+// Stage-1 1 GiB block descriptor: nG | AF | SH=IS | AP=RW | AttrIndx=0 (WB) | Block (0xf41).
+// nG (bit 11) tags TLB entries with the bank's private ASID so UFS never aliases other apps_smmu banks.
+static constexpr uint64_t kUfsSmmuBlockWbIs = (1ULL << 11) | (1ULL << 10) | (3ULL << 8) | (1ULL << 6) | 1ULL;
+
+// Boot-arg policy for native-ufs-coherent: absent or nonzero requests coherent DMA (subject to the mandatory
+// 6-read two-way runtime coherency probe); explicit 0 forces immediate software cache-maintenance fallback.
+static inline bool ufsCoherenceWantedValue(bool present, uint32_t value)
+{
+  return !present || value != 0U;
+}
+
 struct UfsSmmuPlan {
   unsigned slot = 0xffffffffU, bank = 0, pages = 0;
   uint32_t smr = 0, s2cr = 0;
@@ -136,5 +158,136 @@ static const char *attachUfsStream(const UfsSmmuPlan &p, uint16_t stream, Read r
   if (read(0x800 + 4 * p.slot) != (0x80000000U | stream) ||
       read(0xc00 + 4 * p.slot) != p.bank)
     return "SMMU stream mapping readback";
+  return nullptr;
+}
+
+// Check whether an 8-bit ASID is reserved (0) or currently held by any OTHER active context bank (SCTLR.M=1)
+// in TTBR0[63:48] (cb+0x24) or TTBR1[63:48] (cb+0x2c). apps_smmu banks share one ASID space.
+template <class Read>
+static bool ufsSmmuAsidInUse(unsigned pages, unsigned banks, unsigned bank, unsigned asid, Read read)
+{
+  const unsigned target = asid & 255U;
+  if (!target) return true;
+  for (unsigned b = 0; b < banks; ++b) {
+    if (b == bank) continue;
+    const unsigned cb = (pages + b) * 4096U;
+    if (!(read(cb) & 1U)) continue;
+    if (((read(cb + 0x24U) >> 16) & 255U) == target || ((read(cb + 0x2cU) >> 16) & 255U) == target) return true;
+  }
+  return false;
+}
+
+// Translations are kept under VMID and ASID, and this SMMU's banks share one ASID space (IDR0 has no private one).
+// Pick a non-zero 8-bit ASID not held by any other active bank: `bank` itself if free, else the next free value.
+// ASID 0 is never returned (0 = none free).
+template <class Read>
+static unsigned ufsSmmuFreeAsid(unsigned pages, unsigned banks, unsigned bank, Read read)
+{
+  uint32_t taken[8] = {1U};
+  for (unsigned b = 0; b < banks; ++b) {
+    const unsigned cb = (pages + b) * 4096U;
+    if (b == bank || !(read(cb) & 1U)) continue;
+    const uint32_t used[2] = {read(cb + 0x24U) >> 16, read(cb + 0x2cU) >> 16};
+    for (uint32_t asid : used) taken[(asid & 255U) >> 5] |= 1U << (asid & 31U);
+  }
+  for (unsigned i = 0; i < 256U; ++i) {
+    const unsigned asid = (bank + i) & 255U;
+    if (!((taken[asid >> 5] >> (asid & 31U)) & 1U)) return asid;
+  }
+  return 0U;
+}
+
+// Saved UFS Stage-1 SMMU context for S2idle suspend/resume verification/restoration and CBAR switching.
+struct UfsSmmuState {
+  bool valid = false;
+  uint16_t stream = 0;
+  unsigned slot = 0, bank = 0, pages = 0, banks = 0, asid = 0;
+  uint32_t cbar = kUfsSmmuCbarBypass, cba2r = 1U, tcr2 = 0, tcr = 0;
+  uint32_t mair0 = kUfsSmmuMairWb, sctlr = kUfsSmmuSctlrIdentity;
+  uint64_t tablePhys = 0;
+};
+
+// Verify that the UFS stream route, context bank registers, CBAR, table base, and private non-zero ASID
+// remain intact and unaliased against every other active bank.
+template <class Read>
+static bool verifyUfsSmmuState(const UfsSmmuState &st, Read read)
+{
+  if (!st.valid || !st.asid || st.asid >= 256U || !st.banks || st.bank >= st.banks) return false;
+  if (ufsSmmuAsidInUse(st.pages, st.banks, st.bank, st.asid, read)) return false;
+  if (read(0x800U + 4U * st.slot) != (0x80000000U | st.stream)) return false;
+  if (read(0xc00U + 4U * st.slot) != st.bank) return false;
+  if (read(0x1800U + 4U * st.bank) != st.cba2r) return false;
+  if (read(0x1000U + 4U * st.bank) != st.cbar) return false;
+  const unsigned cb = (st.pages + st.bank) * 4096U;
+  const uint32_t ttbr0Lo = static_cast<uint32_t>(st.tablePhys);
+  const uint32_t ttbr0Hi = static_cast<uint32_t>(st.tablePhys >> 32) | (st.asid << 16);
+  const uint32_t ttbr1Hi = st.asid << 16;
+  return read(cb + 0x00U) == st.sctlr &&
+         read(cb + 0x10U) == st.tcr2 &&
+         read(cb + 0x20U) == ttbr0Lo &&
+         read(cb + 0x24U) == ttbr0Hi &&
+         read(cb + 0x28U) == 0U &&
+         read(cb + 0x2cU) == ttbr1Hi &&
+         read(cb + 0x30U) == st.tcr &&
+         read(cb + 0x38U) == st.mair0;
+}
+
+// Re-program the saved UFS Stage-1 SMMU bank (with UFS queue stopped or idle), allocating a fresh non-zero ASID
+// via ufsSmmuFreeAsid() if the saved ASID is zero or was taken by another active bank during suspend.
+// `syncWait(statusOffset)` returns true when bit 0 clears within timeout.
+template <class Read, class Write, class SyncWait>
+static const char *restoreUfsSmmuState(UfsSmmuState &st, Read read, Write write, SyncWait syncWait)
+{
+  if (!st.valid || !st.banks || st.bank >= st.banks) return "SMMU state not initialized";
+  unsigned asid = st.asid;
+  if (!asid || asid >= 256U || ufsSmmuAsidInUse(st.pages, st.banks, st.bank, asid, read)) {
+    asid = ufsSmmuFreeAsid(st.pages, st.banks, st.bank, read);
+    if (!asid) return "no free SMMU ASID";
+  }
+  const unsigned cb = (st.pages + st.bank) * 4096U;
+  const uint32_t ttbr0Lo = static_cast<uint32_t>(st.tablePhys);
+  const uint32_t ttbr0Hi = static_cast<uint32_t>(st.tablePhys >> 32) | (asid << 16);
+  const uint32_t ttbr1Hi = asid << 16;
+  write(cb + 0x00U, 0U);
+  write(0x1800U + 4U * st.bank, st.cba2r);
+  write(0x1000U + 4U * st.bank, st.cbar);
+  write(cb + 0x10U, st.tcr2);
+  write(cb + 0x20U, ttbr0Lo);
+  write(cb + 0x24U, ttbr0Hi);
+  write(cb + 0x28U, 0U);
+  write(cb + 0x2cU, ttbr1Hi);
+  write(cb + 0x30U, st.tcr);
+  write(cb + 0x34U, 0U);
+  write(cb + 0x38U, st.mair0);
+  write(cb + 0x3cU, 0U);
+  const uint32_t fsr = read(cb + 0x58U);
+  if (fsr) write(cb + 0x58U, fsr);
+  write(cb + 0x618U, ~0U);
+  write(cb + 0x7f0U, ~0U);
+  if (!syncWait(cb + 0x7f4U)) return "context TLB sync timeout";
+  write(cb + 0x00U, st.sctlr);
+  write(0xc00U + 4U * st.slot, st.bank);
+  write(0x800U + 4U * st.slot, 0x80000000U | st.stream);
+  write(0x68U, ~0U);
+  write(0x70U, ~0U);
+  if (!syncWait(0x74U)) return "global TLB sync timeout";
+  st.asid = asid;
+  if (!verifyUfsSmmuState(st, read)) return "SMMU state readback mismatch";
+  return nullptr;
+}
+
+// Switch CBAR on the active UFS Stage-1 bank (queue must be stopped). Rolls back to the previous CBAR on rejection.
+template <class Read, class Write, class SyncWait>
+static const char *switchUfsSmmuCbar(UfsSmmuState &st, uint32_t newCbar, Read read, Write write, SyncWait syncWait)
+{
+  if (!st.valid) return "SMMU state not initialized";
+  const uint32_t savedCbar = st.cbar;
+  st.cbar = newCbar;
+  const char *err = restoreUfsSmmuState(st, read, write, syncWait);
+  if (err) {
+    st.cbar = savedCbar;
+    (void) restoreUfsSmmuState(st, read, write, syncWait);
+    return err;
+  }
   return nullptr;
 }

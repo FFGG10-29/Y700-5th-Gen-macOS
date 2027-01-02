@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Normalize line endings across project source, scripts, and configs.
+*.sh text eol=lf
+*.py text eol=lf
+*.c text eol=lf
+*.cpp text eol=lf
+*.h text eol=lf
+*.m text eol=lf
+*.mm text eol=lf
+*.swift text eol=lf
+*.md text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.prop text eol=lf
+Makefile text eol=lf
+tools/baldur-status/baldur-status-ctl text eol=lf
+tools/baldur-status/baldur-set-hz text eol=lf
+
+# Preserve patch context lines and vendor-exact checksummed files untouched.
+*.patch -whitespace
+firmware/baldur/vendor/SecParti.cfg -whitespace
+
+# Binary firmware, display assets, and device trees.
+*.rgb binary
+*.efi binary
+*.dtb binary

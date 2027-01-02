@@ -117,10 +117,10 @@ int main()
   Dp dp;
   CHECK(dpPlan(dp, arena, &rx));
   CHECK(kRxRefillEntries == 8192 && kRxMacBufEntries == 4096 && kRxErrDstEntries == 1024);
-  CHECK(kDpTclEntries == 512 && kDpTxCompEntries == 1024 && kDpReoEntries == 2048);
-  CHECK(kDpReoExcEntries == 128 && kDpRelEntries == 16384 && kDpIdleEntries == 32768 && kDpTxBuffers == 1023);
+  CHECK(kDpTclEntries == 512 && kDpTxCompEntries == 2048 && kDpReoEntries == 2048);
+  CHECK(kDpReoExcEntries == 128 && kDpRelEntries == 16384 && kDpIdleEntries == 32768 && kDpTxBuffers == 2047);
   CHECK(kDpLinkReturnEntries == 64 && dp.linkReturn.entries == 64 && dp.linkReturn.words == 8);
-  CHECK(httUsed == 17264640u && arena.used == 27260928u && arena.used < kDmaWindowBytesL5);
+  CHECK(httUsed == 17264640u && arena.used == 29358080u && arena.used < kDmaWindowBytesL5);
   CHECK(dp.planned && dp.linkDescs == kDpIdleEntries - 1);
   CHECK((dp.linkBus & 127) == 0);
   Chip chip;

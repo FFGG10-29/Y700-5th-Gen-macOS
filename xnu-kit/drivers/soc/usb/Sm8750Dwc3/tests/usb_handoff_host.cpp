@@ -54,6 +54,7 @@ int main()
   CHECK(handoffCoreFree(false, kHoOff));                                     // no Sm8750Dwc3: the core is ours
   CHECK(!handoffCoreFree(true, kHoOff) && !handoffCoreFree(true, kHoDevice) && !handoffCoreFree(true, kHoStarting));
   CHECK(handoffCoreFree(true, kHoReleased) && !handoffCoreFree(true, kHoFailed) && !handoffCoreFree(true, kHoUnsafe));
+  CHECK(sanitizeDevicePort(1) == 1 && sanitizeDevicePort(2) == 2 && sanitizeDevicePort(0) == 1 && sanitizeDevicePort(99) == 1);
   // A round.
   Thread t;
   t.ask = kAskRelease;

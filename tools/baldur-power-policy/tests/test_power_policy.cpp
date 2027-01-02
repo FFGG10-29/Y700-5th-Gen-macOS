@@ -9,19 +9,44 @@ static void testAcThermalHysteresis(void) {
   BaldurPowerConfig cfg;
   baldurPowerPolicyDefaults(&cfg);
 
-  // Cool AC -> AC_PERF (profile=1, uncapped, 2s poll)
-  BaldurPowerInput in = {true, false, false, 40000, BALDUR_MODE_UNKNOWN, false};
+  // Unavailable/invalid skinMc == 0 on AC -> MUST stay AC_BAL even under heavy load!
+  BaldurPowerInput in = {true, false, false, 0, BALDUR_MODE_UNKNOWN, false, 80, 90};
   BaldurPowerDecision d = baldurPowerPolicyDecide(&cfg, &in);
-  assert(d.applyPolicy && d.mode == BALDUR_MODE_AC_PERF && d.thermalProfile == 1);
+  assert(d.applyPolicy && d.mode == BALDUR_MODE_AC_BAL && d.thermalProfile == 0);
   assert(d.cap0Khz == 0 && d.cap1Khz == 0 && d.nextSleepSec == 2u);
 
-  // Rise to 44 C -> stays AC_PERF (< 45 C exit)
+  // Valid cool skin (40 C) on AC idle/light load -> defaults to AC_BAL (no unconditional AC_PERF!)
+  in.skinMc = 40000;
+  in.cpuBusyPct = 10;
+  in.gpuBusyPct = 15;
+  d = baldurPowerPolicyDecide(&cfg, &in);
+  assert(d.mode == BALDUR_MODE_AC_BAL && d.thermalProfile == 0);
+
+  // Heavy CPU load (>= 40%) while cool -> promotes to AC_PERF (profile=1)
+  in.prevMode = d.mode;
+  in.cpuBusyPct = 45;
+  d = baldurPowerPolicyDecide(&cfg, &in);
+  assert(d.mode == BALDUR_MODE_AC_PERF && d.thermalProfile == 1);
+
+  // Rise to 44 C while heavy -> stays AC_PERF (< 45 C exit)
   in.prevMode = d.mode;
   in.skinMc = 44000;
   d = baldurPowerPolicyDecide(&cfg, &in);
   assert(d.mode == BALDUR_MODE_AC_PERF);
 
-  // Hit 45 C -> transitions to AC_BAL (profile=0)
+  // Workload drops back to idle while cool -> returns to AC_BAL
+  in.cpuBusyPct = 5;
+  in.gpuBusyPct = 0;
+  in.skinMc = 40000;
+  d = baldurPowerPolicyDecide(&cfg, &in);
+  assert(d.mode == BALDUR_MODE_AC_BAL && d.thermalProfile == 0);
+
+  // Heavy GPU load (>= 50%) promotes to AC_PERF, then hitting 45 C transitions to AC_BAL
+  in.prevMode = d.mode;
+  in.gpuBusyPct = 60;
+  d = baldurPowerPolicyDecide(&cfg, &in);
+  assert(d.mode == BALDUR_MODE_AC_PERF && d.thermalProfile == 1);
+  in.prevMode = d.mode;
   in.skinMc = 45000;
   d = baldurPowerPolicyDecide(&cfg, &in);
   assert(d.mode == BALDUR_MODE_AC_BAL && d.thermalProfile == 0);
@@ -48,11 +73,20 @@ static void testAcThermalHysteresis(void) {
   d = baldurPowerPolicyDecide(&cfg, &in);
   assert(d.mode == BALDUR_MODE_AC_BAL);
 
-  // Cool to 42.5 C -> returns to AC_PERF
+  // Cool to 42.5 C with heavy load -> returns to AC_PERF
   in.prevMode = d.mode;
   in.skinMc = 42500;
   d = baldurPowerPolicyDecide(&cfg, &in);
   assert(d.mode == BALDUR_MODE_AC_PERF);
+
+  // Invalid skinMc == 0 while previously in AC_PERF or AC_QUIET -> safely drops to AC_BAL
+  in.prevMode = BALDUR_MODE_AC_PERF;
+  in.skinMc = 0;
+  d = baldurPowerPolicyDecide(&cfg, &in);
+  assert(d.mode == BALDUR_MODE_AC_BAL);
+  in.prevMode = BALDUR_MODE_AC_QUIET;
+  d = baldurPowerPolicyDecide(&cfg, &in);
+  assert(d.mode == BALDUR_MODE_AC_BAL);
 }
 
 static void testBatteryLpmAndSkinSamplingGate(void) {
@@ -64,16 +98,22 @@ static void testBatteryLpmAndSkinSamplingGate(void) {
   assert(!baldurPowerNeedsSkinSample(&cfg, true, true));
   assert(baldurPowerNeedsSkinSample(&cfg, true, false));
 
-  BaldurPowerInput in = {false, false, false, 0, BALDUR_MODE_AC_PERF, false};
+  BaldurPowerInput in = {false, false, false, 0, BALDUR_MODE_AC_PERF, false, 0, 0};
   BaldurPowerDecision d = baldurPowerPolicyDecide(&cfg, &in);
   assert(d.mode == BALDUR_MODE_BAT_QUIET && d.thermalProfile == 2);
   assert(d.cap0Khz == 0 && d.cap1Khz == 0 && d.batDisplaySleepMin == 3 && d.nextSleepSec == 5u);
 
-  // Manual LPM: applies CPU caps + displaysleep 2
+  // Manual LPM: applies responsive-yet-cool CPU caps (~1.90 / 1.96 GHz) + displaysleep 2
   in.lowPowerMode = true;
   d = baldurPowerPolicyDecide(&cfg, &in);
   assert(d.mode == BALDUR_MODE_MANUAL_LPM && d.thermalProfile == 2);
-  assert(d.cap0Khz == 1113600 && d.cap1Khz == 1382400 && d.batDisplaySleepMin == 2);
+  assert(d.cap0Khz == 1900800 && d.cap1Khz == 1958400 && d.batDisplaySleepMin == 2);
+
+  // Workload threshold config keys clamp cleanly
+  assert(baldurPowerPolicyApplyKV(&cfg, "AC_PERF_CPU_PCT", "5"));
+  assert(cfg.acPerfCpuBusyPct == 10);
+  assert(baldurPowerPolicyApplyKV(&cfg, "AC_PERF_GPU_PCT", "150"));
+  assert(cfg.acPerfGpuBusyPct == 100);
 
   // Manual pause: never applies policy or holds input suspend
   in.manualPaused = true;
@@ -99,7 +139,7 @@ static void testBatteryProtectionAndHotAcBypass(void) {
   assert(baldurPowerPolicyApplyKV(&cfg, "AC_HOT_INPUT_RESUME_MC", "44000"));
   assert(baldurPowerNeedsSkinSample(&cfg, true, true));
 
-  BaldurPowerInput in = {true, false, false, 47000, BALDUR_MODE_AC_BAL, false};
+  BaldurPowerInput in = {true, false, false, 47000, BALDUR_MODE_AC_BAL, false, 0, 0};
   BaldurPowerDecision d = baldurPowerPolicyDecide(&cfg, &in);
   assert(!d.wantInputSuspend);
 
@@ -125,6 +165,12 @@ static void testBatteryProtectionAndHotAcBypass(void) {
   in.skinMc = 52000;
   d = baldurPowerPolicyDecide(&cfg, &in);
   assert(!d.wantInputSuspend);
+
+  // Display-asleep loop still releases thermal input-suspend once cooled or unplugged
+  assert(!baldurPowerShouldReleaseHotInputSuspendOnSleep(&cfg, true, 45000, true));
+  assert(baldurPowerShouldReleaseHotInputSuspendOnSleep(&cfg, true, 44000, true));
+  assert(baldurPowerShouldReleaseHotInputSuspendOnSleep(&cfg, false, 52000, true));
+  assert(!baldurPowerShouldReleaseHotInputSuspendOnSleep(&cfg, true, 40000, false));
 }
 
 int main(void) {

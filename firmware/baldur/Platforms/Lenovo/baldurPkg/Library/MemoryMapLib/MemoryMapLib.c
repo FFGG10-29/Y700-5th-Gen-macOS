@@ -48,6 +48,10 @@ gMemoryDescriptor[] = {
   {"Q6_ADSP_DTB_REGION  ", 0xA1380000, 0x00080000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
   {"ADSPSLPI_REGION     ", 0xA1400000, 0x04600000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
   {"RAMOOPS_REGION      ", 0xC2000000, 0x000C0000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
+#if defined(BALDUR_RAM_GB) && (BALDUR_RAM_GB == 24)
+  // 24 GB TB-323FU live FDT (SM8850P_24+1024_13): hypervisor_extended_heap_region@0xc3dd0000 (no-map).
+  {"HYPERVISOR_EXT_HEAP2", 0xC3DD0000, 0x00A30000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
+#endif
   {"XBL_RAMDUMP_REGION  ", 0xD7800000, 0x001C0000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
   {"GLOBAL_SYNC_REGION  ", 0xD7A00000, 0x00200000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
   {"TZ_MERGED_REGION    ", 0xD8000000, 0x00800000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
@@ -114,6 +118,17 @@ GetMemoryMap (
     if (gMemoryDescriptor[Index].Address == 0x8C0000000ULL &&
         gMemoryDescriptor[Index].Length == 0x340000000ULL) {
       gMemoryDescriptor[Index].Length = 0x240000000ULL;
+    }
+  }
+#elif defined(BALDUR_RAM_GB) && (BALDUR_RAM_GB == 24)
+  // 24 GB TB-323FU physical high DDR ends at 0xE00000000 (2 GiB low + 22 GiB high:
+  // region1 0x880000000..0xA00000000 + region2 0xA00000000..0xE00000000).
+  // Expand the high conventional RAM span from 13 GiB (0x340000000) to 21 GiB (0x540000000)
+  // before SEC builds MMU tables and DXE allocates pages top-down.
+  for (UINTN Index = 0; Index < ARRAY_SIZE (gMemoryDescriptor); Index++) {
+    if (gMemoryDescriptor[Index].Address == 0x8C0000000ULL &&
+        gMemoryDescriptor[Index].Length == 0x340000000ULL) {
+      gMemoryDescriptor[Index].Length = 0x540000000ULL;
     }
   }
 #endif

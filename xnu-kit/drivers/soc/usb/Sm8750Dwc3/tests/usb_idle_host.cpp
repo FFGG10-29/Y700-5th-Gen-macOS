@@ -13,6 +13,25 @@ int main()
   // No cable (nothing ever configured, no event): idle, 250 ms polled (4 wake-ups a second instead of ~1000), 1 s with the IRQ.
   CHECK(usbTier(quiet) == UsbTier::idle);
   CHECK(periodMs(usbTier(quiet), kPolledPeriods) == 250 && periodMs(usbTier(quiet), kIrqPeriods) == 1000);
+  CHECK(idlePeriodMs(quiet, false) == 250 && idlePeriodMs(quiet, true) == 1000);
+  // With BaldurPower confirming empty USB-C port (UsbcPort wake armed), disconnected idle backs off to 1000/5000 ms.
+  {
+    UsbActivity empty = quiet;
+    empty.usbcEmpty = true;
+    CHECK(idlePeriodMs(empty, false) == kDisconnectedPolledMs && kDisconnectedPolledMs == 1000);
+    CHECK(idlePeriodMs(empty, true) == kDisconnectedIrqMs && kDisconnectedIrqMs == 5000);
+    // Attach or activity exits idle backoff immediately.
+    empty.sinceActivityMs = 10;
+    CHECK(idlePeriodMs(empty, false) == 1 && idlePeriodMs(empty, true) == 10);
+    empty.sinceActivityMs = 60000;
+    empty.sinceEventMs = 500;
+    CHECK(idlePeriodMs(empty, false) == 50 && idlePeriodMs(empty, true) == 200);
+    // Configured suspend stays 250/1000 (not disconnected).
+    empty.sinceEventMs = 60000;
+    empty.configured = true;
+    empty.linkState = 3;
+    CHECK(idlePeriodMs(empty, false) == 250 && idlePeriodMs(empty, true) == 1000);
+  }
   CHECK(1000 / periodMs(UsbTier::idle, kPolledPeriods) == 4);
   {   // enumeration: events within the last 3 s, not configured yet
     UsbActivity a = quiet;

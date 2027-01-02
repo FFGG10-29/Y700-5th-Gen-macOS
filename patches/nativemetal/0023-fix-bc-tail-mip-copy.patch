@@ -1,0 +1,148 @@
+Baldur: normalize padded single-block BC mip copies
+
+A 2x2 or 1x1 BC mip still occupies a full 4x4 compression block.
+Some clients request that padded extent. Rejecting the copy fails
+the command buffer and can discard unrelated texture uploads.
+
+For matching 2D BC1, BC3 and BC7 mip levels that each occupy one
+block, use the logical size before the existing bounds checks. Keep
+level zero, nonzero origins, other formats and buffer copies unchanged.
+Test copied bytes, preservation of the next mip and invalid requests.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -28269,6 +28269,28 @@
+     _cmdBuf->_hasGpuCommands = YES;
+     _cmdBuf->_curBatchHasGpuBufferWrite = YES;
+ }
++// A whole 4x4 BC block is still stored for a 2x2 or 1x1 mip.
++// Only accept the padded copy when exactly one block exists on both sides.
++static inline bool baldur_bc_tail(MTLPixelFormat fmt, NSUInteger sw, NSUInteger sh,
++                                  NSUInteger dw, NSUInteger dh, MTLOrigin so, MTLOrigin dest,
++                                  MTLSize size, NSUInteger sl, NSUInteger dl) {
++    if (sl == 0 || sl != dl || so.x || so.y || so.z || dest.x || dest.y || dest.z ||
++        size.width != 4 || size.height != 4 || size.depth != 1 ||
++        sw != dw || sh != dh || sw == 0 || sh == 0 || sw > 4 || sh > 4 ||
++        (sw == 4 && sh == 4)) return false;
++    switch (fmt) {
++        case MTLPixelFormatBC1_RGBA:
++        case MTLPixelFormatBC1_RGBA_sRGB:
++        case MTLPixelFormatBC3_RGBA:
++        case MTLPixelFormatBC3_RGBA_sRGB:
++        case MTLPixelFormatBC7_RGBAUnorm:
++        case MTLPixelFormatBC7_RGBAUnorm_sRGB:
++            return true;
++        default:
++            return false;
++    }
++}
++
+ // Geometry of one 2D level/slice of `t` as the A2D texture<->buffer blits address it. Tiled/UBWC textures
+ // are handled at level 0 (slices by layer stride for sources, slice 0 for destinations) like the
+ // copyFromBuffer:toTexture: upload path; linear levels must have the 64B pitch the blit engine needs.
+@@ -28831,6 +28853,13 @@
+         ? ((s->_desc.depth >> sourceLevel) ? (s->_desc.depth >> sourceLevel) : 1) : 1;
+     const NSUInteger dd = (d->_desc && d->_desc.textureType == MTLTextureType3D)
+         ? ((d->_desc.depth >> destinationLevel) ? (d->_desc.depth >> destinationLevel) : 1) : 1;
++    // Normalize only padded whole-block copies. Keep the original bounds checks below.
++    if (!sourceSlice && !destinationSlice && s->_desc.textureType == MTLTextureType2D &&
++        d->_desc.textureType == MTLTextureType2D && s->_desc.pixelFormat == d->_desc.pixelFormat &&
++        baldur_bc_tail(s->_desc.pixelFormat, sw, sh, dw, dh, sourceOrigin, destinationOrigin,
++                       sourceSize, sourceLevel, destinationLevel)) {
++        sourceSize = MTLSizeMake(sw, sh, 1);
++    }
+     if (sourceOrigin.x > sw || sourceSize.width > sw - sourceOrigin.x ||
+         sourceOrigin.y > sh || sourceSize.height > sh - sourceOrigin.y ||
+         sourceOrigin.z > sd || sourceSize.depth > sd - sourceOrigin.z ||
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -5407,6 +5407,81 @@
+ extern "C" int32_t nm_v2_host_test_copy_last_frozen_batch(
+     NmV2Device *dev, uint8_t *out_buf, size_t buf_cap, size_t *out_len, uint64_t *out_as_gen);
+ 
++// Some clients request a full 4x4 BC block even for the smallest mip levels.
++// These linear copies are deferred CPU work, so the mock can check the actual bytes.
++static void test_baldur_bc_tail_copy(id<MTLDevice> dev) {
++    id<MTLCommandQueue> q = [dev newCommandQueue];
++    assert(q);
++    auto check = [&](MTLPixelFormat fmt, NSUInteger w, NSUInteger h, NSUInteger level,
++                     NSUInteger dstLevel, NSUInteger sx, NSUInteger dx, NSUInteger width,
++                     NSUInteger height, NSUInteger depth, bool valid) {
++        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
++                                                                                        width:w height:h mipmapped:YES];
++        desc.storageMode = MTLStorageModeShared;
++        id<MTLTexture> src = [dev newTextureWithDescriptor:desc];
++        id<MTLTexture> dst = [dev newTextureWithDescriptor:desc];
++        assert(src && dst);
++        const NSUInteger bytes = (fmt == MTLPixelFormatBC1_RGBA || fmt == MTLPixelFormatBC1_RGBA_sRGB) ? 8 : 16;
++        uint8_t block[16], guard[16], actual[16] = {};
++        for (unsigned i = 0; i < 16; ++i) {
++            block[i] = (uint8_t)(0x40 + i);
++            guard[i] = (uint8_t)(0xa0 + i);
++        }
++        const NSUInteger lw = (w >> level) ? (w >> level) : 1;
++        const NSUInteger lh = (h >> level) ? (h >> level) : 1;
++        const MTLRegion region = MTLRegionMake2D(0, 0, lw, lh);
++        const NSUInteger next = level + 1;
++        const bool hasNext = next < dst.mipmapLevelCount;
++        const MTLRegion tail = MTLRegionMake2D(0, 0, lw > 1 ? lw / 2 : 1, lh > 1 ? lh / 2 : 1);
++        if (fmt != MTLPixelFormatRGBA8Unorm) {
++            [src replaceRegion:region mipmapLevel:level withBytes:block bytesPerRow:bytes];
++            [dst replaceRegion:region mipmapLevel:level withBytes:guard bytesPerRow:bytes];
++            if (hasNext) [dst replaceRegion:tail mipmapLevel:next withBytes:guard bytesPerRow:bytes];
++        }
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
++        [bl copyFromTexture:src sourceSlice:0 sourceLevel:level sourceOrigin:MTLOriginMake(sx, 0, 0)
++                 sourceSize:MTLSizeMake(width, height, depth) toTexture:dst destinationSlice:0
++           destinationLevel:dstLevel destinationOrigin:MTLOriginMake(dx, 0, 0)];
++        [bl endEncoding];
++        [cb commit];
++        [cb waitUntilCompleted];
++        if (valid) {
++            assert(cb.status == MTLCommandBufferStatusCompleted && !cb.error);
++        } else {
++            assert(cb.status == MTLCommandBufferStatusError && cb.error && cb.error.code == NM_V2_ERR_INVALID_ARG);
++        }
++        if (fmt != MTLPixelFormatRGBA8Unorm) {
++            [dst getBytes:actual bytesPerRow:bytes fromRegion:region mipmapLevel:level];
++            assert(memcmp(actual, valid ? block : guard, bytes) == 0);
++            if (hasNext) {
++                [dst getBytes:actual bytesPerRow:bytes fromRegion:tail mipmapLevel:next];
++                assert(memcmp(actual, guard, bytes) == 0);
++            }
++        }
++    };
++    const MTLPixelFormat formats[] = {
++        MTLPixelFormatBC1_RGBA, MTLPixelFormatBC1_RGBA_sRGB, MTLPixelFormatBC3_RGBA,
++        MTLPixelFormatBC3_RGBA_sRGB, MTLPixelFormatBC7_RGBAUnorm, MTLPixelFormatBC7_RGBAUnorm_sRGB
++    };
++    for (MTLPixelFormat fmt : formats) {
++        check(fmt, 8, 8, 2, 2, 0, 0, 4, 4, 1, true);
++        check(fmt, 8, 8, 3, 3, 0, 0, 4, 4, 1, true);
++        check(fmt, 8, 16, 2, 2, 0, 0, 4, 4, 1, true);
++        check(fmt, 8, 16, 3, 3, 0, 0, 4, 4, 1, true);
++        check(fmt, 8, 8, 2, 2, 0, 0, 2, 2, 1, true);
++        check(fmt, 8, 8, 2, 2, 0, 0, 8, 4, 1, false);
++        check(fmt, 8, 8, 2, 2, 0, 0, 3, 4, 1, false);
++        check(fmt, 8, 8, 2, 2, 1, 0, 4, 4, 1, false);
++        check(fmt, 8, 8, 2, 2, 0, 1, 4, 4, 1, false);
++        check(fmt, 8, 8, 2, 2, 0, 0, 4, 4, 2, false);
++        check(fmt, 8, 8, 2, 3, 0, 0, 4, 4, 1, false);
++        check(fmt, 2, 2, 0, 0, 0, 0, 4, 4, 1, false);
++    }
++    check(MTLPixelFormatRGBA8Unorm, 8, 8, 2, 2, 0, 0, 4, 4, 1, false);
++    printf("PASS: test_baldur_bc_tail_copy (73 cases)\n");
++}
++
+ // A copy of level 0 of a compressed texture moves the block rows of that level and nothing behind them: the smaller
+ // levels of the destination slice stay as they are. The mock runs no GPU commands, so the range of the recorded copy is
+ // checked here; nm-gpubench --only bccopy compares the data on a GPU.
+@@ -6147,6 +6222,7 @@
+         NMV2_RUN_TEST(test_buffer_tracking_root_token_nocopy_and_small_slab, dev);
+         NMV2_RUN_TEST(test_nonuniform_dispatch_threads_pm4_and_barrier_occupancy, dev);
+         NMV2_RUN_TEST(test_bc1_to_bc7_textures_uploads_and_blits, dev);
++        NMV2_RUN_TEST(test_baldur_bc_tail_copy, dev);
+         NMV2_RUN_TEST(test_bc_level0_copy_range, dev);
+         NMV2_RUN_TEST(test_cpu_error_preserves_shared_desc_arena, dev);
+         NMV2_RUN_TEST(test_r4_purgeable_memory_chrome_and_gl_apis, dev);

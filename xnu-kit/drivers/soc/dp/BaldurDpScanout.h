@@ -65,14 +65,14 @@ struct ScanoutPlan {
   }
 
   template <class Hal>
-  bool latched(Hal &hal) const
+  bool latchedAt(Hal &hal, uint32_t expectedIova, uint32_t expectedStride) const
   {
     for (unsigned n = 0; n < (dual ? 2u : 1u); ++n) {
       const uint32_t base = n ? kDma1Rec0 : kDma0Rec0;
       const auto &p = pipes[n];
-      if (hal.rdMdss(base + kRecCurrentSrc0Addr) != fb.fbIova ||
+      if (hal.rdMdss(base + kRecCurrentSrc0Addr) != expectedIova ||
           hal.rdMdss(base + kRecSrcFormat) != srcFormat || hal.rdMdss(base + kRecUnpackPattern) != unpack ||
-          hal.rdMdss(base + kRecYStride0) != fb.fbStride ||
+          hal.rdMdss(base + kRecYStride0) != expectedStride ||
           hal.rdMdss(base + kRecImgSize) != ((fb.fbHeight << 16) | fb.fbWidth) ||
           hal.rdMdss(base + kRecSrcSize) != p.size() || hal.rdMdss(base + kRecOutSize) != p.size() ||
           hal.rdMdss(base + kRecSrcXy) != p.srcX || hal.rdMdss(base + kRecOutXy) != p.output() ||
@@ -80,6 +80,48 @@ struct ScanoutPlan {
           hal.rdMdss(base + kRecCdpCntl) != (experimental ? 0u : kRecCdpPreload64Enable)) return false;
     }
     return hal.rdMdss(kIntf0 + kIntfPanelFormat) == dpPixelFormatInfo(format).panelFormat;
+  }
+
+  template <class Hal>
+  bool latched(Hal &hal) const
+  {
+    return latchedAt(hal, fb.fbIova, fb.fbStride);
+  }
+
+  // Retarget active DMA pipe(s) to `iova` / `stride` and trigger a CTL1 DMA-only flush.
+  // Both pipes share base `iova` when dual-LM is active because DMA1 REC0 uses SRC_XY = left.
+  template <class Hal>
+  uint32_t directShow(Hal &hal, uint32_t iova, uint32_t stride) const
+  {
+    for (unsigned n = 0; n < (dual ? 2u : 1u); ++n) {
+      const uint32_t base = n ? kDma1Rec0 : kDma0Rec0;
+      if (stride && hal.rdMdss(base + kRecYStride0) != stride) hal.wrMdss(base + kRecYStride0, stride);
+      hal.wrMdss(base + kRecSrc0Addr, iova);
+    }
+    const uint32_t bits = (1u << 17) | (dmaMask() << 11);
+    hal.wrMdss(kCtl1 + kCtlFlush, bits);
+    return bits;
+  }
+
+  template <class Hal>
+  bool directFlushClear(Hal &hal) const
+  {
+    const uint32_t bits = (1u << 17) | (dmaMask() << 11);
+    return (hal.rdMdss(kCtl1 + kCtlFlush) & bits) == 0u;
+  }
+
+  template <class Hal>
+  uint32_t currentSrc0Addr(Hal &hal, unsigned pipe = 0) const
+  {
+    const uint32_t base = (pipe && dual) ? kDma1Rec0 : kDma0Rec0;
+    return hal.rdMdss(base + kRecCurrentSrc0Addr);
+  }
+
+  template <class Hal>
+  void pipeErrors(Hal &hal, uint32_t &err0, uint32_t &err1) const
+  {
+    err0 = hal.rdMdss(kDma0Rec0 + 0xccu);
+    err1 = hal.rdMdss(kDma0Rec0 + kRecUbwcErrorStatus);
   }
 };
 

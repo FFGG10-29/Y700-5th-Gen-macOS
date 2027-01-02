@@ -197,7 +197,10 @@ static int runDaemon(const char *configPath) {
             in.lowPowerMode = false;
             in.hidIdleSec = -1.0;
 
-            if (!in.manualPaused && !in.displayAsleep) {
+            if (in.manualPaused) {
+                // Invalidate cached Hz so removing /tmp/baldur_power_manual reliably re-applies auto Hz.
+                lastAppliedHz = 0;
+            } else if (!in.displayAsleep) {
                 in.externalPower = queryExternalPower();
                 in.lowPowerMode = queryLowPowerMode();
                 if (cfg.idleHzEnable) {

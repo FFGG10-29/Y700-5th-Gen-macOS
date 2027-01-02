@@ -105,7 +105,7 @@ enum {
     Sm8750ContractStatus, Sm8750ContractPdos0, Sm8750ContractPdos4,
     Sm8750ContractVerify, Sm8750ContractAck, Sm8750ContractCommit, Sm8750ContractNotifyRead,
     Sm8750ContractClearReset, Sm8750ContractReset, Sm8750ContractEnableBasic, Sm8750ContractEnableEvents,
-    Sm8750ContractRejected
+    Sm8750ContractRejected, Sm8750ContractOtherStatus
 };
 typedef struct {
     /* Published snapshot. valid means PD sink + complete source list + decoded
@@ -136,6 +136,12 @@ typedef struct {
      * relink. pdo_origin is SM8750_CONTRACT_PDO_* of the published valid
      * snapshot (0 when invalid). */
     uint8_t pdo_fallback, pdo_origin;
+    /* Sibling connector observation when cap_connectors > 1 (dual USB-C). */
+    uint8_t other_connector, other_valid, other_connected, other_sink, other_pd;
+    uint8_t other_status_bytes, other_status_raw[16];
+    uint8_t other_event, poll_other, other_then_status, other_commit;
+    uint32_t other_flags, other_rdo, other_seq;
+    uint64_t other_updated_ms;
 } Sm8750ChargeContract;
 enum {SM8750_CONTRACT_PDO_NONE = 0, SM8750_CONTRACT_PDO_UCSI = 1, SM8750_CONTRACT_PDO_FIRMWARE = 2};
 
@@ -160,7 +166,10 @@ static inline void sm8750_contract_link(Sm8750ChargeContract *c, int up) {
     c->linked = (uint8_t)(up != 0); c->wanted = 0;
     c->stage = up ? Sm8750ContractProbe : Sm8750ContractIdle;
 }
-static inline void sm8750_contract_refresh(Sm8750ChargeContract *c) { c->wanted = 1; }
+static inline void sm8750_contract_refresh(Sm8750ChargeContract *c) {
+    c->wanted = 1;
+    if (c->cap_connectors > 1 && c->other_connector) c->poll_other = 1;
+}
 static inline void sm8750_contract_allow_firmware_pdos(Sm8750ChargeContract *c, int allow) {
     c->pdo_fallback = (uint8_t)(allow != 0);
 }
@@ -173,6 +182,7 @@ static inline int sm8750_contract_status_fresh(const Sm8750ChargeContract *c, ui
 static inline void sm8750_contract_fail(Sm8750ChargeContract *c, int error, int quarantine) {
     sm8750_contract_invalidate(c, error, 0); ++c->failures;
     c->in_flight = c->wire = c->wanted = c->notify_pending = 0; c->stage = Sm8750ContractIdle;
+    c->other_valid = c->other_event = c->poll_other = c->other_then_status = c->other_commit = 0;
     if (quarantine) c->quarantined = 1;
 }
 static inline void sm8750_contract_timeout(Sm8750ChargeContract *c, uint64_t now_ms) {
@@ -201,6 +211,7 @@ static inline uint64_t sm8750_contract_stage_command(const Sm8750ChargeContract 
         }
         case Sm8750ContractCapability: return 0x06u;
         case Sm8750ContractStatus: case Sm8750ContractVerify: return 0x12u | con;
+        case Sm8750ContractOtherStatus: return 0x12u | ((uint64_t)c->other_connector << 16);
         case Sm8750ContractPdos0: return 0x10u | con | ((uint64_t)1 << 23) | ((uint64_t)3 << 32) | ((uint64_t)1 << 34);
         case Sm8750ContractPdos4: return 0x10u | con | ((uint64_t)1 << 23) | ((uint64_t)4 << 24) | ((uint64_t)2 << 32) | ((uint64_t)1 << 34);
         case Sm8750ContractAck: return c->command;
@@ -381,8 +392,14 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
             (c->cap_connectors <= 1 || ev_conn > c->cap_connectors)) {
             sm8750_contract_fail(c, SM8750_CONTRACT_CCI, 0); return -1;
         }
-        if (ev_conn && !c->connector_event) {
-            c->connector_event = 1; sm8750_contract_invalidate(c, SM8750_CONTRACT_CHANGED, 1);
+        if (ev_conn == c->connector) {
+            if (!c->connector_event) {
+                c->connector_event = 1; sm8750_contract_invalidate(c, SM8750_CONTRACT_CHANGED, 1);
+            }
+        } else if (ev_conn) {
+            c->other_event = 1; c->poll_other = 1;
+            if (!c->other_connector) c->other_connector = (uint8_t)ev_conn;
+            if (c->other_valid) { c->other_valid = 0; ++c->other_seq; }
         }
     }
     notify_resolved = c->notify_pending;
@@ -391,11 +408,15 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
         if (cci & ((1u << 25) | (1u << 26) | (1u << 27) | (1u << 30))) {
             sm8750_contract_fail(c, SM8750_CONTRACT_CCI, 0); return -1;
         }
+        const unsigned after = c->connector_event ? (unsigned)Sm8750ContractStatus :
+                               (c->other_event && c->other_connector) ?
+                                   (c->other_then_status = 1, (unsigned)Sm8750ContractOtherStatus) :
+                                   (unsigned)Sm8750ContractIdle;
         if (cci & (1u << 31)) {
             /* A command-complete indication left to drain. Connector change
              * is acknowledged only after its own status has been queried. */
-            sm8750_contract_ack_stage(c, c->connector_event ? Sm8750ContractStatus : Sm8750ContractIdle, 0);
-        } else { c->stage = c->connector_event ? Sm8750ContractStatus : Sm8750ContractIdle; c->wire = 0; }
+            sm8750_contract_ack_stage(c, after, 0);
+        } else { c->stage = (uint8_t)after; c->wire = 0; }
         return 2;   /* authorization changed; no new sample or freshness timestamp */
     }
     if (c->stage == Sm8750ContractProbe) {
@@ -413,7 +434,7 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
     }
     if (c->stage == Sm8750ContractAck) {
         if (!(cci & (1u << 29))) { c->wire = 2; c->poll_ms = now_ms + 200; return notify_resolved ? 2 : 1; }
-        if (c->command & ((uint64_t)1 << 16)) c->connector_event = 0;
+        if (c->command & ((uint64_t)1 << 16)) { c->connector_event = 0; c->other_event = 0; }
         c->stage = c->next_stage; c->wire = 0;
         if (c->stage == Sm8750ContractRejected) {
             sm8750_contract_fail(c, c->pending_error, 1); return -1;
@@ -421,8 +442,10 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
         if (c->stage == Sm8750ContractStatus && !c->initialized) c->initialized = 1;
         if (c->stage == Sm8750ContractCommit) {
             if (c->connector_event) { c->stage = Sm8750ContractStatus; c->stage_pdos = 0; return 2; }
-            sm8750_contract_publish(c, now_ms); return 2;
+            sm8750_contract_publish(c, now_ms);
+            return 2;
         }
+        if (c->other_commit) { c->other_commit = 0; return 2; }
         return notify_resolved ? 2 : 1;
     }
     if (!(cci & (1u << 31))) { c->wire = 2; c->poll_ms = now_ms + 200; return notify_resolved ? 2 : 1; }
@@ -452,7 +475,27 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
          * GET_CONNECTOR_STATUS or the publication of a non-PD connection. */
         c->cap_connectors = message[4] & 127u;
         if (c->cap_connectors < c->connector) { sm8750_contract_reject(c, SM8750_CONTRACT_CAPABILITY); return 1; }
+        c->other_connector = c->cap_connectors > 1 ? (uint8_t)(c->connector == 1 ? 2 : 1) : 0;
         next = c->initialized ? Sm8750ContractStatus : Sm8750ContractEnableEvents;
+    } else if (c->stage == Sm8750ContractOtherStatus) {
+        uint8_t conn, sink, pd, bytes_kept;
+        if (payload < 9 || payload > (bytes == 48 ? 16u : 19u)) { sm8750_contract_fail(c, SM8750_CONTRACT_PAYLOAD, 0); return -1; }
+        flags = sm8750_contract_u32(message); rdo = sm8750_contract_u32(message + 4);
+        conn = (uint8_t)((flags >> 19) & 1u); sink = (uint8_t)(!(flags & (1u << 20)));
+        pd = (uint8_t)(((flags >> 16) & 7u) == 3u); bytes_kept = (uint8_t)(payload < 16 ? payload : 16);
+        if (!c->other_valid || c->other_connected != conn || c->other_sink != sink || c->other_pd != pd || c->other_rdo != rdo)
+            ++c->other_seq;
+        c->other_valid = 1; c->other_connected = conn; c->other_sink = sink; c->other_pd = pd;
+        c->other_flags = flags; c->other_rdo = rdo; c->other_status_bytes = bytes_kept;
+        for (i = 0; i != 16; ++i) c->other_status_raw[i] = i < payload ? message[i] : 0;
+        c->other_updated_ms = now_ms;
+        c->poll_other = 0;
+        if (c->other_then_status) {
+            c->other_then_status = 0;
+            next = Sm8750ContractStatus;
+        } else {
+            next = Sm8750ContractCommit;
+        }
     } else if (c->stage == Sm8750ContractStatus || c->stage == Sm8750ContractVerify) {
         if (payload < 9 || payload > (bytes == 48 ? 16u : 19u)) { sm8750_contract_fail(c, SM8750_CONTRACT_PAYLOAD, 0); return -1; }
         flags = sm8750_contract_u32(message); rdo = sm8750_contract_u32(message + 4);
@@ -461,7 +504,8 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
                 sm8750_contract_invalidate(c, SM8750_CONTRACT_CHANGED, 1);
                 sm8750_contract_fail(c, SM8750_CONTRACT_CHANGED, 0); return -1;
             }
-            next = Sm8750ContractCommit;
+            next = (c->cap_connectors > 1 && c->other_connector && (c->poll_other || c->other_event))
+                       ? Sm8750ContractOtherStatus : Sm8750ContractCommit;
         } else {
             /* A new connection or PD session needs a list read after it. */
             if (c->status_valid && (c->connected != ((flags >> 19) & 1u) || c->pd != (((flags >> 16) & 7u) == 3u)) &&
@@ -476,8 +520,12 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
             c->stage_connected = (uint8_t)((flags >> 19) & 1u); c->stage_sink = (uint8_t)(!(flags & (1u << 20)));
             c->stage_pd = (uint8_t)(((flags >> 16) & 7u) == 3u);
             c->stage_pdos = 0; sm8750_contract_zero(c->stage_pdo, (unsigned)sizeof(c->stage_pdo));
-            next = !(c->stage_connected && c->stage_sink && c->stage_pd) ? Sm8750ContractCommit :
-                   (c->features & 16u) ? Sm8750ContractPdos0 : c->pdo_fallback ? Sm8750ContractVerify : Sm8750ContractCommit;
+            next = !(c->stage_connected && c->stage_sink && c->stage_pd)
+                       ? ((c->cap_connectors > 1 && c->other_connector && (c->poll_other || c->other_event))
+                              ? Sm8750ContractOtherStatus : Sm8750ContractCommit)
+                       : (c->features & 16u) ? Sm8750ContractPdos0 : c->pdo_fallback ? Sm8750ContractVerify :
+                         ((c->cap_connectors > 1 && c->other_connector && (c->poll_other || c->other_event))
+                              ? Sm8750ContractOtherStatus : Sm8750ContractCommit);
         }
     } else if (c->stage == Sm8750ContractPdos0 || c->stage == Sm8750ContractPdos4) {
         unsigned offset = c->stage == Sm8750ContractPdos0 ? 0 : 4;
@@ -496,7 +544,9 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
         }
         next = !offset && n == 4 ? Sm8750ContractPdos4 : Sm8750ContractVerify;
     } else { sm8750_contract_fail(c, SM8750_CONTRACT_CCI, 0); return -1; }
-    sm8750_contract_ack_stage(c, next, c->connector_event && (c->stage == Sm8750ContractStatus || c->stage == Sm8750ContractVerify));
+    sm8750_contract_ack_stage(c, next,
+                              (c->connector_event && (c->stage == Sm8750ContractStatus || c->stage == Sm8750ContractVerify)) ||
+                              (c->other_event && c->stage == Sm8750ContractOtherStatus));
     return notify_resolved ? 2 : 1;
 }
 #endif

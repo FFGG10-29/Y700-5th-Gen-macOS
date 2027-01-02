@@ -30,20 +30,39 @@ index 6db7985..99b84dd 100644
 diff --git a/Sources/StatusTrioCore/Monitoring/SystemPowerReader.swift b/Sources/StatusTrioCore/Monitoring/SystemPowerReader.swift
 --- a/Sources/StatusTrioCore/Monitoring/SystemPowerReader.swift
 +++ b/Sources/StatusTrioCore/Monitoring/SystemPowerReader.swift
-@@ -79,7 +79,163 @@
+@@ -47,7 +47,7 @@
+         var readings = PowerSensorReadings.empty
+         guard system || input || battery || breakdown || temperature else { return readings }
+         // Share the read-only SMC transport/decoder with the hardware readers.
+-        return SMCReadOnlyClient.withConnection { exchange in
++        _ = SMCReadOnlyClient.withConnection { exchange in
+             let readAt = Date()
+         if system, let watts = Self.readValue(sensor: .system, exchange: exchange) {
+             readings.system = SystemPowerSample(watts: watts, readAt: readAt)
+@@ -78,8 +78,173 @@
+             readings.batteryTemperatureCelsius = BatteryHealthParser.temperatureCelsius(
                  smcType: raw.type, bytes: raw.bytes)
          }
++        }
++
++        // A temperature-only AppleSMC can open successfully but lack every power key.
++        let needSystem = system && readings.system == nil
++        let needInput = input && readings.input == nil
++        let needBattery = battery && readings.battery == nil
++        let needTemperature = temperature && readings.batteryTemperatureCelsius == nil
++        if needSystem || needInput || needBattery || needTemperature {
++            let fallback = Self.readSmartBatteryTelemetry(
++                system: needSystem, input: needInput, battery: needBattery, temperature: needTemperature)
++            if needSystem { readings.system = fallback.system }
++            if needInput { readings.input = fallback.input }
++            if needBattery { readings.battery = fallback.battery }
++            if needTemperature { readings.batteryTemperatureCelsius = fallback.batteryTemperatureCelsius }
++        }
          return readings
 -        } ?? .empty
-+        } ?? Self.readSmartBatteryTelemetry(
-+            system: system,
-+            input: input,
-+            battery: battery,
-+            temperature: temperature
-+        )
 +    }
 +
-+    /// Fallback power telemetry for non-AppleSMC hardware (e.g. Y700 Gen 5 / baldur)
++    /// Fallback for machines with missing SMC keys (e.g. Y700 Gen 5 / baldur)
 +    /// that publishes real milliwatt rails under AppleSmartBattery's PowerTelemetryData.
 +    static func readSmartBatteryTelemetry(
 +        system: Bool,
@@ -62,6 +81,7 @@ diff --git a/Sources/StatusTrioCore/Monitoring/SystemPowerReader.swift b/Sources
 +            return readings
 +        }
 +
++        guard (dict["TelemetryValid"] as? Bool) != false else { return readings }
 +        let readAt = Date()
 +        let externalConnected = (dict["ExternalConnected"] as? Bool) ?? false
 +        let telemetry = dict["PowerTelemetryData"] as? [String: Any]
@@ -191,10 +211,9 @@ diff --git a/Sources/StatusTrioCore/Monitoring/SystemPowerReader.swift b/Sources
 +        let f0 = min(max((c0 - 384.0) / (3629.0 - 384.0), 0.0), 1.0)
 +        let f1 = min(max((c1 - 768.0) / (4608.0 - 768.0), 0.0), 1.0)
 +        return baseWatts + (f0 * f0 * 3.8) + (f1 * f1 * 3.2)
-+    }
+     }
  
      static let batteryTemperatureKey: UInt32 = 0x54423054 // TB0T
- 
 diff --git a/Sources/StatusTrioPowerHelper/ClientAuthorization.swift b/Sources/StatusTrioPowerHelper/ClientAuthorization.swift
 index 0fcec5c..52d0f4a 100644
 --- a/Sources/StatusTrioPowerHelper/ClientAuthorization.swift

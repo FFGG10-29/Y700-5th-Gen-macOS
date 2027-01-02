@@ -1,0 +1,74 @@
+From: baldur-port <baldur@y700-5th-macos>
+Subject: [PATCH] baldur: gate shared-auth cache mappings with shared-auth boot-arg
+
+Layer on top of xnu-kit's vm-share-authenticated-cache-mappings-with-fixed-native-PAC-.patch
+to expose the runtime `shared-auth` boot-arg TUNABLE (adapted from OPPO #431 /
+0089-opd2515-shared-auth-cache.patch, by way of juniorWee/y700-gen5-macos).
+
+Preserves all upstream xnu-kit safety checks:
+- Compile-time guard: `defined(BCM2837) && !XNU_VM_GUEST && !HAS_PARAVIRTUALIZED_PAC`
+- Non-PAC (`arm64`) tasks still take private unsigned mappings in `vm_shared_region_auth_remap()`
+- Separate pager copy of `slide_info_entry` so the pager holds no reference to `sr`
+- `vm.shared_region_auth_remaps` and `vm.shared_region_common_auth_mappings` sysctls in `bsd/vm/vm_unix.c`
+- `shared-auth=0` disables shared auth mappings at runtime and restores per-task private remaps.
+
+---
+ osfmk/vm/vm_shared_region.c | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index 8457c73..b92a1e4 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -86,9 +86,11 @@
+  * tasks that sign pointers. Tasks with their A keys off (arm64, not arm64e)
+  * still get the private unsigned remap, as on Apple's CPUs. */
+ #if defined(BCM2837) && !XNU_VM_GUEST && !HAS_PARAVIRTUALIZED_PAC
+ #define SHARED_REGION_COMMON_AUTH 1
++static TUNABLE(bool, shared_region_common_auth, "shared-auth", true);
+ #else
+ #define SHARED_REGION_COMMON_AUTH 0
++static const bool shared_region_common_auth = false;
+ #endif
+ 
+ uint64_t shared_region_auth_remaps;
+@@ -1303,7 +1305,7 @@ vm_shared_region_auth_remap(vm_shared_region_t sr)
+ 
+ #if SHARED_REGION_COMMON_AUTH
+ 	/* The shared slid mappings are already signed with the one hardware key. */
+-	if (use_ptr_auth) {
++	if (shared_region_common_auth && use_ptr_auth) {
+ 		goto done;
+ 	}
+ #endif
+@@ -2733,6 +2735,10 @@ vm_shared_region_slide_mapping(
+ 		 */
+ 		si->si_shared_region = sr;
+ #if SHARED_REGION_COMMON_AUTH
++		if (!shared_region_common_auth) {
++			kr = KERN_SUCCESS;
++			goto done;
++		}
+ 		/*
+ 		 * The recorded slide info serves the tasks that do not sign pointers
+ 		 * (arm64, A keys off): vm_shared_region_auth_remap() maps it into each of
+@@ -2796,7 +2802,7 @@ vm_shared_region_slide_mapping(
+ 	/* create a "shared_region" sliding pager */
+ 	uint64_t pager_jop_key = 0;
+ #if SHARED_REGION_COMMON_AUTH && __has_feature(ptrauth_calls)
+-	pager_jop_key = si->si_ptrauth ? ml_default_jop_pid() : 0;
++	pager_jop_key = (shared_region_common_auth && si->si_ptrauth) ? ml_default_jop_pid() : 0;
+ #endif
+ 	sr_pager = shared_region_pager_setup(VME_OBJECT(tmp_entry), VME_OFFSET(tmp_entry), si, pager_jop_key);
+ 	if (sr_pager == MEMORY_OBJECT_NULL) {
+@@ -2843,7 +2849,7 @@ vm_shared_region_slide_mapping(
+ 	    tmp_entry);
+ 
+ #if SHARED_REGION_COMMON_AUTH && __has_feature(ptrauth_calls)
+-	if (si->si_ptrauth) {
++	if (shared_region_common_auth && si->si_ptrauth) {
+ 		__atomic_fetch_add(&shared_region_common_auth_mappings, 1, __ATOMIC_RELAXED);
+ 	}
+ #endif
+-- 
+2.39.5

@@ -30,10 +30,20 @@
 #include "WifiBip.h"
 #include "WifiDot11.h"
 #include "WifiHtt.h"
+#include "WifiLink.h"
 #include "WifiSae.h"
 #include "WifiWmi.h"
 
 namespace sm8750wifi {
+
+// A station service can stop the link while submitting a command.
+template <class Work>
+inline bool staService(const Link &link, Work work)
+{
+  if (link.step == kLinkStopped) return false;
+  work();
+  return link.step != kLinkStopped;
+}
 
 enum StaStep : int {
   kStaIdle = 700, kStaProfileWait = 701, kStaChoose = 702, kStaRescan = 703, kStaParams = 704, kStaPeerCreate = 705,
@@ -62,6 +72,68 @@ constexpr uint32_t kStaFlagDirected = 1u << 9;    // level 7's own scans begin w
 constexpr uint32_t kStaFlagNextAp = 1u << 10;     // an access point that does not answer or refuses: the next candidate is tried
 constexpr uint32_t kStaFlagsDefault = kStaFlagParams | kStaFlagPeerData | kStaFlagPeerMap | kStaFlagPrefer5 |
                                       kStaFlagRadarOk | kStaFlagDeauth | kStaFlagTxPower | kStaFlagDirected | kStaFlagNextAp;
+
+enum class StaPsMode { None, Off, On };
+enum class StaPsResult { Quiet, Rejected, Submitted };
+
+// The last power-save mode submitted for this VDEV survives a rejoin. Level 7 submits OFF when the join includes parameters.
+struct StaPsState {
+  StaPsMode submitted = StaPsMode::None;
+  uint32_t changes = 0, generation = 0;
+  bool modePending = false, failed = false;
+
+  void clearPending()
+  {
+    modePending = false;
+    failed = false;
+  }
+
+  void resetVdev()
+  {
+    submitted = StaPsMode::None;
+    generation = 0;
+    clearPending();
+  }
+
+  // WifiLink.h's linkSendWmi returns 1 for submission, 0 for busy and a negative value for rejection.
+  template <class Send>
+  StaPsResult turn(uint32_t currentGeneration, bool requested, bool awdl, uint32_t vdev, uint32_t idleMs,
+                   uint8_t *out, uint32_t capacity, Send send)
+  {
+    if (generation != currentGeneration) {
+      generation = currentGeneration;
+      clearPending();
+    }
+    const bool wantOn = requested && !awdl;
+    // OFF is quiet on a fresh VDEV with no submitted ON. Only an intent that differs from the submitted mode can be pending.
+    if (wantOn == (submitted == StaPsMode::On)) {
+      clearPending();
+      return StaPsResult::Quiet;
+    }
+    if (failed) return StaPsResult::Quiet;
+
+    WmiWriter w;
+    const bool inactivity = wantOn && !modePending;
+    const uint32_t length = inactivity
+      ? assocBuildStaPsParam(w, out, capacity, vdev, kWmiStaPsParamInactivityTime, idleMs)
+      : assocBuildPowersaveMode(w, out, capacity, vdev, wantOn ? kWmiStaPsOn : kWmiStaPsOff);
+    const int rc = length ? send(out, length) : -1;
+    if (rc == 0) return StaPsResult::Quiet;
+    if (rc != 1) {
+      failed = true;
+      return StaPsResult::Rejected;
+    }
+    if (inactivity) {
+      modePending = true;
+      return StaPsResult::Quiet;
+    }
+
+    modePending = false;
+    submitted = wantOn ? StaPsMode::On : StaPsMode::Off;
+    ++changes;
+    return StaPsResult::Submitted;
+  }
+};
 
 // The order the candidates are tried in, by their channel's class: a 5 GHz channel the station may transmit on at once, then a
 // radar (passive) 5 GHz one, then 2.4 GHz, then a 5 GHz one weaker than minRssi5. Each try's class is logged, which separates
@@ -302,6 +374,12 @@ struct Sta {
 inline uint32_t staAssociationGeneration(uint32_t armedGeneration, uint32_t currentGeneration)
 {
   return armedGeneration ? armedGeneration : currentGeneration + 1u;
+}
+
+inline bool staLinkLive(const Sta &s)
+{
+  return s.assocAnswered && s.assocStatus == kDot11StatusSuccess && !s.disconnect &&
+         (s.step == kStaPeerAssoc || s.step == kStaVdevUp || s.step == kStaAuthorize || s.step == kStaAssociated);
 }
 
 inline void staPmfReset(Sta &s)
@@ -987,8 +1065,10 @@ inline uint32_t planScan(const Sta &s, uint32_t n, WmiScanRequest &req, WmiScanN
 }  // namespace stadetail
 
 // The machine begins: the owner's environment and options, and a deadline for the profile.
-inline void staBegin(Sta &s, const StaOptions &options, const StaEnv &env, uint64_t nowMs)
+inline void staBegin(Sta &s, const StaOptions &options, const StaEnv &env, uint64_t nowMs, StaPsState *ps = nullptr)
 {
+  // A replacement join can reuse the public link generation during disconnect grace.
+  if (ps) ps->clearPending();
   const auto note = s.note;
   const auto report = s.report;
   void *const ctx = s.ctx;
@@ -1035,8 +1115,11 @@ inline bool staSetProfile(Sta &s, const uint8_t *ssid, uint32_t ssidLength, uint
 }
 
 // The owner sent the outbox's command.
-inline void staSent(Sta &s, uint64_t nowMs)
+inline void staSent(Sta &s, uint64_t nowMs, StaPsState *ps = nullptr)
 {
+  // The parameters only send MODE OFF, and the join can fail after it is submitted.
+  if (ps && s.outStep == kStaParams && wmiEventId(s.out, s.outLength) == kWmiCmdStaPowersaveMode)
+    ps->submitted = StaPsMode::Off;
   s.outLength = 0;
   s.sentAt = nowMs;
   s.pace = nowMs + s.options.paceMs;
@@ -1060,6 +1143,22 @@ inline void staStop(Sta &s, uint64_t nowMs, uint32_t answerWaitMs = 0)
 }
 
 inline bool staFinished(const Sta &s) { return s.step == kStaDone || s.step == kStaStopped; }
+
+struct StaJoinEnd {
+  bool naturalEnd;
+  bool canResume;
+};
+
+inline StaJoinEnd staJoinEnd(const Link &link, const char *why, bool stoppedOnRequest)
+{
+  const bool naturalEnd = !why && !stoppedOnRequest;
+  return {naturalEnd, naturalEnd && link.step != kLinkStopped};
+}
+
+inline int staPassResult(bool done, bool endedOnRequest, bool linkStopped)
+{
+  return endedOnRequest || (done && !linkStopped) ? 0 : -1;
+}
 
 // Apple80211 GET21: an explicit stop must not expose the previous join's
 // retained success flags. Cancellation is terminal2; a new accepted profile

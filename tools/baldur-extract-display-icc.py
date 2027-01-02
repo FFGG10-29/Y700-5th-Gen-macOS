@@ -393,15 +393,15 @@ def extract_profiles_from_qdcm(qdcm_path: Path, out_dir: Path) -> dict:
     profiles = [
         (
             "Baldur-Y700-BOE-XN254-ColorOS.icc",
-            "OPPO Pad Mini - ColorOS Calibrated (BOE XN254)",
-            "OPPO Pad Mini · ColorOS 原厂校色 (BOE XN254)",
+            "Lenovo Legion Tab Y700 5th Gen - Factory Calibrated (TB-323FU)",
+            "拯救者 Y700 五代 · 原厂校色 (TB-323FU)",
             D65_XY,
             (wb_r, wb_g, wb_b),
         ),
         (
             "Baldur-Y700-BOE-XN254-Warm.icc",
-            "OPPO Pad Mini - ColorOS Warm EyeCare (BOE XN254)",
-            "OPPO Pad Mini · ColorOS 柔和暖白 (护眼)",
+            "Lenovo Legion Tab Y700 5th Gen - Warm EyeCare (TB-323FU)",
+            "拯救者 Y700 五代 · 柔和暖白 (护眼)",
             D65_XY,
             warm_gains,
         ),
@@ -451,8 +451,9 @@ def _pull_qdcm_via_adb(dest_dir: Path) -> Path:
 
     model = subprocess.check_output([adb, "shell", "getprop", "ro.product.model"], text=True, timeout=15).strip()
     device = subprocess.check_output([adb, "shell", "getprop", "ro.product.device"], text=True, timeout=15).strip()
-    if "Baldur-Y700" not in model and "OP6548L1" not in device:
-        raise RuntimeError(f"Expected OPPO Pad Mini (Baldur-Y700/OP6548L1), got model={model!r} device={device!r}")
+    ident = f"{model} {device}".lower()
+    if not any(tok in ident for tok in ("tb323fu", "tb-323fu", "baldur")):
+        raise RuntimeError(f"Expected Lenovo Legion Tab Y700 5th Gen (TB323FU/baldur), got model={model!r} device={device!r}")
 
     find_cmd = (
         "for f in /vendor/etc/display/qdcm_calib_data_*.json "

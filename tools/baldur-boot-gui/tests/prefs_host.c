@@ -81,8 +81,10 @@ static uint32_t mmio_rd32(uint64_t address) {
     assert(opt_in && !strcmp(opt_in, marker));
     if (address == 0x0c400000) return 0x80000000;
     if (address == 0x0c400004 || address == 0x0c400008) return 2048;
-    if (address >= 0x0c403000 && address < 0x0c405000)
+    if (address >= 0x0c403000 && address < 0x0c405000) {
+        if (address == 0x0c403000 + 4 * (APID - 1)) return 0x1071; /* 13-bit PPID decoy must not alias 0x071 */
         return address == 0x0c403000 + 4 * APID ? 0x071 : 0;
+    }
     if (address == 0x0c42a000 + 4 * APID) {
         owner_read = 1;
         return owner;

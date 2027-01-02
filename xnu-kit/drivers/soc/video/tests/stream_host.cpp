@@ -493,8 +493,20 @@ static void capacityTests() {
   CHECK(f.tx.ledger.pending==8&&f.tx.ledger.highWater==8&&f.tx.streamSubmit(au,sizeof au,9)==1&&f.tx.r.etb==8);
   // Credits count pictures, not EBDs. An idle but firmware-pending picture
   // still has a deadline; a completely idle session does not.
-  CHECK(f.tx.ledger.inputsEmpty());f.peer.hw.clock+=5000001;CHECK(f.tx.pump()==kErrHfiTimeout);
+  CHECK(f.tx.ledger.inputsEmpty());f.peer.hw.clock+=5000001;CHECK(f.tx.pump()==kErrStalled);
   CHECK(f.peer.dma.arena==f.peer.arena.data());CHECK(f.tx.shutdown()==0);
+}
+// A film that waits for a picture for five seconds ends alone when the firmware still answers its STOP and CLOSE; when either stays without an answer, the core
+// is lost.
+static void stalledTests(bool answersStop,bool answersClose) {
+  Fixture f;f.start(1);f.pump();const uint8_t au[]={0,0,0,1,0x41,0x9a,0x22};
+  CHECK(f.tx.streamSubmit(au,sizeof au,2)==0);f.pump();
+  f.peer.hw.clock+=5000001;CHECK(f.tx.pump()==kErrStalled&&f.tx.r.error==kErrStalled);
+  CHECK(!f.tx.coreFatal&&f.tx.sessionRecoverable());
+  f.peer.dropStop=!answersStop;f.peer.dropClose=!answersClose;f.tx.ledger.cancel();
+  const int rc=f.tx.shutdown(true,true);
+  if(answersStop&&answersClose)CHECK(!rc&&f.tx.r.closed&&!f.tx.coreFatal&&f.peer.stops==2&&f.peer.closes==1);
+  else CHECK(rc==kErrHfiTimeout&&!f.tx.r.closed&&f.tx.coreFatal&&f.peer.stops==(answersStop?2u:1u)&&f.peer.closes==(answersStop?1u:0u));
 }
 static void negativeTests(unsigned kind) {
   Fixture f;f.start(0x123456789ull);f.pump();
@@ -530,7 +542,7 @@ static void timeoutTests(bool ack) {
   Fixture f;f.start(71);f.peer.output(71,1);f.pump();f.releaseAll();
   f.peer.autoDrainAck=!ack;f.peer.autoDrainLast=ack;
   CHECK(f.tx.beginDrain()==0);f.pump();CHECK(f.tx.drainStatus()==0);
-  f.peer.hw.clock+=5000001;CHECK(f.tx.pump()==kErrHfiTimeout&&f.tx.r.error==kErrHfiTimeout);
+  f.peer.hw.clock+=5000001;CHECK(f.tx.pump()==kErrStalled&&f.tx.r.error==kErrStalled);
   CHECK(f.peer.dma.arena==f.peer.arena.data());f.tx.shutdown();
 }
 static void cancelTests() {
@@ -659,5 +671,6 @@ int main() { preparedInputTests();productionWorkTests();nativeCleanupFailureTest
   ledgerTests();guestTests();ownerTests();persistentTests();firstPscTests();omittedPscTests();delayedGuestTests();drainPictureTests();noOutputTests();capacityTests();
   for(unsigned i=0;i<16;++i)negativeTests(i);
   staleRetiredTests();timeoutTests(true);timeoutTests(false);cancelTests();idleTests();
+  stalledTests(true,true);stalledTests(false,true);stalledTests(true,false);
   std::printf("V6 persistent host: %s (real HFI parser/ledger; scripted peer, never hardware evidence)\n",failures?"FAIL":"PASS");return failures?1:0;
 }

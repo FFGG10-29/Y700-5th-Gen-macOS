@@ -15,6 +15,7 @@ namespace baldurpower {
 
 struct StandardFacts {
     bool online = false;
+    bool full = false;
     bool capacityKnown = false;
     uint32_t capacity = 0;       // hundredths of a percent (0..10000)
     bool fccKnown = false;
@@ -30,6 +31,7 @@ struct StandardWrite {
     enum class Kind : uint8_t { Fcc = 0, Icl = 1 };
     bool valid = false;
     Kind kind = Kind::Fcc;
+    bool hold = false;
     uint32_t opcode = 0;
     uint32_t property = 0;
     uint32_t value = 0;
@@ -39,6 +41,10 @@ struct BaldurStandardCharge {
     static constexpr unsigned kLimitMin = 55;
     static constexpr unsigned kLimitMax = 100;
     static constexpr unsigned kLimitDelta = 5;
+    // On Lenovo TB-323FU (Kaanapali SoCCP), writing 0 uA to BATT_CHG_CTRL_LIM drops USB PD
+    // to 5 V and can latch the charger firmware in "Not charging" even after restoring FCC.
+    // 100 mA keeps the 9 V PD contract alive while holding pack current near zero.
+    static constexpr uint32_t kHoldFccUA = 100000u;
     static constexpr uint32_t kLiftVote = 0xffffffffu;
     static constexpr uint64_t kRetryMs = 4000;
 
@@ -55,10 +61,21 @@ struct BaldurStandardCharge {
 
     static bool validLimit(unsigned n) { return n == 0 || (n >= kLimitMin && n <= kLimitMax); }
 
+    uint32_t holdFccUA(const StandardFacts &f) const {
+        if (f.fccMaxKnown && f.fccMaxUA > 0 && f.fccMaxUA < kHoldFccUA) return f.fccMaxUA;
+        return kHoldFccUA;
+    }
+
     uint32_t restoreFccUA(const StandardFacts &f) const {
         if (f.fccMaxKnown && f.fccMaxUA > 0) return f.fccMaxUA;
         if (fccSavedUA > 0) return fccSavedUA;
         return kLiftVote;
+    }
+
+    // Hold a CPU PM assertion while actively charging on AC so s2idle cannot stall
+    // overnight charging; release once full, held at the charge limit, suspended, or unplugged.
+    bool wantKeepAwake(const StandardFacts &f) const {
+        return !f.stop && !f.inputSuspend && f.online && !held && !f.full;
     }
 
     void transportReset() {
@@ -84,9 +101,9 @@ struct BaldurStandardCharge {
         lastValue = w.value;
         if (result == 0) {
             if (w.kind == StandardWrite::Kind::Fcc) {
-                fccTouched = (w.value == 0);
+                fccTouched = w.hold;
             } else {
-                inputSuspended = (w.value == 0);
+                inputSuspended = w.hold;
                 iclTouched = inputSuspended;
             }
         } else {
@@ -106,10 +123,10 @@ struct BaldurStandardCharge {
         if (f.stop) {
             held = false;
             if (iclTouched && ready(StandardWrite::Kind::Icl)) {
-                return issue(StandardWrite::Kind::Icl, PBM_OP_USB_SET, PbmPropUsbInputLimit, kLiftVote);
+                return issue(StandardWrite::Kind::Icl, false, PBM_OP_USB_SET, PbmPropUsbInputLimit, kLiftVote);
             }
             if (fccTouched && ready(StandardWrite::Kind::Fcc)) {
-                return issue(StandardWrite::Kind::Fcc, PBM_OP_BATTERY_SET, PbmPropChargeControlLimit, restoreFccUA(f));
+                return issue(StandardWrite::Kind::Fcc, false, PBM_OP_BATTERY_SET, PbmPropChargeControlLimit, restoreFccUA(f));
             }
             return {};
         }
@@ -117,10 +134,10 @@ struct BaldurStandardCharge {
         // 1. Standard USB input suspend (baldur-input-suspend).
         if (f.inputSuspend && f.online) {
             if (!inputSuspended && ready(StandardWrite::Kind::Icl)) {
-                return issue(StandardWrite::Kind::Icl, PBM_OP_USB_SET, PbmPropUsbInputLimit, 0);
+                return issue(StandardWrite::Kind::Icl, true, PBM_OP_USB_SET, PbmPropUsbInputLimit, 0);
             }
         } else if (iclTouched && ready(StandardWrite::Kind::Icl)) {
-            return issue(StandardWrite::Kind::Icl, PBM_OP_USB_SET, PbmPropUsbInputLimit, kLiftVote);
+            return issue(StandardWrite::Kind::Icl, false, PBM_OP_USB_SET, PbmPropUsbInputLimit, kLiftVote);
         }
 
         // 2. Standard charge limit with 5% hysteresis (baldur-charge-limit).
@@ -133,20 +150,21 @@ struct BaldurStandardCharge {
         }
 
         if (f.online && held) {
-            const bool needZero = !fccTouched || (f.fccKnown && f.fccUA != 0);
-            if (needZero && ready(StandardWrite::Kind::Fcc)) {
-                return issue(StandardWrite::Kind::Fcc, PBM_OP_BATTERY_SET, PbmPropChargeControlLimit, 0);
+            const uint32_t holdUA = holdFccUA(f);
+            const bool needHold = !fccTouched || (f.fccKnown && f.fccUA != holdUA);
+            if (needHold && ready(StandardWrite::Kind::Fcc)) {
+                return issue(StandardWrite::Kind::Fcc, true, PBM_OP_BATTERY_SET, PbmPropChargeControlLimit, holdUA);
             }
-        } else if (fccTouched && ready(StandardWrite::Kind::Fcc)) {
-            return issue(StandardWrite::Kind::Fcc, PBM_OP_BATTERY_SET, PbmPropChargeControlLimit, restoreFccUA(f));
+        } else if ((fccTouched || (f.online && f.fccKnown && f.fccUA == 0)) && ready(StandardWrite::Kind::Fcc)) {
+            return issue(StandardWrite::Kind::Fcc, false, PBM_OP_BATTERY_SET, PbmPropChargeControlLimit, restoreFccUA(f));
         }
 
         return {};
     }
 
 private:
-    StandardWrite issue(StandardWrite::Kind k, uint32_t op, uint32_t prop, uint32_t val) {
-        pending = {true, k, op, prop, val};
+    StandardWrite issue(StandardWrite::Kind k, bool hold, uint32_t op, uint32_t prop, uint32_t val) {
+        pending = {true, k, hold, op, prop, val};
         inFlight = true;
         return pending;
     }

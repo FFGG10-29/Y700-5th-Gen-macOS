@@ -26,6 +26,7 @@ struct UsbActivity {
   uint32_t linkState;         // DSTS.USBLNKST
   uint64_t sinceActivityMs;   // since the last pass that saw an event, moved log bytes or was kicked
   uint64_t sinceEventMs;      // since the last pass that saw an event (or the thread's start)
+  bool usbcEmpty = false;     // UCSI confirmed the active device port is empty (UsbcPort wake armed)
 };
 
 struct UsbPeriods {
@@ -33,6 +34,7 @@ struct UsbPeriods {
 };
 constexpr UsbPeriods kPolledPeriods{1, 20, 50, 250};
 constexpr UsbPeriods kIrqPeriods{10, 20, 200, 1000};
+constexpr uint32_t kDisconnectedPolledMs = 1000, kDisconnectedIrqMs = 5000;
 constexpr uint32_t kBusyHoldMs = 200, kQuietMs = 3000;
 
 // High/full-speed link states (DSTS.USBLNKST): 3 suspend (L2), 4 disconnected, 5 early suspend. No host traffic until a resume or a
@@ -50,6 +52,16 @@ constexpr UsbTier usbTier(const UsbActivity &a)
 constexpr uint32_t periodMs(UsbTier t, const UsbPeriods &p)
 {
   return t == UsbTier::busy ? p.busy : t == UsbTier::open ? p.open : t == UsbTier::attached ? p.attached : p.idle;
+}
+
+// Disconnected idle backoff: when UCSI confirms the active device port is empty (UsbcPort wake is armed
+// to kick the USB thread immediately on partner attach), relax timer checks from 250/1000 ms to 1000/5000 ms.
+constexpr uint32_t idlePeriodMs(const UsbActivity &a, bool irqMode)
+{
+  const UsbTier t = usbTier(a);
+  if (t == UsbTier::idle && !a.configured && a.usbcEmpty && a.sinceEventMs >= kQuietMs)
+    return irqMode ? kDisconnectedIrqMs : kDisconnectedPolledMs;
+  return periodMs(t, irqMode ? kIrqPeriods : kPolledPeriods);
 }
 
 // The core interrupt's primary handler (sm8750-usb-irq=1): events pending (GEVNTCOUNT) with the interrupt unmasked -> mask it

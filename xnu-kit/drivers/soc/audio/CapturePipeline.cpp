@@ -230,6 +230,7 @@ void controlLocked(int gain,int muted) {
     if(muted>=0) mute=muted!=0;
 }
 bool needsStartLocked() { return want && (!attempted || openedEpoch!=epoch); }
+bool wantsCaptureLocked() { return want; }
 bool active() { return phase!=Idle; }
 bool commandPending() {
     return ((phase==ClockUp || phase==ClockDown) && clocks.state==ArSeqWaiting) ||

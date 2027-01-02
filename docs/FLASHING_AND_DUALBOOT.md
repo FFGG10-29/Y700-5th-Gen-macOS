@@ -4,7 +4,7 @@
 
 - **槽位 A（`boot_a`）**：保留原厂 Android（ZUI / ColorOS + KernelSU Root），日常不改动。
 - **槽位 B（`boot_b`）**：存放 SM8850 UEFI（`baldurPkg` + `UniXNU.efi`），仅用于引导 macOS 27.3。
-- **单次启动保护（`baldur-set-tries1`）**：从 Android 切入 macOS 时，工具仅给槽位 B 设置 `tries=1, successful=0`。无论在 macOS 中正常重启、长按电源键强制重启还是发生异常，下一次开机都会**自动回退至槽位 A（Android）**。
+- **单次启动保护**依赖 ABL 能够运行。若 B 槽早期固件缺失，启动可能在处理 `tries=1` 前就中断，无法保证自动回退。
 
 > **Windows 用户一键 AI 辅助装机**：如果你在 Windows 电脑上已准备好 Release 预编译包与 Root 权限，可以直接复制 [docs/AI_WINDOWS_INSTALL_PROMPT.md](AI_WINDOWS_INSTALL_PROMPT.md) 中的完整提示词交给 AI 助手，按安全门控逐步完成装机或日常更新。
 
@@ -26,7 +26,7 @@
 1. 确认平板已使用免解 BL 的 `efisp`，且 Android 已获取 Root。
 2. 开机连接 USB，在电脑端执行 `adb shell "su -c id"`，确认输出包含 `uid=0(root)`。
 3. 在 Android 系统中禁用官方 OTA 更新服务。
-4. **确保 B 槽位非空**：部分全新出厂或从未 OTA 升级过的机器 **B 槽位为空**，直接切到 B 槽引导会立刻回退 Android。若遇到 B 槽位为空的情况，只需任选以下一种方式把 B 槽补齐，再继续后续写入 `boot_b` 的步骤即可：
+4. **确保 B 槽位非空**：部分全新出厂或从未 OTA 升级过的机器 **B 槽位为空**，直接切换可能导致设备无法启动。若遇到 B 槽位为空的情况，只需任选以下一种方式把 B 槽补齐，再继续后续写入 `boot_b` 的步骤即可：
    - 在 **Recovery** 中刷入一次**同版本官方卡刷包**（自动填充 B 槽）；
    - 或在已 Root 环境下将 **A 槽位对应的分区文件 `dd` 同步到 B 槽位**（注意不要改动 `boot_a` 及受保护的现役 A 槽系统）。
 
@@ -88,13 +88,14 @@ adb shell "su -c 'ls -l /dev/block/by-name/macos_esp /dev/block/by-name/macos_nv
 
 ### 步骤 3：按本机内存版本下载镜像，备份 `boot_a`，写入 `boot_b`（UEFI）与 `macos` 系统盘
 
-> **重要（12GB / 16GB 必须严格对应，严禁混刷）**：请先前往 [QQ 交流群【Y700 5代 MacOS】](../README.md#交流群) 群文件下载对应内存版本的刷机包：
+> **重要（12GB / 16GB / 24GB 必须严格对应，严禁混刷）**：请先前往 [QQ 交流群【Y700 5代 MacOS】](../README.md#交流群) 群文件下载对应内存版本的刷机包：
 > - **12GB RAM（12+256）**：`boot-baldur-uefi-v4-12gb.zip`（解压得 `boot-baldur-uefi-v4-12gb.img`）+ `baldur-macos-esp-12gb.img.gz` + 通用 `baldur-macos-disk.img.gz`
 > - **16GB RAM（16+512）**：`boot-baldur-uefi-v4-16gb.zip`（解压得 `boot-baldur-uefi-v4-16gb.img`）+ `baldur-macos-esp-16gb.img.gz` + 通用 `baldur-macos-disk.img.gz`
+> - **24GB RAM（24+1024）**：`boot-baldur-uefi-v4-24gb.zip`（解压得 `boot-baldur-uefi-v4-24gb.img`）+ `baldur-macos-esp-24gb.img.gz` + 通用 `baldur-macos-disk.img.gz`
 >
 > 严禁覆盖 `boot_a`，写入 `boot_b` 前必须先备份本机当前 `boot_a`。
 
-1. 解压对应内存版本的 UEFI 压缩包，得到 `boot-baldur-uefi-v4-{12gb|16gb}.img`。
+1. 解压对应内存版本的 UEFI 压缩包，得到 `boot-baldur-uefi-v4-{12gb|16gb|24gb}.img`。
 
 2. 在 Android Root 下将本机现役 `boot_a` 备份到电脑保存：
 
@@ -107,7 +108,7 @@ adb shell "su -c 'rm -f /data/local/tmp/boot_a_backup.img'"
 3. 用本机的 `boot_a_backup.img` 重打包 UEFI 镜像，再写入 **`boot_b`**。不要直接刷入预编译镜像：防回滚值与本机不匹配时会黑屏。把 `boot_a_backup.img`、`boot-baldur-uefi-v4-16gb.img` 与 `boot-repack-kernel.py` 放在同一目录执行（需 Python 3）：
 
 ```bat
-:: 16GB 机型示例（12GB 机型请将文件名中的 16gb 全部替换为 12gb）
+:: 16GB 机型示例（12GB / 24GB 机型请将文件名中的 16gb 全部替换为 12gb 或 24gb）
 python -c "import struct; b=open('boot-baldur-uefi-v4-16gb.img','rb').read(); n=struct.unpack_from('<I',b,8)[0]; open('baldur-uefi-kernel.img','wb').write(b[4096:4096+n]); print('OK', n)"
 python boot-repack-kernel.py --self-test boot_a_backup.img
 python boot-repack-kernel.py boot_a_backup.img baldur-uefi-kernel.img boot-baldur-uefi-v4-16gb-custom.img
@@ -128,31 +129,60 @@ adb push baldur-macos-disk.img.gz /data/local/tmp/
 adb shell "su -c 'set -e; gzip -dc /data/local/tmp/baldur-macos-disk.img.gz | dd of=/dev/block/by-name/macos bs=4M; sync; rm -f /data/local/tmp/baldur-macos-disk.img.gz'"
 ```
 
-6. 推送 `baldur-set-tries1` 工具到 `/data/local/tmp/` 并赋予执行权限（仅首次需要）：
+6. 从同一版本的发布包取出 `baldur-set-tries1` 和 [baldur-arm-once.sh](../tools/baldur-boot-gui/ksu_module/dualboot_bootmenu/baldur-arm-once.sh)，保持脚本的 LF 换行。首次使用和升级时都要推送这两个文件，并运行只读预检。
 
 ```bat
-adb push baldur-set-tries1 /data/local/tmp/
-adb shell "su -c 'chmod 755 /data/local/tmp/baldur-set-tries1'"
+adb push baldur-set-tries1 baldur-arm-once.sh /data/local/tmp/ && adb shell "su -c 'chmod 755 /data/local/tmp/baldur-set-tries1 && /data/local/tmp/baldur-set-tries1 --check-b-slot --require-sync'"
 ```
 
-7. 执行下方「二、日常更新 `macos_esp` 与一键切入 macOS」命令即可进入 macOS 27.3。首次启动会自动跳过设置向导并登录默认账户（用户名：`baldur`，密码：`baldur`）。
+`--require-sync` 用于拒绝不会检查 GPT 同步和关闭错误的旧工具。若出现用法提示，请更新工具，切勿删除参数重试。预检成功只输出当前启动盘路径。工具先确认 `boot_a`、`boot_b` 是同一启动盘上的不同块设备，再读取 `xbl_b`、`xbl_config_b`、`uefi_b`、`abl_b`、`tz_b`、`init_boot_b` 各自开头最多 1 MiB。缺失、无法完整读取、小于 4 KiB、样本全零或全为 `0xff` 都会中止。**抽样无法证明固件版本匹配或一定能启动。** 失败时请留在 Android 排查，切勿跳过检查。
+
+7. 按下节更新 `macos_esp`，确认单次启动设置成功后再重启，从图形菜单选择 macOS 27.3。首次启动会自动跳过设置向导并登录默认账户（用户名：`baldur`，密码：`baldur`）。
 
 ---
 
-## 二、日常更新 `macos_esp` 与一键切入 macOS
+## 二、日常更新 `macos_esp` 与单次启动 macOS
 
-前往 [QQ 交流群【Y700 5代 MacOS】](../README.md#交流群) 下载对应内存版本的最新 ESP（**16GB 刷 `baldur-macos-esp-16gb.img.gz`，12GB 刷 `baldur-macos-esp-12gb.img.gz`**），确认设备处于 Android 槽位 A（`adb shell getprop ro.boot.slot_suffix` 输出 `_a`），然后在 Windows CMD 中执行：
+前往 [QQ 交流群【Y700 5代 MacOS】](../README.md#交流群) 下载对应内存版本的最新 ESP（**12GB 刷 `baldur-macos-esp-12gb.img.gz`，16GB 刷 `baldur-macos-esp-16gb.img.gz`，24GB 刷 `baldur-macos-esp-24gb.img.gz`**），确认设备处于 Android 槽位 A（`adb shell getprop ro.boot.slot_suffix` 输出 `_a`），先按上文第 6 步更新工具，然后在 Windows CMD 中执行：
 
 ```bat
-:: 16GB 机型示例（12GB 机型请将文件名替换为 baldur-macos-esp-12gb.img.gz）
-adb push baldur-macos-esp-16gb.img.gz /data/local/tmp/baldur-macos-esp.img.gz && adb shell "su -c 'set -e; gzip -dc /data/local/tmp/baldur-macos-esp.img.gz | dd of=/dev/block/by-name/macos_esp bs=4M; sync; rm -f /data/local/tmp/baldur-macos-esp.img.gz; service call android.hardware.boot.IBootControl/default 9 i32 1; blockdev --flushbufs /dev/block/sde; /data/local/tmp/baldur-set-tries1 /dev/block/sde && reboot'"
+:: 16GB 机型示例（12GB / 24GB 机型请将文件名替换为 baldur-macos-esp-12gb.img.gz 或 baldur-macos-esp-24gb.img.gz）
+adb shell -T "su -c 'sh /data/local/tmp/baldur-arm-once.sh --update-esp-stdin'" < baldur-macos-esp-16gb.img.gz
 ```
 
-命令说明：
+保留 `-T` 和 `<`，用 Windows CMD 直接传入压缩包。请确保 `/data` 有足够空间暂存一份压缩包。装有旧版 KernelSU 菜单模块时，先[更新或停用自动预置](DUALBOOT_BOOT_GUI.md)，防止它在更新中断后重新选择 B。
 
-- `gzip -dc ... | dd of=/dev/block/by-name/macos_esp`：无损更新 1 GiB `macos_esp` 分区，不改动 `macos` 数据盘与 Android 系统。
-- `service call android.hardware.boot.IBootControl/default 9 i32 1`：通过 Android AIDL BootControl HAL 将活动槽位切换至 **B**。
-- `/data/local/tmp/baldur-set-tries1 /dev/block/sde`：仅将 UFS LUN4（`sde`）GPT 中 `boot_b` 的剩余尝试次数设为 `1`（并重算主/备 GPT CRC32），确保**本次启动进入 macOS，下一次重启自动回退 Android**。如果该命令未返回成功，`&& reboot` 不会触发重启。
+手动更新、KernelSU 自动预置和菜单部署时的 ESP 挂载共用 `/data/adb/baldur-arm-once.lock` 目录锁。
+
+1. 脚本检查当前系统运行在 A，预检 B 槽固件，确认 ESP 容量、gzip 完整性和 1 GiB 镜像长度。校验、写入和回读使用同一份私有压缩包。
+2. **覆盖 ESP 前必须确认下一次启动为 A。** 如果菜单已经预置 B，脚本先请求切回 A，同步并重新查询。查询失败、结果不明确或未切回 A 时不会写入 ESP。
+3. 写入前创建 `/data/adb/baldur-esp-incomplete`，同步并逐字节比对写入的 1 GiB 内容后才清除。出现写入或回读错误时，留在 Android，排查后重做完整更新。新版菜单模块发现标记会拒绝预置 B，请勿手动删除标记。
+
+若出现 `Cannot acquire`，请停止操作，检查是否有其他更新或菜单预置正在运行。正常退出和可处理的错误都会释放锁。若断电或进程被强制终止后锁仍存在，请先核实所有更新进程均已结束、下一次启动槽位安全，再检查残留目录，切勿在运行中强行解锁。
+
+ESP 验证完成并再次通过固件预检后，脚本请求切 B、刷新缓存、干跑检查 GPT 和活动槽，再正式写入 `tries=1, successful=0`。工具写入前还会复查固件和启动盘。只有写入、同步和最后一次刷新全部通过才会输出 `ARMED_OK`。**仅当上一条命令退出码为 0 且看到该标记，才单独执行以下命令。**
+
+```bat
+adb reboot
+```
+
+使用内置图形菜单的镜像时，首次启动默认选中 Android。**在 8 秒内按音量键暂停倒计时，选中 macOS 后短按电源键确认。** 此后默认选中上次手动确认的系统。macOS 正常重启可回到菜单。若希望每次从 Android 重启也显示菜单，请安装 [KernelSU 自动预置模块](DUALBOOT_BOOT_GUI.md)。
+
+### 切槽失败时的处理
+
+**报错或连接中断时不要重启，也不要单独重试切 B。** 从请求切 B 开始，脚本遇到错误会尝试请求切回 A 并查询下一次启动槽位。请保留完整日志，按以下结果排查。
+
+- `ROLLBACK_CONFIRMED` 表示 BootControl 已报告下次启动为 A。本次安装仍然失败，请先查明原始报错。
+- `ROLLBACK_FAILED` 表示回退请求或同步失败，或下一次启动仍指向 B。
+- `ROLLBACK_UNVERIFIED` 表示未能读取可靠的活动槽位。不要将请求已发出视为回退成功。
+
+在 Android 端可以单独查询下一次启动槽位。只有命令成功且输出 `0` 才能确认 A，`1` 表示 B。
+
+```bat
+adb shell "su -c 'sh /data/local/tmp/baldur-arm-once.sh --next-slot'"
+```
+
+脚本优先使用 `bootctl get-active-boot-slot`，仅在系统没有该命令时查询 AIDL BootControl 的 `getActiveBootSlot`。查询失败请保持供电，留在 Android 排查。`ro.boot.slot_suffix` 只说明当前运行槽位。突然断电或进程被强制终止时，脚本可能来不及回退。
 
 ---
 

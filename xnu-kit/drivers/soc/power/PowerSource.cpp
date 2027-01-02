@@ -244,11 +244,13 @@ public:
         return newPack;
     }
     void stale() {
+        reserveState = {};
         property("TelemetryValid", kOSBooleanFalse);
         adapter({});
         powerTelemetry({});
         updateStatus();
     }
+    void wake() { reserveState = {}; }
 };
 OSDefineMetaClassAndStructors(AppleSmartBattery, IOPMPowerSource)
 
@@ -256,6 +258,7 @@ namespace baldurpower {
 static AppleSmartBattery *published;
 
 void invalidate() { if (published) published->stale(); }
+void wake() { if (published) published->wake(); }
 
 bool publish(IOService *owner, const PbmState &b, const Sm8750ChargeContract &c, const ChargeView &view, uint64_t now) {
     const int fields[] = {PbmStatus, PbmPresent, PbmCapacity, PbmVoltage, PbmCurrent, PbmTemperature,

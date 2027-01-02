@@ -2488,23 +2488,28 @@ struct Sm8850Model {
       if (l.find(text) != std::string::npos) return true;
     return false;
   }
-  // The bridges between the decoder and the memory's network come out of their reset whole only after all four resets stood together for 400 us (the
-  // manufacturer's driver). Let go earlier they can stop the network at the next access.
+  // The four resets as Qualcomm's driver does them (msm_vidc_iris4.c): asserted in the order of aresReg
+  // (AXI1 -> AXI0 -> MVS0C -> MVS0), held together for 400 us, and released in reverse order.
   uint32_t waysHeldUs = 0;
   unsigned waysReset = 0;
   uint32_t &aresReg(unsigned i)
   {
-    const uint64_t pa[4] = {kGcc + sm8850::kGccVideoAxi0, kGcc + sm8850::kGccVideoAxi1, sm8850::kVideoCc + sm8850::kCcMvs0cFreerun,
+    const uint64_t pa[4] = {kGcc + sm8850::kGccVideoAxi1, kGcc + sm8850::kGccVideoAxi0, sm8850::kVideoCc + sm8850::kCcMvs0cFreerun,
                             sm8850::kVideoCc + sm8850::kCcMvs0Freerun};
     return R(pa[i]);
   }
   unsigned waysInReset() { unsigned n = 0; for (unsigned i = 0; i < 4; ++i) n += (aresReg(i) & kCbcrAres) != 0; return n; }
-  void aresChange(uint32_t from, uint32_t to)       // before the register changes
+  void aresChange(uint32_t from, uint32_t to, uint64_t pa)       // before the register changes
   {
-    if (!(from & kCbcrAres) && (to & kCbcrAres) && !waysInReset()) waysHeldUs = 0;
+    const unsigned held = waysInReset();                         // both ways the register's turn: the first held ones are set, the last one goes first
+    if (!(from & kCbcrAres) && (to & kCbcrAres)) {
+      if (!held) waysHeldUs = 0;
+      if (held == 4 || &aresReg(held) != &R(pa)) violation("a reset is set out of its turn, as number %u", held + 1);
+    }
     if ((from & kCbcrAres) && !(to & kCbcrAres)) {
       if (waysHeldUs < 400) violation("a reset is let go after %u us with all four held", waysHeldUs);
-      if (waysInReset() == 1) ++waysReset;
+      if (held == 0 || &aresReg(held - 1) != &R(pa)) violation("a reset is let go out of its turn, with %u held", held);
+      if (held == 1) ++waysReset;
     }
   }
   void delayUs(uint32_t us)
@@ -2667,7 +2672,7 @@ struct Sm8850Model {
       event(o == sm8850::kGccVideoAxi0 ? "reset axi0" : "reset axi1");
       if (mvs0cOn()) violation("SM8850 GCC ARES while MVS0C GDSC on");
     }
-    if (o == sm8850::kGccVideoAxi0 || o == sm8850::kGccVideoAxi1) aresChange(old, v);
+    if (o == sm8850::kGccVideoAxi0 || o == sm8850::kGccVideoAxi1) aresChange(old, v, kGcc + o);
     R(kGcc + o) = v;
   }
 
@@ -2758,7 +2763,7 @@ struct Sm8850Model {
       event(o == sm8850::kCcMvs0cFreerun ? "reset core" : "reset vcodec0");
       if (mvs0cOn()) violation("SM8850 VIDEO_CC ARES with MVS0C on");
     }
-    if (o == sm8850::kCcMvs0cFreerun || o == sm8850::kCcMvs0Freerun) aresChange(R(sm8850::kVideoCc + o), v);
+    if (o == sm8850::kCcMvs0cFreerun || o == sm8850::kCcMvs0Freerun) aresChange(R(sm8850::kVideoCc + o), v, sm8850::kVideoCc + o);
     const int ri = rcgIndex(o);
     if (ri >= 0 && o == rcgBase(ri) && (v & kRcgUpdate)) rcgs[ri].pending = true;
     const uint32_t prev = R(sm8850::kVideoCc + o);
@@ -3198,6 +3203,25 @@ static void testSm8850Bringup()
       CHECK(b->resumeResident() == kOk && b->pst.on && m->waysReset == sleep);
     }
     CHECK(b->teardown() == kOk && m->allOff() && m->waysReset == 4 && m->violations.empty());
+    // Negative check: out-of-order assertion (AXI0 before AXI1) and out-of-order release (AXI1 before MVS0) fail.
+    {
+      auto badAssert = std::make_unique<Sm8850Model>();
+      badAssert->wr(kGcc + sm8850::kGccVideoAxi0, badAssert->rd(kGcc + sm8850::kGccVideoAxi0) | kCbcrAres);
+      CHECK(badAssert->violations.size() == 1 && badAssert->violations[0].find("set out of its turn") != std::string::npos);
+    }
+    {
+      auto badRelease = std::make_unique<Sm8850Model>();
+      badRelease->mxc = kMxcLowSvs;
+      badRelease->mmcx = kMmcxLowSvs;
+      badRelease->R(kGcc + sm8850::kGccVideoAhb) = kCbcrEnable;
+      const uint64_t order[4] = {kGcc + sm8850::kGccVideoAxi1, kGcc + sm8850::kGccVideoAxi0,
+                                 sm8850::kVideoCc + sm8850::kCcMvs0cFreerun, sm8850::kVideoCc + sm8850::kCcMvs0Freerun};
+      for (uint64_t pa : order) badRelease->wr(pa, badRelease->rd(pa) | kCbcrAres);
+      badRelease->delayUs(sm8850::kResetHoldUs);
+      CHECK(badRelease->violations.empty());
+      badRelease->wr(order[0], badRelease->rd(order[0]) & ~kCbcrAres);
+      CHECK(badRelease->violations.size() == 1 && badRelease->violations[0].find("let go out of its turn") != std::string::npos);
+    }
   }
   // F. Boot #2 regression: SM8850 cmd-db with >16 ARC entries (20 active levels, 32- and 40-entry padded aux tables)
   //    and an empty slave header slot 0 before ARC/BCM slots + zero-address placeholder entry.

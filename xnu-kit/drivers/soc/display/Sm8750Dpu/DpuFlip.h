@@ -42,6 +42,7 @@
 #endif
 #include "DpuClean.h"
 #include "DpuCursor.h"
+#include "DpuFaultRun.h"
 #include "DpuSmmu.h"
 #include "DpuCadence.h"
 #include "DpuScale.h"
@@ -233,6 +234,7 @@ struct Config {
   uint32_t summaryS = 60;     // the rate-limited summary line
   uint32_t detailFlips = 8;   // flips logged one by one
   uint32_t cadenceS = 0;      // sm8750-dpu-cadence=S (default 0 off): a "cadence N:" line every S s of flips (DpuCadence.h)
+  bool faultRecover = false;  // sm8750-dpu-fault-recover=1 (default off): clear transient SMMU faults within budget
 };
 
 enum class State : uint8_t { off, ready, failed };
@@ -323,6 +325,7 @@ struct Stats {
   uint64_t cleanSkips = 0, cleanInits = 0, cleanFailures = 0, cleanCheckUs = 0;
   uint64_t cleanFull = 0, cleanPolicyWrites = 0, cleanUnderruns = 0;
   uint64_t cleanReasons[unsigned(CleanReason::count)] = {};
+  uint64_t faults = 0, faultsRecovered = 0;
 
   void recordCleanShown(CleanEpoch::Action action)
   {
@@ -360,6 +363,8 @@ class Flipper {
   smmu::Tables tables;
   smmu::Slots slots;
   smmu::CursorSlots cursorSlots;
+  static_assert(fault::kFaultClean >= smmu::kSlots, "a bad slot has to come back before its faults are forgotten");
+  fault::DpuFaultRun faultRun{};
   uint64_t guardPa = 0;
   scale::Saved scaling[4];
   bool scaleReady = false;
@@ -769,7 +774,7 @@ class Flipper {
             plan.bank, plan.group, plan.stage == smmu::Stage::s1 ? "stage 1" : "stage 2", plan.cbar, plan.cba2r, found.sctlr, found.tcr,
             found.tcr2, found.ttbr0hi, found.ttbr0lo, found.mair0, live.idr0, live.idr2, smmu::kPaBits[plan.pasize], (unsigned long long)tables.pa,
             smmu::kTablePages, smmu::kWindowBase, smmu::kSlots);
-    const smmu::EnableResult r = smmu::enableBank(plan, found, tables.pa, 50000, io);
+    const smmu::EnableResult r = smmu::enableBank(plan, found, tables.pa, 50000, io, cfg.faultRecover);
     const smmu::BankRegs now = smmu::readBank(io, plan.cb);
     if (!r.ok) {
       hw.note("smmu: translation NOT on: %s; fsr %08x far %08x%08x fsynr0 %08x after %u us; bank %s (sctlr %08x ttbr0 %08x%08x)", r.why, r.fsr,
@@ -783,8 +788,9 @@ class Flipper {
     }
     smmuOn = true;
     change.permit.context = Context::dpu;
-    hw.note("smmu: translation on in place: sctlr %08x tcr %08x tcr2 %08x ttbr0 %08x%08x mair0 %08x; fsr 0 for %u us of the display's "
-            "own fetches", now.sctlr, now.tcr, now.tcr2, now.ttbr0hi, now.ttbr0lo, now.mair0, r.watchedUs);
+    hw.note("smmu: translation on in place: sctlr %08x tcr %08x tcr2 %08x ttbr0 %08x%08x mair0 %08x%s; fsr 0 for %u us of the display's "
+            "own fetches", now.sctlr, now.tcr, now.tcr2, now.ttbr0hi, now.ttbr0lo, now.mair0,
+            cfg.faultRecover ? (r.hupcfActive ? " (HUPCF on)" : " (HUPCF ignored)") : "", r.watchedUs);
     return true;
   }
   bool smmuStop(const char *why)
@@ -798,10 +804,18 @@ class Flipper {
     }
     SmmuIo io{hw};
     const SmmuSurvey live = contextSurvey();
-    const bool owned = (change.permit.context == Context::dpu || change.permit.context == Context::unknown) &&
-                       ownsDisplayBank(live) &&
-                       smmu::sameBankRegs(smmu::bankRegs(uniqueSmmuRoute(live, kStreamDpu)->bank),
-                                          smmu::wantRegs(plan, found, tables.pa));
+    bool owned = (change.permit.context == Context::dpu || change.permit.context == Context::unknown) &&
+                 ownsDisplayBank(live);
+    if (owned) {
+      smmu::BankRegs cur = smmu::bankRegs(uniqueSmmuRoute(live, kStreamDpu)->bank);
+      smmu::BankRegs exp = smmu::wantRegs(plan, found, tables.pa, cfg.faultRecover);
+      if (cfg.faultRecover) {
+        // Arm IHI 0062 §3.7.3 allows SCTLR.HUPCF to be RAZ/WI; normalize bit 8 so readback check holds either way.
+        cur.sctlr &= ~smmu::kSctlrHupcf;
+        exp.sctlr &= ~smmu::kSctlrHupcf;
+      }
+      owned = smmu::sameBankRegs(cur, exp);
+    }
     const bool ok = owned && smmu::restoreBank(plan, found, io);
     const smmu::BankRegs now = smmu::readBank(io, plan.cb);
     hw.note("smmu: translation back as found (%s): %s (sctlr %08x ttbr0 %08x%08x tcr %08x)", why, ok ? "done" : "readback DIFFERS",
@@ -1068,11 +1082,51 @@ class Flipper {
     out.slot = out.target.visible() ? cs : -1;
     return kSm8750DpuFlipShown;
   }
+  // Check SMMU FSR (and clear non-fatal transient faults when cfg.faultRecover is enabled).
+  // Returns true if the display must revert to the boot framebuffer (either recovery is off, or faultRun.over latched).
+  bool checkFault(const char *where, const char *revertWhy, bool *sawFault = nullptr)
+  {
+    if (sawFault) *sawFault = false;
+    const uint32_t f = fsr();
+    if (!(f & smmu::kFsrFaults)) return cfg.faultRecover && faultRun.over;
+    if (sawFault) *sawFault = true;
+    // Read FAR and FSYNR0 before clearing FSR; clearing FSR invalidates syndrome registers.
+    const uint32_t farHi = hw.smmuRd(plan.cb + smmu::kFarHi);
+    const uint32_t farLo = hw.smmuRd(plan.cb + smmu::kFarLo);
+    const uint32_t fsynr0 = hw.smmuRd(plan.cb + smmu::kFsynr0);
+    if (!cfg.faultRecover) {
+      hw.note("%s: SMMU fault: fsr %08x far %08x%08x fsynr0 %08x", where, f, farHi, farLo, fsynr0);
+      revert(revertWhy);
+      return true;
+    }
+    SmmuIo io{hw};
+    (void)smmu::clearFault(io, plan.cb);
+    const uint32_t nowMs = uint32_t(hw.nowUs() / 1000);
+    const bool beforeOver = faultRun.over;
+    fault::faultFound(faultRun, nowMs);
+    ++st.faults;
+    if (faultRun.over) {
+      hw.note("%s: SMMU fault #%llu (over budget): fsr %08x far %08x%08x fsynr0 %08x",
+              where, (unsigned long long)st.faults, f, farHi, farLo, fsynr0);
+      revert(revertWhy);
+      return true;
+    }
+    ++st.faultsRecovered;
+    if (st.faults <= 8 || st.faults % 1000 == 0 || faultRun.over != beforeOver) {
+      hw.note("%s: SMMU fault #%llu: fsr %08x far %08x%08x fsynr0 %08x, cleared, continuing",
+              where, (unsigned long long)st.faults, f, farHi, farLo, fsynr0);
+    }
+    return false;
+  }
+
   uint32_t flipCursorOnly(Sm8750DpuFlipRequest &r)
   {
     const uint64_t t0 = hw.nowUs();
     r.latchUs = r.workUs = 0;
     if (state != State::ready || !cursorReady || slots.shown < 0) return refuse(r, kSm8750DpuFlipOff);
+    bool preFault = false;
+    if (cfg.faultRecover && checkFault("cursor", "an SMMU fault at a cursor flip", &preFault))
+      return refuse(r, kSm8750DpuFlipFault);
     PreparedCursor pc{};
     const uint32_t curErr = prepareCursor(r.cursor, pc, true);
     if (curErr != kSm8750DpuFlipShown) return refuse(r, curErr);
@@ -1089,17 +1143,14 @@ class Flipper {
     const uint64_t p0 = hw.nowUs();
     const Latch l = flushCombined(nullptr, &pc.target, -1, pc.slot);
     r.latchUs = l.us;
-    const uint32_t f = fsr();
-    if (f & smmu::kFsrFaults) {
-      hw.note("cursor: SMMU fault: fsr %08x far %08x%08x fsynr0 %08x", f, hw.smmuRd(plan.cb + smmu::kFarHi),
-              hw.smmuRd(plan.cb + smmu::kFarLo), hw.smmuRd(plan.cb + smmu::kFsynr0));
-      revert("an SMMU fault at a cursor flip");
+    bool postFault = false;
+    if (checkFault("cursor", "an SMMU fault at a cursor flip", &postFault))
       return refuse(r, kSm8750DpuFlipFault);
-    }
     if (!l.ok) {
       noteLatchTimeout(l, "a cursor flip");
       return refuse(r, kSm8750DpuFlipLatch);
     }
+    if (cfg.faultRecover && !preFault && !postFault) fault::faultNone(faultRun);
     if (const uint32_t u = underruns()) noteUnderrun(u, "at a cursor flip");
     cursorSlots.shown = pc.slot;
     cursorSlots.pending = -1;
@@ -1131,6 +1182,9 @@ class Flipper {
     const uint64_t t0 = hw.nowUs();
     r.latchUs = r.workUs = 0;
     if (state != State::ready) return refuse(r, kSm8750DpuFlipOff);
+    bool preFault = false;
+    if (cfg.faultRecover && checkFault("flip", "an SMMU fault at a flip", &preFault))
+      return refuse(r, kSm8750DpuFlipFault);
     const Need need = checkSurface(r);
     if (need.result != kSm8750DpuFlipShown) return refuse(r, need.result);
     const uint32_t sw = r.sourceWidth ? r.sourceWidth : kPanelWidth, sh = r.sourceHeight ? r.sourceHeight : kPanelHeight;
@@ -1213,17 +1267,14 @@ class Flipper {
     const Latch l = flushCombined(baseChanged ? &t : nullptr, curNewProgram ? &pc.target : nullptr,
                                   baseChanged ? s : -1, curNewProgram ? pc.slot : -1);
     r.latchUs = l.us;
-    const uint32_t f = fsr();
-    if (f & smmu::kFsrFaults) {
-      hw.note("flip: SMMU fault: fsr %08x far %08x%08x fsynr0 %08x", f, hw.smmuRd(plan.cb + smmu::kFarHi), hw.smmuRd(plan.cb + smmu::kFarLo),
-              hw.smmuRd(plan.cb + smmu::kFsynr0));
-      revert("an SMMU fault at a flip");
+    bool postFault = false;
+    if (checkFault("flip", "an SMMU fault at a flip", &postFault))
       return refuse(r, kSm8750DpuFlipFault);
-    }
     if (!l.ok) {   // pending keeps the window: the hardware may still latch it
       noteLatchTimeout(l, "a flip");
       return refuse(r, kSm8750DpuFlipLatch);
     }
+    if (cfg.faultRecover && !preFault && !postFault) fault::faultNone(faultRun);
     if (const uint32_t u = underruns()) noteUnderrun(u, "at a flip");
     if (baseChanged) {
       slots.shown = s;
@@ -1301,18 +1352,13 @@ class Flipper {
     return r.surface ? flipSurface(r, producerComplete) : toBoot(r);
   }
 
-  // The watch while a surface is shown (the caller's thread, every cfg.watchS): a fault reverts, an underrun is counted. Also the
-  // summary.
+  // The watch while a surface is shown (the caller's thread, every cfg.watchS): a fault clears (under faultRecover) or reverts;
+  // never calls faultNone() here so idle screens cannot reset a sticky slot fault run. An underrun is counted. Also the summary.
   void watch()
   {
     if (state == State::ready && (slots.shown >= 0 || cursorSlots.shown >= 0)) {
-      const uint32_t f = fsr();
-      if (f & smmu::kFsrFaults) {
-        hw.note("watch: SMMU fault: fsr %08x far %08x%08x fsynr0 %08x", f, hw.smmuRd(plan.cb + smmu::kFarHi), hw.smmuRd(plan.cb + smmu::kFarLo),
-                hw.smmuRd(plan.cb + smmu::kFsynr0));
-        revert("an SMMU fault while a surface was shown");
-      } else if (const uint32_t u = underruns()) {
-        noteUnderrun(u, "while a surface was shown");
+      if (!checkFault("watch", "an SMMU fault while a surface was shown")) {
+        if (const uint32_t u = underruns()) noteUnderrun(u, "while a surface was shown");
       }
     }
     summary(false);
@@ -1383,7 +1429,8 @@ class Flipper {
     hw.note("flips: %llu in the last %llu s (%llu in all: latch mean %llu us max %llu us; %llu shown again; %llu maps mean %llu us; "
             "%llu cleans mean %llu us; %llu back to the boot framebuffer); refused: format %llu planes %llu size %llu stride %llu "
             "align %llu memory %llu slots %llu clean %llu off %llu; copies avoided %llu, CPU time saved ~%llu ms (copies at %llu us mean "
-            "minus %llu ms of flip work); latch timeouts %llu (%llu latched later), underruns %llu; vsync interrupts %llu (%s); state %s",
+            "minus %llu ms of flip work); latch timeouts %llu (%llu latched later), underruns %llu, smmu faults %llu (recovered %llu); "
+            "vsync interrupts %llu (%s); state %s",
             (unsigned long long)st.windowFlips, (unsigned long long)((now - st.windowStartUs) / 1000000), (unsigned long long)st.flips,
             (unsigned long long)(st.flips ? st.latchUs / st.flips : 0), (unsigned long long)st.latchMaxUs, (unsigned long long)st.reshows,
             (unsigned long long)st.maps, (unsigned long long)(st.maps ? st.mapUs / st.maps : 0), (unsigned long long)st.cleans,
@@ -1395,6 +1442,7 @@ class Flipper {
             (unsigned long long)st.refused[kSm8750DpuFlipOff], (unsigned long long)(st.flips + st.reshows), (unsigned long long)(saved / 1000),
             (unsigned long long)(st.flips + st.reshows ? st.copyUs / (st.flips + st.reshows) : 0), (unsigned long long)(st.workUs / 1000),
             (unsigned long long)st.latchTimeouts, (unsigned long long)st.lateLatches, (unsigned long long)st.underruns,
+            (unsigned long long)st.faults, (unsigned long long)st.faultsRecovered,
             (unsigned long long)hw.irqCount(), hw.irqLive() ? "live" : "polled",
             state == State::ready ? "serving" : state == State::failed ? "off for the boot (copies)" : "not serving");
     st.formatClean([&](auto... args) { hw.note(args...); });

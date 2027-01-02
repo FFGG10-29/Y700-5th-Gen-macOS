@@ -327,7 +327,7 @@ IOReturn Sm8750WifiEthernet::queueWorkLoopAction(OSObject *owner, void *arg0, vo
   const bool run = self->fQueueEnabled && self->fQueueLink;
   if (self->fQueue && run != self->fQueueRunning) {
     // Direct calls to the concrete k27 family implementations (same pattern as Sm8750UsbNet).
-    self->fQueue->IOBasicOutputQueue::setCapacity(run ? SM8750_WIFI_NET_QUEUE_SLOTS : 0);
+    self->fQueue->IOBasicOutputQueue::setCapacity(run ? SM8750_WIFI_NET_QUEUE_SLOTS * 4u : 0);
     if (run) self->fQueue->IOBasicOutputQueue::start();
     else {
       self->fQueue->IOBasicOutputQueue::stop();  // waits for an in-flight output callback

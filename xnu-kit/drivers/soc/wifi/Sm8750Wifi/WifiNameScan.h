@@ -19,6 +19,63 @@ namespace sm8750wifi {
 // The ends of an ask that did not scan (the errno the front end logs): the radio may not scan now, or no scan ran.
 constexpr int kLiveBusyError = 16, kLiveNoScanError = 5;   // EBUSY, EIO (Darwin)
 
+// Associated background scan traffic deferral & bounded staleness limits.
+constexpr uint64_t kBgScanTrafficQuietUs = 15000000ULL;   // 15 s of no RX/TX completions before background scan
+constexpr uint32_t kBgScanTrafficDeferMs = 15000u;        // defer associated bgscan in 15 s increments while busy
+constexpr uint32_t kBgScanMaxDeferMs = 300000u;           // 5 min upper bound so AP list cannot go stale forever
+constexpr uint32_t kLiveScanCacheFreshMs = 15000u;        // reuse recent scan list while associated and busy
+
+inline bool bgScanTrafficBusy(uint64_t nowUs, uint64_t lastTrafficUs, uint64_t quietUs = kBgScanTrafficQuietUs)
+{
+  return lastTrafficUs != 0 && nowUs >= lastTrafficUs && (nowUs - lastTrafficUs) < quietUs;
+}
+
+enum BgScanGate : uint32_t { kBgGateRun = 0, kBgGateDefer, kBgGateCancel };
+
+// Gate associated background scans: idle and explicit live scans always run; associated scans honor bgScanS==0
+// (cancel) and defer while traffic is active, bounded by maxDeferMs from when the scan first became due.
+inline BgScanGate bgScanAssociatedGate(bool idle, bool explicitScan, uint32_t bgScanS, bool trafficBusy,
+                                       uint64_t nowMs, uint64_t dueSinceMs,
+                                       uint32_t maxDeferMs = kBgScanMaxDeferMs)
+{
+  if (idle || explicitScan) return kBgGateRun;
+  if (bgScanS == 0) return kBgGateCancel;
+  if (trafficBusy) {
+    if (dueSinceMs != 0 && nowMs >= dueSinceMs && (nowMs - dueSinceMs) >= maxDeferMs) return kBgGateRun;
+    return kBgGateDefer;
+  }
+  return kBgGateRun;
+}
+
+// Worker-owned handling when machdep.sm8750_wifi_bgscan rises from 0 to a positive interval (or leaves a zero
+// deadline after an earlier interval==0 scan). Never mutates already-armed or in-flight scans.
+inline bool bgScanCheckIntervalRestart(uint32_t &bgScanState, uint64_t &bgScanNext, uint32_t &lastIntervalS,
+                                       uint32_t intervalS, uint64_t nowMs, bool stopping,
+                                       uint32_t stateNone, uint32_t stateOver)
+{
+  const uint32_t prev = lastIntervalS;
+  lastIntervalS = intervalS;
+  if (intervalS == 0 || stopping) return false;
+  if (bgScanState == stateNone) {
+    bgScanState = stateOver;
+    bgScanNext = nowMs + uint64_t(intervalS) * 1000ULL;
+    return true;
+  }
+  if (bgScanState == stateOver && bgScanNext == 0 && (prev == 0 || intervalS > 0)) {
+    bgScanNext = nowMs + uint64_t(intervalS) * 1000ULL;
+    return true;
+  }
+  return false;
+}
+
+inline bool liveScanCanUseCache(bool associated, bool trafficBusy, uint32_t scanCount,
+                                uint64_t nowMs, uint64_t lastScanAtMs,
+                                uint32_t freshMs = kLiveScanCacheFreshMs)
+{
+  return associated && trafficBusy && scanCount > 0 && lastScanAtMs != 0 &&
+         nowMs >= lastScanAtMs && (nowMs - lastScanAtMs) < freshMs;
+}
+
 struct NameScan {
   WmiScanName names[kScanNamesMax];   // what the probes carry (the planned request points here)
   uint32_t nameCount = 0;

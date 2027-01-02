@@ -369,6 +369,15 @@ public:
   // one; the reconnect watchdog starts over, its budget and its 10 s, so it does not act on the session that ended. A partner, or
   // nothing known, sets the override again: the default, which every takeover sets (Linux: the role back to device, or run_stop's
   // pre_run_stop). A write the Hal could not make (asleep) waits for a later pass.
+  void resetPortWatch(uint32_t currentDetaches)
+  {
+    detachesSeen = currentDetaches;
+    overrideCleared = false;
+    reconnects = 0;
+    recoveryRow = 0;
+    recoveryGaveUp = false;
+  }
+
   void followPort()
   {
     uint32_t detaches = 0;

@@ -1,0 +1,15 @@
+Upstream sources for tools/baldur-osk/touchkeys/:
+
+- liouly/TouchKeys (https://github.com/liouly/TouchKeys, BSD-2-Clause-Patent):
+  Desktop virtual keyboard engine (BaldurKeys.{h,m}, BaldurPinyin.{h,m}, BaldurKeyBoard.h,
+  BaldurOskFocus.h, BaldurLock.h, BaldurLift.h, PanelLiftMessage.h, VoiceTouch.h,
+  VoiceInput.h, Dictation.h, Draft.h, Recognize.h).
+- juniorWee/y700-gen5-macos (BaldurDesktop/osk, BSD-2-Clause-Patent):
+  Original keyboard layout, drawing, libmecabra Pinyin, and lock-screen hooks.
+- Nothing1024/y700-gen3-macos (commit e0b0047):
+  SkyLight lock-screen space approach (see licenses/LICENSE.y700-gen3-macos).
+- k2-fsa/sherpa-onnx v1.12.23 (Apache-2.0, see licenses/sherpa-onnx-LICENSE) and
+  ONNX Runtime (MIT, see licenses/onnxruntime-LICENSE):
+  Linked as static libraries for offline speech recognition.
+- FunAudioLLM/SenseVoice (see licenses/SenseVoice-LICENSE):
+  On-demand downloadable int8 speech model managed by /opt/baldur/bin/baldur-voice-model.

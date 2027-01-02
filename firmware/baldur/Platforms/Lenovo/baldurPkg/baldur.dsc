@@ -18,7 +18,7 @@
   # 2 = SM8850-1-AD (4.60 GHz)
   SOC_TYPE                       = 2
 !ifndef BALDUR_RAM_GB
-  # 16 = 13 GiB high DDR (0x8C0000000..0xC00000000); 12 = 9 GiB high DDR (0x8C0000000..0xB00000000)
+  # 24 = 21 GiB high DDR (0x8C0000000..0xE00000000); 16 = 13 GiB (0x8C0000000..0xC00000000); 12 = 9 GiB (0x8C0000000..0xB00000000)
   BALDUR_RAM_GB                  = 16
 !endif
 

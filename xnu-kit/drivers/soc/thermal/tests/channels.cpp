@@ -99,24 +99,29 @@ int main()
     check(e.c.gen == Gen::gen4 && e.c.fullScale() == 0xffff, "sm8850 gen4 full scale");
   }
 
-  // SM8850 SPMI v8 arbiter detection, Win::map APID lookup (ppid = map & 0xfff), EE=0 preference,
-  // and directObsv single-APID reads for APID >= 1024.
+  // SM8850 SPMI v8 arbiter detection, Win::map 13-bit APID lookup (ppid = map & 0x1fff), EE=0 preference,
+  // directObsv single-APID reads for APID >= 1024, and Win::chnl TYPE/SUBTYPE XPU verification gate.
   struct MockV8 {
     uint32_t ver = 0x80000001u;
     uint32_t feat = 2048u;
+    uint32_t bus1 = 1024u;
     uint32_t obsLastCmdOff = 0xffffffffu;
     uint32_t obsLastCmdVal = 0;
     uint32_t obsRdata0 = 0x12345678u;
+    uint32_t chnlRdata0 = 0x00005678u;
+    uint32_t chnlReads = 0;
     static uint32_t rd(void *p, Win w, uint32_t off)
     {
       auto *m = static_cast<MockV8 *>(p);
-      if (w == Win::core) return off == 0 ? m->ver : (off == 4 ? m->feat : 0u);
+      if (w == Win::core) return off == 0 ? m->ver : (off == 4 ? m->feat : (off == 8 ? m->bus1 : 0u));
       if (w == Win::map) {
+        if (off == 4u * 80u) return 0x00001090u;    // 13-bit PPID 0x1090 (bit 12 set) — must NOT match 0x090!
         if (off == 4u * 120u) return 0x00010090u;   // PPID 0x090 owned by EE 4
         if (off == 4u * 1500u) return 0x00000090u;  // PPID 0x090 owned by EE 0 (APPS)
         return 0u;
       }
       if (w == Win::cnfg) {
+        if (off == 4u * 80u) return 0u;
         if (off == 4u * 120u) return 4u;
         if (off == 4u * 1500u) return 0u;
         return 7u;
@@ -124,6 +129,10 @@ int main()
       if (w == Win::obsv) {
         if (off == kChStatus) return kChDone;
         if (off == kChRdata0) return m->obsRdata0;
+      }
+      if (w == Win::chnl) {
+        if (off == kChStatus) return kChDone;
+        if (off == kChRdata0) return m->chnlRdata0;
       }
       return 0u;
     }
@@ -134,6 +143,9 @@ int main()
         m->obsLastCmdOff = off;
         m->obsLastCmdVal = v;
       }
+      if (w == Win::chnl && off == kChCmd) {
+        ++m->chnlReads;
+      }
     }
     static void delay(void *, uint32_t) {}
     static uint64_t now(void *) { return 0; }
@@ -142,11 +154,36 @@ int main()
   Adc v8Adc;
   check(v8Adc.find(v8Io) == Err::none, "spmi v8 adc find");
   check(v8Adc.arbiter.v8 && !v8Adc.arbiter.v7 && v8Adc.arbiter.count == 2048u, "spmi v8 arbiter detect");
-  check(v8Adc.where.apid == 1500 && v8Adc.where.owner == 0 && v8Adc.where.entries == 2u, "spmi v8 ee0 apid preference");
+  check(v8Adc.where.apid == 1500 && v8Adc.where.owner == 0 && v8Adc.where.entries == 2u, "spmi v8 13-bit ppid & ee0 preference");
   check(v8Adc.bus.directObsv && v8Adc.bus.apid == 1500, "spmi v8 directObsv enabled");
   uint8_t buf[2]{};
   check(v8Adc.bus.read(kRegType, buf, 2) == Err::none, "spmi v8 directObsv read apid>=1024");
   check(v8.obsLastCmdOff == kChCmd && buf[0] == 0x78 && buf[1] == 0x56, "spmi v8 directObsv offset 0 & payload");
+
+  // Writes must remain blocked on SPMI v8 until Win::chnl ExtReadL TYPE/SUBTYPE matches Win::obsv.
+  v8Adc.enableWrites();
+  check(!v8Adc.bus.writes, "spmi v8 writes blocked before chnl TYPE/SUBTYPE verify");
+  check(v8Adc.verifyWriteChannel(0x78, 0x56) == Err::none && v8.chnlReads == 1u, "spmi v8 chnl verify match");
+  v8Adc.enableWrites();
+  check(v8Adc.bus.writes, "spmi v8 writes enabled after chnl verify");
+
+  // Mismatched Win::chnl TYPE/SUBTYPE must fail closed and refuse writes.
+  MockV8 v8Bad;
+  v8Bad.chnlRdata0 = 0x00009978u;
+  Io v8BadIo{&v8Bad, MockV8::rd, MockV8::wr, MockV8::delay, MockV8::now};
+  Adc v8BadAdc;
+  check(v8BadAdc.find(v8BadIo) == Err::none, "spmi v8 bad-chnl find");
+  check(v8BadAdc.verifyWriteChannel(0x78, 0x56) == Err::configMismatch, "spmi v8 chnl mismatch rejected");
+  v8BadAdc.enableWrites();
+  check(!v8BadAdc.bus.writes, "spmi v8 writes stay disabled after chnl mismatch");
+
+  // bus0 + bus1 > 8192 must be rejected.
+  MockV8 v8Overflow;
+  v8Overflow.feat = 5000u;
+  v8Overflow.bus1 = 4000u;
+  Io v8OverflowIo{&v8Overflow, MockV8::rd, MockV8::wr, MockV8::delay, MockV8::now};
+  Adc v8OverflowAdc;
+  check(v8OverflowAdc.find(v8OverflowIo) == Err::notArbiterV7, "spmi v8 bus0+bus1 > 8192 rejected");
 
   if (!failures) std::printf("channels: ok\n");
   return failures != 0;

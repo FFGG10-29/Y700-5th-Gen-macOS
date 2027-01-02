@@ -305,8 +305,7 @@ constexpr uint32_t sm8750_spmi_tag_of(const char *name)
 #include <kern/thread.h>
 #include <machine/machine_routines.h>
 
-extern "C" Sm8750SpmiWords sm8750_spmi_words;        // Bus 0 (Sm8750Gpu / BaldurGpuGlue)
-extern "C" Sm8750SpmiWords sm8750_spmi_bus1_words;   // Bus 1 (SM8850 dual-bus arbiter: e.g. pmih010x USB repeater)
+extern "C" Sm8750SpmiWords sm8750_spmi_words;   // Sm8750Gpu's (board/Sm8750Gpu.cpp)
 
 #ifndef SM8750_KEXT_NAME
 #define SM8750_KEXT_NAME "SPMI"
@@ -326,20 +325,15 @@ inline constexpr Sm8750SpmiLockOps sm8750_spmi_kernel_ops = {nullptr, sm8750_spm
                                                            sm8750_spmi_kernel_self, sm8750_spmi_kernel_spin, sm8750_spmi_kernel_now};
 constinit inline Sm8750SpmiLock sm8750_spmi_kext_lock = {&sm8750_spmi_words, sm8750_spmi_tag_of(SM8750_KEXT_NAME), 0,
                                                        &sm8750_spmi_kernel_ops, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-constinit inline Sm8750SpmiLock sm8750_spmi_kext_bus1_lock = {&sm8750_spmi_bus1_words, sm8750_spmi_tag_of(SM8750_KEXT_NAME), 0,
-                                                            &sm8750_spmi_kernel_ops, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 namespace sm8750spmi {
 inline Sm8750SpmiLock *lock() { return &sm8750_spmi_kext_lock; }
-inline Sm8750SpmiLock *lockBus1() { return &sm8750_spmi_kext_bus1_lock; }
 }  // namespace sm8750spmi
 #else
 // ------------------------------------------------------------------------------------------------- host code
 // No lock unless a test installs one (tests/spmi_lock_host.cpp): the kexts' host tests run single-threaded on their models.
 inline Sm8750SpmiLock *sm8750_spmi_host_lock = nullptr;
-inline Sm8750SpmiLock *sm8750_spmi_host_bus1_lock = nullptr;
 namespace sm8750spmi {
 inline Sm8750SpmiLock *lock() { return sm8750_spmi_host_lock; }
-inline Sm8750SpmiLock *lockBus1() { return sm8750_spmi_host_bus1_lock; }
 }  // namespace sm8750spmi
 #endif
 

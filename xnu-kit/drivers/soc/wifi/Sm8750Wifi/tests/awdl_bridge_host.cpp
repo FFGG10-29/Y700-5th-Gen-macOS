@@ -1196,75 +1196,6 @@ static void testApRawTclBatchedTxAndPeerLifecycle()
   std::free(mem);
 }
 
-static void testIdleSpinCircuitBreaker()
-{
-  uint8_t *mem = static_cast<uint8_t *>(std::calloc(1, 128 * 1024));
-  assert(mem);
-  Arena arena{};
-  arena.va = mem;
-  arena.bus = 0x80000000ull;
-  arena.bytes = 128 * 1024;
-  auto *bridge = new WifiAwdlBridge();
-  assert(bridge->initDma(arena));
-  bridge->useTclRawTx = false;
-  bridge->idleTeardownMs = 15000u;
-
-  HttRx htt;
-  MockRadio radio;
-  AwdlBridgeIo io{&radio, MockRadio::sendWmi, MockRadio::onChan, MockRadio::onPeer,
-                  nullptr, nullptr, MockRadio::setRxFilter, nullptr, nullptr, nullptr};
-
-  uint64_t t = 1000;
-  auto stepAt = [&](uint64_t dt = 1) {
-    t += dt;
-    bridge->step(io, t, t * 1000, &htt);
-  };
-
-  const uint8_t selfMac[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee};
-  bridge->setRadioReady(true, 2, 0);
-  sm8750_wifi_awdl_config cfg{};
-  cfg.enabled = 1;
-  cfg.master_channel = 149;
-  cfg.bw_mhz = 80;
-  macCopy(cfg.self_mac, selfMac);
-  macCopy(cfg.bssid, kAwdlDefaultBssid);
-  bridge->setDesiredConfig(cfg);
-
-  for (int i = 0; i < 16 && bridge->state != AwdlState::Running; ++i) {
-    stepAt();
-    if (bridge->state == AwdlState::WaitingBssMap) pushHttPeer(htt, false, kAwdlVdevId, 10, 10, 1, kAwdlDefaultBssid);
-    if (bridge->state == AwdlState::WaitingStartResp) feedVdevStartResp(*bridge, kAwdlVdevId, kWmiVdevStartOk, t * 1000);
-  }
-  assert(bridge->state == AwdlState::Running);
-
-  // Advance past idleTeardownMs with zero peer/TX/RX activity -> must auto-teardown & latch idleSuspended.
-  stepAt(15001u);
-  assert(bridge->idleSuspended && bridge->idleTeardowns == 1u);
-  for (int i = 0; i < 32 && bridge->state != AwdlState::Off; ++i) {
-    stepAt();
-    if (bridge->state == AwdlState::TeardownBssPeer) {
-      feedPeerDeleteResp(*bridge, kAwdlVdevId, kAwdlDefaultBssid, t * 1000);
-      pushHttPeer(htt, true, kAwdlVdevId, 10, 0, 0, kAwdlDefaultBssid);
-    }
-    if (bridge->state == AwdlState::WaitingTeardownStop) feedVdevStopped(*bridge, kAwdlVdevId, t * 1000);
-    if (bridge->state == AwdlState::WaitingTeardownDelete) feedVdevDeleteResp(*bridge, kAwdlVdevId, t * 1000);
-  }
-  assert(bridge->state == AwdlState::Off && bridge->rxFilterMask == 0u && !bridge->bringupDue());
-
-  // Re-pushing identical idle config must NOT thrash bringup.
-  bridge->setDesiredConfig(cfg);
-  stepAt();
-  assert(bridge->state == AwdlState::Off && bridge->idleSuspended);
-
-  // Enqueuing a real Action frame clears idleSuspended and wakes bringup immediately.
-  uint8_t act[40] = {};
-  assert(bridge->enqueueAction(act, sizeof act, 5745u));
-  assert(!bridge->idleSuspended && bridge->bringupDue());
-
-  delete bridge;
-  std::free(mem);
-}
-
 int main()
 {
   testFullLifecycleAndData();
@@ -1275,7 +1206,6 @@ int main()
   testUnicastNoAckRetryAndAmsduRx();
   testQueuedFramesWithoutAVdev();
   testApRawTclBatchedTxAndPeerLifecycle();
-  testIdleSpinCircuitBreaker();
-  std::puts("awdl_bridge_host: bringup, TSF/2048B MIF stamping, peer WMI data TX/retry, AP RAW TCL batched TX, A-MSDU RX, RX filter retry, timeouts, audit guards, idle circuit breaker, and teardown PASS");
+  std::puts("awdl_bridge_host: bringup, TSF/2048B MIF stamping, peer WMI data TX/retry, AP RAW TCL batched TX, A-MSDU RX, RX filter retry, timeouts, audit guards, and teardown PASS");
   return 0;
 }

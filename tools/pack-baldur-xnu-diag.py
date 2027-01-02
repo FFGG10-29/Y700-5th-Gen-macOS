@@ -14,10 +14,8 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
-import struct
 import subprocess
 import sys
-import tempfile
 import tomllib
 from pathlib import Path
 
@@ -239,9 +237,12 @@ def main() -> None:
     print(f"[3/4] Combined kernel+UEFI+FAT payload: {combined_kernel} ({combined_kernel.stat().st_size / 1048576:.2f} MiB)")
 
     # 5. Repack into 96 MiB locked-BL v4 boot image using live boot_b.img
+    repack_script = ROOT / "tools/repack-baldur-boot.py"
+    if not repack_script.is_file():
+        repack_script = WORKSPACE / "tb323fu-linux/tools/boot-repack-kernel.py"
     subprocess.run([
         sys.executable,
-        str(WORKSPACE / "tb323fu-linux/tools/boot-repack-kernel.py"),
+        str(repack_script),
         str(args.stock_boot),
         str(combined_kernel),
         str(args.output),
