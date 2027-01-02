@@ -34,13 +34,46 @@ constexpr uint32_t kCapAdma2 = 1u << 19, kCap300 = 1u << 25, kCap8Bit = 1u << 18
 constexpr uint16_t kModeDma = 0x01, kModeCount = 0x02, kModeAuto12 = 0x04, kModeRead = 0x10, kModeMulti = 0x20;
 
 // ---- vendor registers (sdhci-msm.c sdhci_msm_v5_offset) ----
-constexpr uint32_t kDllConfig = 0x200, kVendorSpec = 0x20c, kVendorCaps0 = 0x21c, kPwrStatus = 0x240, kPwrMask = 0x244,
-                   kPwrClear = 0x248, kPwrCtl = 0x24c, kVendorSpec3 = 0x250;
+constexpr uint32_t kDllConfig = 0x200, kDllStatus = 0x208, kVendorSpec = 0x20c, kVendorCaps0 = 0x21c, kPwrStatus = 0x240,
+                   kPwrMask = 0x244, kPwrClear = 0x248, kPwrCtl = 0x24c, kVendorSpec3 = 0x250, kDllConfig2 = 0x254;
 constexpr uint32_t kVendorSpecReset = 0xa9c, kMclkSelMask = 3u << 8, kMclkSelDefault = 2u << 8, kPadSwitchEnable = 1u << 15,
-                   kPadSwitch18 = 1u << 16, kHcSelectInEnable = 1u << 18, kHcSelectInMask = 7u << 19, kPwrsaveDll = 1u << 3,
-                   kDllReset = 1u << 30, kDllPowerDown = 1u << 29;
+                   kPadSwitch18 = 1u << 16, kHcSelectInEnable = 1u << 18, kHcSelectInMask = 7u << 19,
+                   kHcSelectInSdr104 = 2u << 19, kPwrsaveDll = 1u << 3,
+                   kDllEn = 1u << 16, kCdrEn = 1u << 17, kCkOutEn = 1u << 18, kCdrExtEn = 1u << 19,
+                   kCdrSelextShift = 20, kCdrSelextMask = 0xfu << 20,
+                   kDllReset = 1u << 30, kDllPowerDown = 1u << 29,
+                   kDllLock = 1u << 7, kDllClockDisable = 1u << 21;
 constexpr uint32_t kPwrBusOff = 1, kPwrBusOn = 2, kPwrIoLow = 4, kPwrIoHigh = 8, kPwrAll = 0xf, kPwrBusOk = 1, kPwrBusFail = 2,
                    kPwrIoOk = 4, kPwrIoFail = 8;
+
+// SD Physical Layer 9.00 Table 4-49: 64-byte 4-bit CMD19 tuning block pattern.
+constexpr uint8_t kTuningPattern4Bit[64] = {
+    0xff, 0x0f, 0xff, 0x00, 0xff, 0xcc, 0xc3, 0xcc, 0xc3, 0x3c, 0xcc, 0xff, 0xfe, 0xff, 0xfe, 0xef,
+    0xff, 0xdf, 0xff, 0xdd, 0xff, 0xfb, 0xff, 0xfb, 0xbf, 0xff, 0x7f, 0xff, 0x77, 0xf7, 0xbd, 0xef,
+    0xff, 0xf0, 0xff, 0xf0, 0x0f, 0xfc, 0xcc, 0x3c, 0xcc, 0x33, 0xcc, 0xcf, 0xff, 0xef, 0xff, 0xee,
+    0xff, 0xfd, 0xff, 0xfd, 0xdf, 0xff, 0xbf, 0xff, 0xbb, 0xff, 0xf7, 0xff, 0xf7, 0x7f, 0x7b, 0xde,
+};
+
+// Select the midpoint of the longest contiguous circular passing window across 16 DLL phases (sdhci-msm.c).
+// Requires at least 2 contiguous passing phases; returns -1 when no stable window exists.
+inline int selectBestDllPhase(uint16_t passMask)
+{
+  if (passMask == 0xffffu) return 7;
+  if (!passMask) return -1;
+  unsigned bestStart = 0, bestLen = 0;
+  for (unsigned start = 0; start < 16; ++start) {
+    if (!(passMask & (1u << start))) continue;
+    if (passMask & (1u << ((start + 15) & 15))) continue;   // only begin at a window's leading edge
+    unsigned len = 0;
+    while (len < 16 && (passMask & (1u << ((start + len) & 15)))) ++len;
+    if (len > bestLen) {
+      bestStart = start;
+      bestLen = len;
+    }
+  }
+  if (bestLen < 2) return -1;
+  return int((bestStart + bestLen / 2) & 15);
+}
 
 // ---- clocks (gcc-kaanapali.c gcc_sdcc2_*; clk-rcg2.c) ----
 constexpr uint32_t kGccGpll0Mode = 0x0, kPllLocked = 1u << 31, kGccReset = 0x14000, kGccApps = 0x14004, kGccAhb = 0x14014,
@@ -49,7 +82,8 @@ struct ClockRate {
   uint32_t hz, source, halfDiv, m, n;   // source: gcc_parent_map_8; halfDiv: 2 * divider - 1
 };
 constexpr ClockRate kRates[] = {
-    {400000, 0, 23, 1, 4}, {25000000, 6, 23, 0, 0}, {50000000, 6, 11, 0, 0}, {100000000, 6, 5, 0, 0}};   // XO; GPLL0's even output
+    {400000, 0, 23, 1, 4}, {25000000, 6, 23, 0, 0}, {50000000, 6, 11, 0, 0}, {100000000, 6, 5, 0, 0},
+    {200000000, 6, 2, 0, 0}};   // XO; GPLL0's even output (300 MHz / 1.5 = 200 MHz)
 
 // ---- ADMA2 with 64-bit addresses, 12-byte descriptors (sdhci.h struct sdhci_adma2_64_desc outside version 4 mode) ----
 constexpr uint32_t kBlock = 512, kMaxBytes = 524288 /* sdhci.c max_req_size */, kAdmaStep = 65536, kDescriptorBytes = 12,
@@ -116,13 +150,16 @@ struct CardInfo {
   uint32_t rca = 0;
   uint32_t hz = 0;
   Speed speed = Speed::sdr12;
-  bool uhs = false, wide = false;
+  bool uhs = false, wide = false, tuned = false;
+  uint8_t dllPhase = 0;
+  uint16_t dllPassMask = 0;
 };
 
 template <class Io>
 class Host {
   Io &io;
   uint32_t hz = 0;
+  bool allow200Mhz = false;
 
   void set32(uint32_t reg, uint32_t clear, uint32_t set) { io.w32(reg, (io.r32(reg) & ~clear) | set); }
   void setGcc(uint32_t reg, uint32_t clear, uint32_t set) { io.setGcc(reg, (io.gcc(reg) & ~clear) | set); }
@@ -280,8 +317,68 @@ class Host {
     return e == Result::ok ? command(opcode, argument, reply, r) : e;
   }
 
+  void disableDll()
+  {
+    set32(kDllConfig, kDllEn | kCdrEn | kCkOutEn | kCdrExtEn | kCdrSelextMask, kDllReset | kDllPowerDown);
+    set32(kVendorSpec, kHcSelectInEnable | kHcSelectInMask, 0);
+  }
+
+  bool initDll()
+  {
+    set32(kDllConfig, kDllEn | kCdrEn | kCkOutEn | kCdrExtEn | kCdrSelextMask, kDllReset | kDllPowerDown);
+    io.delayUs(10);
+    set32(kDllConfig2, kDllClockDisable, 0);
+    io.delayUs(10);
+    set32(kDllConfig, kDllReset, 0);
+    io.delayUs(10);
+    set32(kDllConfig, kDllPowerDown, 0);
+    io.delayUs(10);
+    set32(kDllConfig, 0, kDllEn | kCkOutEn);
+    for (unsigned us = 0; !(io.r32(kDllStatus) & kDllLock); us += 10) {
+      if (us >= 50000) return false;
+      io.delayUs(10);
+    }
+    return true;
+  }
+
+  void setDllPhase(unsigned phase)
+  {
+    set32(kDllConfig, kCdrSelextMask, kDllEn | kCkOutEn | kCdrEn | kCdrExtEn | ((phase & 0xfu) << kCdrSelextShift));
+    io.delayUs(10);
+  }
+
+  bool sendTuningBlock()
+  {
+    Command c{19, 0, Reply::r1, 64, 1, false};
+    if (issue(c) != Result::ok || (c.r[0] & kR1Errors)) return false;
+    const uint8_t *got = io.data();
+    for (unsigned i = 0; i < 64; ++i)
+      if (got[i] != kTuningPattern4Bit[i]) return false;
+    return true;
+  }
+
+  // sdhci_msm_execute_tuning: lock the SDCC5 DLL at 200 MHz, sweep all 16 phases with CMD19, and lock the midpoint.
+  bool tuneSdr104(CardInfo &card)
+  {
+    if (!initDll()) return false;
+    uint16_t passMask = 0;
+    for (unsigned phase = 0; phase < 16; ++phase) {
+      if (io.gone()) return false;
+      setDllPhase(phase);
+      if (sendTuningBlock()) passMask |= uint16_t(1u << phase);
+    }
+    const int best = selectBestDllPhase(passMask);
+    if (best < 0) return false;
+    setDllPhase(unsigned(best));
+    if (!sendTuningBlock()) return false;
+    card.tuned = true;
+    card.dllPhase = uint8_t(best);
+    card.dllPassMask = passMask;
+    return true;
+  }
+
   // sdhci_set_ios and sdhci_msm_set_uhs_signaling: the clock stopped around the change. At 100 MHz and below SDR104 selects no UHS
-  // mode in the controller, which then samples on its feedback clock without the DLL.
+  // mode in the controller, which then samples on its feedback clock without the DLL. Above 100 MHz SDR104 uses the SDCC5 DLL.
   bool setTiming(Speed speed, uint32_t rate, bool wide)
   {
     io.w16(kClockControl, uint16_t(io.r16(kClockControl) & ~kClockCardEnable));
@@ -289,8 +386,10 @@ class Host {
     if (wide) control |= kCtl4Bit;
     if (speed != Speed::sdr12) control |= kCtlHighSpeed;
     io.w8(kHostControl, control);
-    const uint16_t uhs = (io.r16(kHostControl2) & kCtl2Signal18) && speed != Speed::sdr104 ? uint16_t(speed) : 0;
+    const bool useDll = (io.r16(kHostControl2) & kCtl2Signal18) && speed == Speed::sdr104 && rate > kUhsHz;
+    const uint16_t uhs = (io.r16(kHostControl2) & kCtl2Signal18) && (speed != Speed::sdr104 || useDll) ? uint16_t(speed) : 0;
     io.w16(kHostControl2, uint16_t((io.r16(kHostControl2) & ~kCtl2UhsMask) | uhs));
+    set32(kVendorSpec, kHcSelectInEnable | kHcSelectInMask, useDll ? (kHcSelectInEnable | kHcSelectInSdr104) : 0);
     return setClock(rate);
   }
 
@@ -386,13 +485,26 @@ class Host {
       if ((e = readRegister(6, swArg, 64)) != Result::ok) return e;
       if ((io.data()[16] & 0xf) != unsigned(card.speed)) card.speed = Speed::sdr12;   // refused: the card stays in its default
     }
-    card.hz = uhsHz(card.speed);
-    return setTiming(card.speed, card.hz, card.wide) ? Result::ok : Result::clock;
+    card.hz = uhsHz(card.speed, allow200Mhz);
+    if (!setTiming(card.speed, card.hz, card.wide)) return Result::clock;
+    if (card.speed == Speed::sdr104 && card.hz > kUhsHz) {
+      if (!tuneSdr104(card)) {
+        // Automatic safe fallback to 100 MHz feedback-clock mode if 200 MHz DLL tuning does not converge.
+        disableDll();
+        card.hz = kUhsHz;
+        card.tuned = false;
+        card.dllPhase = 0;
+        card.dllPassMask = 0;
+        if (!setTiming(card.speed, card.hz, card.wide)) return Result::clock;
+      }
+    }
+    return Result::ok;
   }
 
 public:
   static constexpr unsigned kPowerDelayMs = 100;   // baldur-storage.dtsi post-power-on-delay-ms
   explicit Host(Io &i) : io(i) {}
+  void setAllow200Mhz(bool enable) { allow200Mhz = enable; }
 
   bool setClock(uint32_t rate)
   {

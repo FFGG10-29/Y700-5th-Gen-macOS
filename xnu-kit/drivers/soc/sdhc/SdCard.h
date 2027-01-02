@@ -61,11 +61,11 @@ inline void cidName(const uint32_t cid[4], char name[6])
 
 // Bus speed modes: the CMD6 function numbers of group 1 (section 4.3.10).
 enum class Speed : uint8_t { sdr12 = 0, sdr25 = 1, sdr50 = 2, sdr104 = 3 };
-constexpr uint32_t kHighSpeedHz = 50000000, kUhsHz = 100000000, kDefaultHz = 25000000, kIdentifyHz = 400000;
+constexpr uint32_t kSdr104Hz = 200000000, kUhsHz = 100000000, kHighSpeedHz = 50000000, kDefaultHz = 25000000, kIdentifyHz = 400000;
 
-// The mode from CMD6's support bits (byte 13 of its status), as sd_update_bus_speed_mode picks it without DDR50. SDR104 is clocked at
-// 100 MHz: there neither the controller nor the BH201 retimer in front of the slot needs calibration (tb323fu-linux 0225). SDR50
-// runs at the same clock unless the host's capabilities ask for tuning.
+// The mode from CMD6's support bits (byte 13 of its status), as sd_update_bus_speed_mode picks it without DDR50.
+// SDR104 targets 200 MHz with SDCC5 CMD19 DLL phase tuning and falls back cleanly to 100 MHz feedback-clock mode
+// if the card or BH201 retimer does not yield a stable 200 MHz tuning window.
 inline Speed pickUhs(uint8_t support, bool sdr50NeedsTuning)
 {
   if (support & (1u << 3)) return Speed::sdr104;
@@ -73,8 +73,9 @@ inline Speed pickUhs(uint8_t support, bool sdr50NeedsTuning)
   if (support & (1u << 1)) return Speed::sdr25;
   return Speed::sdr12;
 }
-inline uint32_t uhsHz(Speed s)
+inline uint32_t uhsHz(Speed s, bool allow200Mhz = false)
 {
+  if (s == Speed::sdr104 && allow200Mhz) return kSdr104Hz;
   return s >= Speed::sdr50 ? kUhsHz : s == Speed::sdr25 ? kHighSpeedHz : kDefaultHz;
 }
 

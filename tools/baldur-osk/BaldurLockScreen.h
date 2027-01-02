@@ -13,7 +13,10 @@
 #import <CoreImage/CoreImage.h>
 #include <dlfcn.h>
 #include <stdlib.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <time.h>
+#include <unistd.h>
 
 // -----------------------------------------------------------------------------
 // Dynamic OpenDirectory Protocols (zero extra -framework link flags required)
@@ -1664,6 +1667,8 @@ typedef struct {
     NSTimer *_clockTimer;
     NSString *_activeMode; // @"pin", @"pattern", @"password"
     NSMutableString *_pinBuffer;
+    int _faceUnlockFd;
+    uint64_t _faceUnlockGen;
 }
 
 - (instancetype)initWithStore:(BaldurUnlockStore *)store {
@@ -1671,6 +1676,7 @@ typedef struct {
     if (self) {
         _store = store;
         _pinBuffer = [NSMutableString string];
+        _faceUnlockFd = -1;
     }
     return self;
 }
@@ -1796,7 +1802,75 @@ typedef struct {
     [self layoutSubviewsForBounds:_win.contentView.bounds];
 }
 
+- (void)cancelFaceUnlock {
+    _faceUnlockGen++;
+    if (_faceUnlockFd >= 0) {
+        close(_faceUnlockFd);
+        _faceUnlockFd = -1;
+    }
+}
+
+- (void)startFaceUnlockIfAvailable {
+    BaldurLockoutDecision d = [_store currentLockoutDecision];
+    if (d.forceNativePassword) return;
+    static const char *kFaceSock = "/var/run/baldur-faceid.sock";
+    if (access(kFaceSock, F_OK) != 0) return;
+
+    [self cancelFaceUnlock];
+    const uint64_t gen = _faceUnlockGen;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_UTILITY, 0), ^{
+        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) return;
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        strlcpy(addr.sun_path, kFaceSock, sizeof(addr.sun_path));
+        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+            close(fd);
+            return;
+        }
+        struct timeval rtv = { .tv_sec = 4, .tv_usec = 0 };
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+        __block BOOL active = NO;
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            BaldurLockScreenController *s = weakSelf;
+            if (!s || !s.locked || s->_faceUnlockGen != gen) {
+                close(fd);
+                return;
+            }
+            s->_faceUnlockFd = fd;
+            active = YES;
+        });
+        if (!active) return;
+        if (write(fd, "VERIFY\n", 7) != 7) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                BaldurLockScreenController *s = weakSelf;
+                if (s && s->_faceUnlockFd == fd) { close(fd); s->_faceUnlockFd = -1; }
+            });
+            return;
+        }
+        char resp[32];
+        memset(resp, 0, sizeof(resp));
+        ssize_t n = read(fd, resp, sizeof(resp) - 1);
+        const BOOL matched = (n >= 2 && strncmp(resp, "OK", 2) == 0);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            BaldurLockScreenController *s = weakSelf;
+            if (!s) return;
+            if (s->_faceUnlockFd == fd) {
+                close(fd);
+                s->_faceUnlockFd = -1;
+            }
+            if (matched && s.locked && s->_faceUnlockGen == gen) {
+                oskLog("BaldurLockScreen: unlocked via BaldurFaceID");
+                [s unlockSuccess];
+            }
+        });
+    });
+}
+
 - (void)unlockSuccess {
+    [self cancelFaceUnlock];
     oskLog("BaldurLockScreen: unlocked cleanly");
     [_clockTimer invalidate];
     _clockTimer = nil;
@@ -2056,6 +2130,7 @@ typedef struct {
 
     oskLog("BaldurLockScreen: locked (mode=%s)", _activeMode.UTF8String);
     if (self.onLockStateChanged) self.onLockStateChanged(YES);
+    [self startFaceUnlockIfAvailable];
 }
 @end
 

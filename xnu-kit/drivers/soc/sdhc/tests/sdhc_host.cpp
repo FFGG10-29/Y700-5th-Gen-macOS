@@ -41,6 +41,8 @@ struct Model {
   std::vector<uint8_t> commands;
   uint32_t causes = 0, clockHz = 0;
   bool railOn = false, railLow = false, pulled = false, railsFail = false, silentPower = false;
+  bool dllCanLock = true;
+  uint16_t dllValidMask = 0x03e0u;
   int pullAtRead = -1, pullAtWrite = -1;
   uint64_t lastBlock = 0;
   std::vector<uint8_t> written;
@@ -53,7 +55,17 @@ struct Model {
     reg[kPresent] = kPresentDat0;
   }
   // controller registers, byte addressed in 32-bit words
-  uint32_t r32(uint32_t o) { CHECK(!(clk[kGccAhb] & kBranchOff)); return o == kIntStatus ? causes : reg[o & ~3u]; }
+  uint32_t r32(uint32_t o)
+  {
+    CHECK(!(clk[kGccAhb] & kBranchOff));
+    if (o == kIntStatus) return causes;
+    if (o == kDllStatus) {
+      const uint32_t cfg = reg[kDllConfig];
+      const bool locked = dllCanLock && (cfg & (kDllEn | kCkOutEn)) == (kDllEn | kCkOutEn) && !(cfg & (kDllReset | kDllPowerDown));
+      return locked ? kDllLock : 0u;
+    }
+    return reg[o & ~3u];
+  }
   uint16_t r16(uint32_t o) { return o == kHostVersion ? 2 : uint16_t(r32(o & ~3u) >> (8 * (o & 2))); }
   uint8_t r8(uint32_t o) { return uint8_t(r32(o & ~3u) >> (8 * (o & 3))); }
   void put(uint32_t o, uint32_t v, unsigned bytes)
@@ -201,6 +213,15 @@ struct Model {
           return reply((st << 9) | (st == 4u ? kR1ReadyForData : 0u));
         }
         return reply((card.state << 9) | kR1ReadyForData);
+      }
+      case 19: {
+        CHECK(clockHz == kSdr104Hz && (r16(kHostControl2) & kCtl2UhsMask) == unsigned(Speed::sdr104));
+        CHECK((reg[kVendorSpec] & (kHcSelectInEnable | kHcSelectInMask)) == (kHcSelectInEnable | kHcSelectInSdr104));
+        const unsigned phase = (reg[kDllConfig] & kCdrSelextMask) >> kCdrSelextShift;
+        if (dllValidMask & (1u << phase)) return payload(kTuningPattern4Bit, sizeof kTuningPattern4Bit);
+        reply(r1);
+        causes |= kIntDataCrc;
+        return;
       }
       case 12: card.state = 4; causes |= kIntDataEnd; return reply(r1);
       case 17: case 18: {
@@ -383,6 +404,40 @@ int main()
     c.csd.writeProtected = true;
     CHECK(h.write(c, 300, 1) == Result::card && count(m, 24) == w24 && count(m, 25) == w25);
     h.stop();
+  }
+  {   // SDR104 200 MHz + CMD19 DLL phase sweep (including circular wrap-around window) and safe 100 MHz fallbacks.
+    CHECK(selectBestDllPhase(0x0000u) == -1);
+    CHECK(selectBestDllPhase(0x0008u) == -1);   // single isolated phase rejected
+    CHECK(selectBestDllPhase(0x0078u) == 5);    // phases 3..6 -> midpoint 5
+    CHECK(selectBestDllPhase(0xc007u) == 0);    // wrap-around phases 14,15,0,1,2 -> midpoint 0
+    CHECK(selectBestDllPhase(0xffffu) == 7);
+
+    // 200 MHz tuning succeeds on wrap-around window and locks midpoint phase 0.
+    Model m; m.dllValidMask = 0xc007u; Host<Model> h(m); h.setAllow200Mhz(true); CardInfo c;
+    CHECK(h.start() == Result::ok && h.open(c) == Result::ok);
+    CHECK(c.uhs && c.speed == Speed::sdr104 && c.hz == kSdr104Hz && m.clockHz == kSdr104Hz);
+    CHECK(c.tuned && c.dllPhase == 0 && c.dllPassMask == 0xc007u && count(m, 19) == 17);
+    CHECK((m.r16(kHostControl2) & kCtl2UhsMask) == unsigned(Speed::sdr104));
+    CHECK((m.reg[kDllConfig] & (kDllEn | kCkOutEn | kCdrEn | kCdrExtEn | kCdrSelextMask)) == (kDllEn | kCkOutEn | kCdrEn | kCdrExtEn));
+    CHECK(h.read(c, 12, 8) == Result::ok && m.lastBlock == 12);
+    h.stop();
+
+    // Tuning failure (only 1 noisy phase passes): cleanly disables DLL and falls back to 100 MHz feedback clock.
+    Model fb; fb.dllValidMask = 0x0010u; Host<Model> hf(fb); hf.setAllow200Mhz(true); CardInfo cf;
+    CHECK(hf.start() == Result::ok && hf.open(cf) == Result::ok);
+    CHECK(cf.uhs && cf.speed == Speed::sdr104 && !cf.tuned && cf.hz == kUhsHz && fb.clockHz == kUhsHz);
+    CHECK((fb.r16(kHostControl2) & kCtl2UhsMask) == 0);
+    CHECK((fb.reg[kDllConfig] & (kDllReset | kDllPowerDown)) == (kDllReset | kDllPowerDown));
+    CHECK(!(fb.reg[kVendorSpec] & (kHcSelectInEnable | kHcSelectInMask)));
+    CHECK(hf.read(cf, 5, 4) == Result::ok && fb.lastBlock == 5);
+    hf.stop();
+
+    // DLL lock timeout: cleanly falls back to 100 MHz without failing card bring-up.
+    Model nl; nl.dllCanLock = false; Host<Model> hnl(nl); hnl.setAllow200Mhz(true); CardInfo cnl;
+    CHECK(hnl.start() == Result::ok && hnl.open(cnl) == Result::ok);
+    CHECK(cnl.uhs && cnl.speed == Speed::sdr104 && !cnl.tuned && cnl.hz == kUhsHz && nl.clockHz == kUhsHz);
+    CHECK(count(nl, 19) == 0);
+    hnl.stop();
   }
   std::printf("sdhc_host: %s\n", failures ? "FAILED" : "all passed");
   return failures ? 1 : 0;

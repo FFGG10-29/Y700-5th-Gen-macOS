@@ -81,19 +81,19 @@
 | **多点触控屏** | Novatek NT36536 (`SPI19 @ 0x1a80000`) | ✅ 可用 | 原生 10 点直触响应正常，四向旋屏坐标自动对齐；息屏自动屏蔽误触 |
 | **虚拟键盘 & 控制中心 (`baldur-osk`)** | 零 TCC 虚拟 HID (`0x1af4:0x4b42`) | ✅ 可用 | Liquid Glass 控制中心与悬浮/停靠双形态虚拟键盘，支持旋转 HUD、动态音量键、外接 USB/蓝牙键盘自动隐藏 OSK 与 0% 空闲 CPU 占用 |
 | **重力感应自动旋屏** | ADSP 6 轴 IMU (`lsm6dsv` + `stk3acx`) | ✅ 可用 | 0°/90°/180°/270° 四向自动旋转（含方向锁定开关、手动旋转菜单与 `CGDisplayFade` 硬件无半屏平滑过渡） |
-| **Wi-Fi 无线网络** | Qualcomm WCN7860 (`PCIe0`, 802.11ax/be) | ✅ 可用 | 2.4/5 GHz 扫描与联网正常，支持原生系统设置切换；实机已验证开机自动回连（`/private/var/db/sm8750-wifi/last-joined` 绕过 `System.keychain` ACL）；如遇 `awdl0` 100% 占空比导致网速极慢/断流，参见 [Wi-Fi AWDL 修复指南](docs/WIFI_AWDL_FIX.md) |
+| **Wi-Fi 无线网络** | Qualcomm WCN7860 (`PCIe0`, 802.11ax/be) | ✅ 可用 | 2.4/5 GHz 扫描与联网正常，支持原生系统设置切换；实机已验证开机自动回连（`/private/var/db/sm8750-wifi/last-joined` 绕过 `System.keychain` ACL）；`Sm8750AirLink` 现支持 `sm8750-wifi-awdl=0` 内核级禁用 `awdl0`（`pack-baldur-esp.py` 默认开启，彻底消除 AWDL 100% 占空比拖慢与断流，需 AirDrop 时可加 `--with awdl` 重新开启） |
 | **蓝牙 (Bluetooth)** | Qualcomm WCN7860 (`QUP3 SE5 UART18`, SPMI v8 `0x98c`) | ✅ 可用 | 实机已验证 WCN7860 固件加载（`step 412`）、BLE + 经典蓝牙扫描与外设连接正常（修复 Broadcom VSC `0xfce2`/`0xfe6e` 死锁，零重启循环） |
-| **USB-C OTG / 外设** | DWC3 xHCI (`0xa600000`) + `pmih0108` / `PTN3222` + 双口复用 `GPIO30` | ✅ 可用 | 实机已验证 USB 2.1 Hub（480 Mbps）及无线/有线键鼠稳定工作（3 中断源 + 4 ms/20 ms 自适应次级轮询 + Park Mode 关闭 + `HIDRMDeviceState=Allowed`）；如遇脱离电脑冷启动进 macOS 时 OTG 无响应（`GDSC=0222f801`），参见 [USB-C OTG 冷启动修复指南](docs/USB_OTG_COLD_BOOT_FIX.md) |
+| **USB-C OTG / 外设** | DWC3 xHCI (`0xa600000`) + `pmih0108` / `PTN3222` + 双口复用 `GPIO30` | ✅ 可用 | 实机已验证 USB 2.1 Hub（480 Mbps）及无线/有线键鼠稳定工作（3 中断源 + 4 ms/20 ms 自适应次级轮询 + Park Mode 关闭 + `HIDRMDeviceState=Allowed`）；驱动已内置 `BaldurUsb30Cold.h` 脱离电脑冷启动供电恢复 |
 | **USB-C DP / HDMI 外接显示** | QMP Combo PHY v8 + DP0 + DPU13 + FSA4480 | ✅ 可用 | 实机已验证 **3440×1440 / 1920×1080@120Hz 完整无撕裂外接输出**（零欠载 `ur=0`）及 **拔出 → 重插热插拔自动恢复** |
 | **电池与电源遥测** | PMIC-GLINK (`PMIC_RTR_SOCCP_APPS`) | ✅ 可用 | 实时电量、电压、温度、循环次数、充放电电流与剩余续航估算接入原生 `AppleSmartBattery`；Status Trio 实时功耗遥测补丁及系统设置权限弹窗避坑参见 [TCC 授权避坑与 Status Trio 功耗适配](docs/TCC_REBOOT_AND_STATUSTRIO_FIX.md)；免编译开源轻量菜单栏监控参见 [SwiftBar + BaldurStatus 指南](docs/BALDUR_STATUS_SWIFTBAR.md) |
 | **硬件时钟 (RTC)** | PMK8850 RTC (`PPID 0x061`) + SDAM2 (`0xbc`) | ✅ 可用 | 实机已验证离线开机硬件时钟（`boot_set=1`），开机瞬间恢复准确系统时间，无需等待 Wi-Fi / NTP 同步 |
 | **实体按键** | PMK8850 PON (Power / Vol-) + TLMM GPIO101 (Vol+) | ✅ 可用 | 音量加减使用 macOS 原生指示并支持随旋屏动态换向；**短按电源键**开关屏幕（物理关/开背光 + 静音/恢复触控，不锁屏；逻辑见 [电源键息屏/亮屏说明](docs/POWER_KEY_SCREEN_TOGGLE.md)）；**长按电源键 (≥1.2s)** 呼出 macOS 原生关机/重启弹窗 |
-| **双系统无缝切换** | A/B 槽位 (`boot_a`=Android, `boot_b`=macOS UEFI) | ✅ 可用 | 支持锁 BL (`efisp`)；通过 `baldur-set-tries1` 单次启动槽位 B，默认重启回到 Android。可选装 [UEFI 图形双系统启动菜单](docs/DUALBOOT_BOOT_GUI.md)，并用 `baldur-menu=1` 让 macOS 正常重启后也能选系统 |
+| **双系统无缝切换** | A/B 槽位 (`boot_a`=Android, `boot_b`=macOS UEFI) | ✅ 可用 | 支持锁 BL (`efisp`)；`pack-baldur-esp.py` 现默认注入 `baldur-menu=1`，搭配 [UEFI 图形双系统启动菜单](docs/DUALBOOT_BOOT_GUI.md) 与 Android 端 `dualboot_bootmenu` 续期模块，实现每次开/重启均进入图形选单 |
 | **扬声器 / 麦克风** | 2 × AW88461 (`i2c4 0x34/0x37`) + WCD9395 SoundWire + ADSP SPF | ✅ 可用 | 硬件实测可用（`baldur-audio=3`）：内置双扬声器（2× AW88461 功放，加载 Music ACF）与内置麦克风（WCD9395 SoundWire）均已接入 macOS 默认内置音频设备；功放配置文件需用户从原厂安卓 `/vendor/firmware/aw882xx_acf.bin` 自行提取至 `build/baldur-fw/audio/aw882xx_acf.bin`（已加入 `.gitignore`，本仓不含任何闭源固件） |
-| **视频硬解 (VPU)** | Iris VPU 4.0 (`vpu40_2v.mbn`) | ✅ 可用 | 实机已验证 TrustZone PAS 9 固件加载（`vfw-4.0`）、4 路 SMMU `CB77` 零故障与 **4K 10-bit HEVC (`3840×2160`) VideoToolbox 硬件解码**（固件需用户从原厂安卓 `/vendor/firmware/vpu40_2v.mbn` 自行提取，本仓不含任何闭源固件） |
-| **摄像头 / 闪光灯** | CAMSS（后摄 S5KJNS / 前摄 GC08A8）+ PMH0101 手电 | ⏸️ 默认关闭 | 两者同时启用时 USB OTG 失效，原因待查；后摄固定焦点，暂不支持闪光拍照 |
-| **microSD 读卡器** | SDHC2（SDCC5）+ BH201 | 🔄 待实机验证 | 只读，SDR104 时序 / 100 MHz；写入将在实机验证只读后开放 |
-| **休眠 (S2idle) & 空闲省电** | PSCI `CPU_SUSPEND` / PDC / RPMh | ✅ 可用 | 短按电源键熄屏，熄屏 5 分钟后自动进入 S2idle 休眠、按电源键唤醒，休眠与唤醒已实机验证（默认开启）；8 核 PSCI `ret` 运行期 cpuidle 已实机验证；亮屏待机功耗仍在优化，可选 [三档电源/刷新率自动联动与实测报告](docs/POWER_POLICY_AND_BENCHMARK.md) |
+| **视频硬解 / 硬编 (VPU)** | Iris VPU 4.0 (`vpu40_2v.mbn`) | ✅ 可用 | 实机已验证 TrustZone PAS 9 固件加载（`vfw-4.0`）、4 路 SMMU `CB77` 零故障与 **4K 10-bit HEVC/H.264/VP9/AV1 VideoToolbox 硬解**，并已完整接入 **H.264/HEVC 8-bit/10-bit VideoToolbox 硬件编码**（`Sm8750VideoVTEncHost`）（固件需用户从原厂安卓 `/vendor/firmware/vpu40_2v.mbn` 自行提取，本仓不含任何闭源固件） |
+| **摄像头 / 闪光灯** | CAMSS（后摄 S5KJNS / 前摄 GC08A8）+ PMH0101 手电 | ⏸️ 默认关闭 | `Sm8750Camera` 已改为按需分配 DMA（默认 `baldur-camera-no-reserve=1`，不再在开机阶段抢占 USB OTG 低 2GiB 内存），可通过 `--with camera` 按需开启；后摄固定焦点，暂不支持闪光拍照 |
+| **microSD 读卡器** | SDHC2（SDCC5）+ BH201 | ✅ 读写可用 | 默认开放读写（`baldur-sdhc-ro=1` 可退回只读），支持 SDHC/SDXC/SDUC（2TB/4TB CMD22）、**SDR104 200 MHz + SDCC5 CMD19 DLL 16 相位调谐**，并在 BH201/旧卡不支持 200 MHz 时自动安全回退 100 MHz（`--without sdhc-200mhz` 可强制锁定 100 MHz） |
+| **休眠 (S2idle) & 空闲省电** | PSCI `CPU_SUSPEND` / PDC / RPMh | ✅ 可用 | 短按电源键熄屏，熄屏 5 分钟后自动进入 S2idle 休眠、按电源键唤醒；`pack-baldur-esp.py` 默认启用 `balanced` 省电预设（`ufs-suspend`、`panel-sleep`、`wifi-link=2`、`ufs-ahit=10`、`gpu-ifpc=1`），搭配 [三档电源/刷新率自动联动与实测报告](docs/POWER_POLICY_AND_BENCHMARK.md) |
 
 ---
 

@@ -95,10 +95,10 @@ def main() -> None:
                     help="Single-OS macOS boot: default timeout=0 and omit Android menu entry")
     ap.add_argument("--boot-timeout", type=int, default=None,
                     help="UniXNU boot menu timeout in seconds (default: 0 with --macos-only, else 5)")
-    ap.add_argument("--power-profile", choices=("stock", "balanced", "aggressive"), default="stock",
-                    help="Power-saving preset: stock (upstream defaults), balanced (ufs-suspend/panel-sleep/wifi-link + ufs-ahit=10), aggressive (+ buttons-sleep/wifi-sleepoff/gpu-minbw)")
+    ap.add_argument("--power-profile", choices=("stock", "balanced", "aggressive"), default="balanced",
+                    help="Power-saving preset: balanced (default: ufs-suspend/panel-sleep/wifi-link + ufs-ahit=10), stock (upstream defaults), aggressive (+ buttons-sleep/wifi-sleepoff/gpu-minbw)")
     ap.add_argument("--with", dest="with_drivers", action="append", default=[],
-                    choices=("torch", "camera", "camera-no-reserve", "panel-sleep", "dpu-flip", "wifi-link", "ufs-suspend", "buttons-sleep", "wifi-sleepoff", "gpu-minbw", "gpu-abq", "cpuidle-cluster", "cpuidle-usb-guard"),
+                    choices=("torch", "camera", "camera-no-reserve", "panel-sleep", "dpu-flip", "wifi-link", "ufs-suspend", "buttons-sleep", "wifi-sleepoff", "gpu-minbw", "gpu-abq", "cpuidle-cluster", "cpuidle-usb-guard", "awdl"),
                     help="Turn on this opt-in driver or power feature, off by default (repeatable)")
     ap.add_argument("--ufs-ahit", type=int, default=None,
                     help="Opt-in UFS auto-hibernate idle timer in ms (native-ufs-ahit=MS, 1..100000; 0 = off)")
@@ -108,7 +108,7 @@ def main() -> None:
                     help="XNU vm_compressor mode: 4 = RAM compression + encrypted swap (default), 2 = RAM compression only (no swap)")
     ap.add_argument("--panic-on-crash-disabled", action="store_true",
                     help="Append panic_on_crash_disabled=1 (dev/debug only; omitted by default for daily use)")
-    ap.add_argument("--without", action="append", default=[], choices=("sdhc", "sdhc-write", "gpu-ifpc", "ext-dp"),
+    ap.add_argument("--without", action="append", default=[], choices=("sdhc", "sdhc-write", "sdhc-200mhz", "gpu-ifpc", "ext-dp", "restart-menu"),
                     help="Leave out this boot argument, so it stays off (repeatable)")
     ap.add_argument("--trustcache", type=Path, default=None, help="Override trustcache path")
     ap.add_argument("--project-image", type=Path, default=None, help="Packed APFS project image appended to scratch-disk.img")
@@ -248,7 +248,8 @@ def main() -> None:
                 " baldur-adsp=1 baldur-battery=1 sm8750-sensors=4 sm8750-sensors-axes=a-x+y+z sm8750-rotate=3"
                 " baldur-buttons=2 baldur-backlight=2"
                 " baldur-wifi=1 sm8750-wifi=8 sm8750-wifi-l8status=0 sm8750-wifi-native-boot=1"
-                " baldur-bt=1 sm8750-bt=1"
+                + ("" if "awdl" in with_set else " sm8750-wifi-awdl=0")
+                + " baldur-bt=1 sm8750-bt=1"
                 " sm8750-rtc=1 baldur-thermal=1 baldur-cpufreq=1"
                 f" baldur-cpuidle={cpuidle_level} baldur-s2idle=1 baldur-s2idle-state=1 baldur-buttons-sleep={buttons_sleep_val} sm8750-wifi-sleepoff={wifi_sleepoff_val}"
                 + (f" baldur-charge-limit={args.charge_limit}" if args.charge_limit > 0 else "")
@@ -277,6 +278,7 @@ def main() -> None:
                 + (f" native-ufs-ahit={args.ufs_ahit}" if args.ufs_ahit > 0 else "")
                 + ("" if "sdhc" in args.without else " baldur-sdhc=1")
                 + (" baldur-sdhc-ro=1" if "sdhc-write" in args.without else "")
+                + (" baldur-sdhc-200mhz=0" if "sdhc-200mhz" in args.without else "")
                 + usb_mode_args
                 # The GMU takes the power off the GPU core between two frames, as Android's kernel lets it.
                 + ("" if "gpu-ifpc" in args.without else " gpu-ifpc=1")
@@ -419,6 +421,8 @@ def main() -> None:
         "pstore-console=0xc2040000 pstore-console-size=0x38000 "
         "pstore-console-zone=0x40000"
     )
+    if "restart-menu" not in args.without:
+        boot_args += " baldur-menu=1"
     if args.reset_after:
         boot_args += f" baldur-reset-after={args.reset_after}"
     assert len(boot_args) < 250, f"unixnu.toml boot_args too long ({len(boot_args)} B)"

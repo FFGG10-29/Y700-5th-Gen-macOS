@@ -133,7 +133,7 @@ private:
   // Under fLock:
   CardInfo fCard;
   char fName[6];
-  bool fWritable;
+  bool fWritable, fAllow200Mhz;
   bool fOnline, fRefused, fAsleep, fResume, fPowerSeenOn;
 };
 OSDefineMetaClassAndStructors(Sm8750Sdhc, IOBlockStorageDevice)
@@ -245,14 +245,16 @@ bool Sm8750Sdhc::cmdDb()
   return ok;
 }
 
-// bcm-voter.c bcm_aggregate, for the 16-byte wide SN3: 50 MB/s average and 160 MB/s peak (the 100 MHz entry of sdhc2-opp-table).
+// bcm-voter.c bcm_aggregate, for the 16-byte wide SN3: 100/250 MB/s when 200 MHz SDR104 is enabled, else 50/160 MB/s (100 MHz OPP).
 bool Sm8750Sdhc::pathVote(bool on)
 {
   const auto units = [this](uint64_t kbps) {
     const uint64_t v = kbps * fPathWidth / 16 * 1000 / fPathUnit;
     return uint32_t(v < 1 ? 1 : v > 0x3fff ? 0x3fff : v);
   };
-  const uint32_t word = SM8750_MM_BCM_COMMIT | (on ? SM8750_MM_BCM_VALID | units(50000) << 14 | units(160000) : 0u);
+  const uint64_t avgKbps = fAllow200Mhz ? 100000 : 50000;
+  const uint64_t peakKbps = fAllow200Mhz ? 250000 : 160000;
+  const uint32_t word = SM8750_MM_BCM_COMMIT | (on ? SM8750_MM_BCM_VALID | units(avgKbps) << 14 | units(peakKbps) : 0u);
   const sm8750_rpmh_cmd vote = {fPathAddress, word, 1};
   return sm8750_rpmh_write_batch(0, &vote, 1) == KERN_SUCCESS;
 }
@@ -423,9 +425,12 @@ void Sm8750Sdhc::follow()
         cidName(fCard.cid, fName);
         fOnline = added = true;
         static const char *const names[] = {"SDR12", "SDR25", "SDR50", "SDR104"};
-        note("%s: %llu MiB, %s at %u MHz, %u-bit", fName, fCard.csd.blocks >> 11,
-             fCard.uhs ? names[unsigned(fCard.speed)] : fCard.speed == Speed::sdr25 ? "High Speed" : "Default Speed", fCard.hz / 1000000,
-             fCard.wide ? 4 : 1);
+        const char *modeName = fCard.uhs ? names[unsigned(fCard.speed)] : fCard.speed == Speed::sdr25 ? "High Speed" : "Default Speed";
+        if (fCard.tuned)
+          note("%s: %llu MiB, %s at %u MHz, %u-bit (DLL phase %u, mask %#06x)", fName, fCard.csd.blocks >> 11, modeName,
+               fCard.hz / 1000000, fCard.wide ? 4 : 1, fCard.dllPhase, fCard.dllPassMask);
+        else
+          note("%s: %llu MiB, %s at %u MHz, %u-bit", fName, fCard.csd.blocks >> 11, modeName, fCard.hz / 1000000, fCard.wide ? 4 : 1);
       } else if (e != Result::gone) {
         fRefused = true;   // until it is pulled
         note("card not usable: %s", resultName(e));
@@ -460,17 +465,21 @@ void Sm8750Sdhc::run()
 
 bool Sm8750Sdhc::start(IOService *provider)
 {
-  uint32_t enabled = 0, readOnly = 0;
+  uint32_t enabled = 0, readOnly = 0, fast200 = 1;
   if (!PE_parse_boot_argn("baldur-sdhc", &enabled, sizeof enabled) || !enabled) return false;
   uint32_t rw = 0;
   // Accept the upstream opt-in knob (baldur-sdhc-rw=1) and the fork's opt-out knob (baldur-sdhc-ro=1).
   if (PE_parse_boot_argn("baldur-sdhc-rw", &rw, sizeof rw)) fWritable = (rw == 1);
   else if (PE_parse_boot_argn("baldur-sdhc-ro", &readOnly, sizeof readOnly)) fWritable = (readOnly == 0);
   else fWritable = true;
+  PE_parse_boot_argn("baldur-sdhc-200mhz", &fast200, sizeof fast200);
+  fAllow200Mhz = (fast200 != 0);
   if (!IOBlockStorageDevice::start(provider)) return false;
   setProperty("BaldurSdhcWritable", fWritable ? kOSBooleanTrue : kOSBooleanFalse);
+  setProperty("BaldurSdhc200Mhz", fAllow200Mhz ? kOSBooleanTrue : kOSBooleanFalse);
   fLock = IOLockAlloc();
   fHost = new Host<Io>(fIo);
+  if (fHost) fHost->setAllow200Mhz(fAllow200Mhz);
   fWake = &fOwn.gen;
   thread_t thread = nullptr;
   if (!fLock || !fHost || kernel_thread_start(threadEntry, this, &thread) != KERN_SUCCESS) return false;

@@ -149,9 +149,10 @@ OSDefineMetaClassAndStructors(Sm8750AirLinkController, IO80211Controller)
 
 IOService *Sm8750AirLinkController::probe(IOService *provider, SInt32 *score)
 {
-  uint32_t baldurSkip = 0, baldurWifi = 0;
+  uint32_t baldurSkip = 0, baldurWifi = 0, awdl = 1;
   PE_parse_boot_argn("baldur-wifi", &baldurWifi, sizeof(baldurWifi));
   if (PE_parse_boot_argn("baldur-skip-legacy", &baldurSkip, sizeof(baldurSkip)) && baldurSkip && !baldurWifi) return nullptr;
+  if (PE_parse_boot_argn("sm8750-wifi-awdl", &awdl, sizeof(awdl)) && !awdl) return nullptr;
   if (!provider || !provider->metaCast("Sm8750Wifi")) return nullptr;
   return IO80211Controller::probe(provider, score);
 }
